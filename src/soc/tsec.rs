@@ -23,8 +23,9 @@ const DMATRFCMD_IDLE: u32 = 1 << 1;
 /// MAILBOX1 value Nintendo's and Atmosphère's TSEC firmware report on success.
 pub const RESULT_SUCCESS: u32 = 0xB0B0_B0B0;
 
-/// SE key slots the TSEC keygen firmware fills (as used by fusée).
-pub const SE_SLOT_TSEC_ROOT_KEY: usize = 11;
+/// SE key slots the TSEC keygen firmware fills (as used by fusée on a
+/// retail unit; development units use slot 11 for the root key).
+pub const SE_SLOT_TSEC_ROOT_KEY: usize = 13;
 pub const SE_SLOT_TSEC_KEY: usize = 12;
 
 #[derive(Default)]

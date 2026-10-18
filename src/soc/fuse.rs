@@ -26,8 +26,9 @@ pub const FUSE_PRIVATE_KEY0: u32 = 0x1a4;
 pub const FUSE_BOOT_DEVICE_INFO: u32 = 0x1bc;
 pub const FUSE_RESERVED_SW: u32 = 0x1c0;
 pub const FUSE_RESERVED_ODM0: u32 = 0x1c8;
-/// RESERVED_ODM4: Nintendo stores the hardware type here (bits 2, 8,
-/// 16..19); bit 2 alone = Icosa (original Erista Switch).
+/// RESERVED_ODM4: Nintendo stores the hardware type (bits 2, 8, 16..19;
+/// bit 2 alone = Icosa, the original Erista Switch) and the hardware state
+/// (bits 0, 1, 9; only bit 9 set = retail) here.
 pub const FUSE_RESERVED_ODM4: u32 = 0x1d8;
 
 const CTRL_STATE_IDLE: u32 = 4 << 16;
@@ -59,7 +60,7 @@ impl Fuse {
         f.set_cache(FUSE_PRODUCTION_MODE, 1);
         f.set_cache(FUSE_SKU_INFO, 0x83);
         f.set_cache(FUSE_SECURITY_MODE, 1);
-        f.set_cache(FUSE_RESERVED_ODM4, 1 << 2);
+        f.set_cache(FUSE_RESERVED_ODM4, (1 << 9) | (1 << 2));
         f
     }
 
