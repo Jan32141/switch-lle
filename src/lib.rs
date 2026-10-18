@@ -14,6 +14,7 @@ pub mod jit;
 pub mod loader;
 pub mod machine;
 pub mod memory;
+pub mod nand;
 pub mod png;
 pub mod soc;
 pub mod window;

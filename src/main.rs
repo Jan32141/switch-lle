@@ -18,6 +18,10 @@ USAGE:
 
 STORAGE / CONSOLE DATA (all are your own dumps):
     --boot0 <file>  --boot1 <file>  --rawnand <file>   eMMC partitions
+    --nand <dir>                   build the eMMC user area from a folder instead of a
+                                   rawnand dump: standard partition table, partitions
+                                   from files named like them (PRODINFO, SYSTEM, ...),
+                                   'package2' goes into the BCPKG2 partitions
     --sd <file>                    raw SD card image
     --writable                     let the guest write to the images
     --fuses <file>                 fuse cache dump (0x7000F900.., 0x300 bytes)
@@ -168,6 +172,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
                 let (o, x) = v.split_once('=').ok_or("--fuse expects <off>=<val>")?;
                 cfg.fuse_overrides.push((parse_num(o)? as u32, parse_num(x)? as u32));
             }
+            "--nand" => cfg.nand = Some(next(&mut it, &a)?.into()),
             "--keys" => cfg.keys = Some(next(&mut it, &a)?.into()),
             "--straps" => cfg.straps = Some(parse_num(&next(&mut it, &a)?)? as u32),
             "--keyslot" => {

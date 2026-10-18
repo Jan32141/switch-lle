@@ -1,0 +1,183 @@
+//! A virtual eMMC user area ("rawnand") built from a folder instead of a
+//! 32 GB dump.
+//!
+//! The partition table is generated with the standard Switch layout. Each
+//! partition is filled from a file in the folder named like the partition
+//! (`PRODINFO`, `BCPKG2-1-Normal-Main`, `SYSTEM`, …, optionally with `.bin`),
+//! or left blank. A file named `package2` (from the firmware's
+//! BootImagePackage) is placed into the BCPKG2 partitions at offset 0x4000,
+//! where the boot chain reads it; the boot config before it stays zero.
+//! Writes by the guest are kept in memory only.
+
+use crate::soc::sdmmc::Storage;
+use std::path::Path;
+
+const SECTOR: u64 = 512;
+
+/// (name, byte offset, byte size) of the standard 32 GB Switch layout.
+pub const LAYOUT: [(&str, u64, u64); 11] = [
+    ("PRODINFO", 0x4400, 0x3F_BC00),
+    ("PRODINFOF", 0x40_0000, 0x40_0000),
+    ("BCPKG2-1-Normal-Main", 0x80_0000, 0x80_0000),
+    ("BCPKG2-2-Normal-Sub", 0x100_0000, 0x80_0000),
+    ("BCPKG2-3-SafeMode-Main", 0x180_0000, 0x80_0000),
+    ("BCPKG2-4-SafeMode-Sub", 0x200_0000, 0x80_0000),
+    ("BCPKG2-5-Repair-Main", 0x280_0000, 0x80_0000),
+    ("BCPKG2-6-Repair-Sub", 0x300_0000, 0x80_0000),
+    ("SAFE", 0x380_0000, 0x400_0000),
+    ("SYSTEM", 0x780_0000, 0xA000_0000),
+    ("USER", 0xA780_0000, 0x6_8000_0000),
+];
+
+/// Offset of package2 inside a BCPKG2 partition.
+pub const PACKAGE2_OFFSET: u64 = 0x4000;
+
+/// Total size: partitions plus room for the backup GPT.
+pub fn total_size() -> u64 {
+    let (_, off, size) = LAYOUT[LAYOUT.len() - 1];
+    off + size + 0x4400
+}
+
+/// "Microsoft basic data" partition type, as Nintendo uses for all.
+const TYPE_BASIC_DATA: [u8; 16] =
+    [0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7];
+
+fn guid(n: u32) -> [u8; 16] {
+    // Deterministic, unique per partition.
+    let mut g = *b"switch-lle-part\0";
+    g[12..16].copy_from_slice(&n.to_le_bytes());
+    g[7] = (g[7] & 0x0f) | 0x40;
+    g
+}
+
+/// GPT entries array (128 entries of 128 bytes).
+fn gpt_entries() -> Vec<u8> {
+    let mut e = vec![0u8; 128 * 128];
+    for (i, (name, off, size)) in LAYOUT.iter().enumerate() {
+        let p = &mut e[i * 128..(i + 1) * 128];
+        p[0..16].copy_from_slice(&TYPE_BASIC_DATA);
+        p[16..32].copy_from_slice(&guid(i as u32 + 1));
+        p[32..40].copy_from_slice(&(off / SECTOR).to_le_bytes());
+        p[40..48].copy_from_slice(&((off + size) / SECTOR - 1).to_le_bytes());
+        for (j, c) in name.encode_utf16().enumerate() {
+            p[56 + 2 * j..58 + 2 * j].copy_from_slice(&c.to_le_bytes());
+        }
+    }
+    e
+}
+
+fn gpt_header(entries: &[u8], current: u64, backup: u64, entries_lba: u64, last_usable: u64) -> [u8; 512] {
+    let mut h = [0u8; 512];
+    h[0..8].copy_from_slice(b"EFI PART");
+    h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    h[12..16].copy_from_slice(&92u32.to_le_bytes());
+    h[24..32].copy_from_slice(&current.to_le_bytes());
+    h[32..40].copy_from_slice(&backup.to_le_bytes());
+    h[40..48].copy_from_slice(&34u64.to_le_bytes());
+    h[48..56].copy_from_slice(&last_usable.to_le_bytes());
+    h[56..72].copy_from_slice(&guid(0));
+    h[72..80].copy_from_slice(&entries_lba.to_le_bytes());
+    h[80..84].copy_from_slice(&128u32.to_le_bytes());
+    h[84..88].copy_from_slice(&128u32.to_le_bytes());
+    h[88..92].copy_from_slice(&crate::png::crc32(entries).to_le_bytes());
+    let crc = crate::png::crc32(&h[..92]);
+    h[16..20].copy_from_slice(&crc.to_le_bytes());
+    h
+}
+
+fn find_file(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
+    [name.to_string(), format!("{}.bin", name)].iter().map(|n| dir.join(n)).find(|p| p.is_file())
+}
+
+/// Build the virtual user area from `dir`.
+pub fn build(dir: &Path) -> Result<Storage, String> {
+    let len = total_size();
+    let mut s = Storage::sparse(len);
+    let sectors = len / SECTOR;
+
+    // Protective MBR + primary and backup GPT.
+    let mut mbr = [0u8; 512];
+    mbr[446 + 4] = 0xEE;
+    mbr[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+    mbr[446 + 12..446 + 16].copy_from_slice(&((sectors - 1).min(u32::MAX as u64) as u32).to_le_bytes());
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    s.write_at(0, &mbr);
+    let entries = gpt_entries();
+    let last_usable = sectors - 34;
+    s.write_at(SECTOR, &gpt_header(&entries, 1, sectors - 1, 2, last_usable));
+    s.write_at(2 * SECTOR, &entries);
+    s.write_at((sectors - 33) * SECTOR, &entries);
+    s.write_at((sectors - 1) * SECTOR, &gpt_header(&entries, sectors - 1, 1, sectors - 33, last_usable));
+
+    let mut loaded = Vec::new();
+    for (name, off, size) in LAYOUT {
+        if let Some(p) = find_file(dir, name) {
+            let data = std::fs::read(&p).map_err(|e| format!("{}: {}", p.display(), e))?;
+            if data.len() as u64 > size {
+                return Err(format!("{}: {} bytes, partition {} holds {}", p.display(), data.len(), name, size));
+            }
+            write_nonzero(&mut s, off, &data);
+            loaded.push(name.to_string());
+        }
+    }
+    if let Some(p) = find_file(dir, "package2") {
+        let pk2 = std::fs::read(&p).map_err(|e| format!("{}: {}", p.display(), e))?;
+        for (name, off, size) in LAYOUT.iter().filter(|(n, ..)| n.starts_with("BCPKG2")) {
+            if loaded.iter().any(|l| l == name) {
+                continue;
+            }
+            if PACKAGE2_OFFSET + pk2.len() as u64 > *size {
+                return Err(format!("{}: package2 too large for {}", p.display(), name));
+            }
+            write_nonzero(&mut s, off + PACKAGE2_OFFSET, &pk2);
+        }
+        loaded.push("package2 -> BCPKG2-*".into());
+    }
+    crate::info!(
+        "virtual NAND from {}: {}",
+        dir.display(),
+        if loaded.is_empty() { "partition table only".to_string() } else { loaded.join(", ") }
+    );
+    Ok(s)
+}
+
+/// Copy `data` in, skipping all-zero sectors so the image stays sparse.
+fn write_nonzero(s: &mut Storage, off: u64, data: &[u8]) {
+    for (i, chunk) in data.chunks(SECTOR as usize).enumerate() {
+        if chunk.iter().any(|&b| b != 0) {
+            s.write_at(off + i as u64 * SECTOR, chunk);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpt_is_valid() {
+        let dir = std::env::temp_dir().join("switch-lle-nand-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package2"), vec![0xAB; 1000]).unwrap();
+        let mut s = build(&dir).unwrap();
+        let mut h = [0u8; 512];
+        s.read_at(SECTOR, &mut h);
+        assert_eq!(&h[0..8], b"EFI PART");
+        let crc = u32::from_le_bytes(h[16..20].try_into().unwrap());
+        h[16..20].fill(0);
+        assert_eq!(crate::png::crc32(&h[..92]), crc);
+        let mut e = vec![0u8; 128 * 128];
+        s.read_at(2 * SECTOR, &mut e);
+        assert_eq!(u32::from_le_bytes(h[88..92].try_into().unwrap()), crate::png::crc32(&e));
+        // Second entry is PRODINFOF.
+        let name: Vec<u16> = e[128 + 56..128 + 56 + 18].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(String::from_utf16(&name).unwrap(), "PRODINFOF");
+        let mut b = [0u8; 4];
+        s.read_at(0x80_0000 + PACKAGE2_OFFSET, &mut b);
+        assert_eq!(b, [0xAB; 4]);
+        s.read_at(0x100_0000 + PACKAGE2_OFFSET, &mut b);
+        assert_eq!(b, [0xAB; 4]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

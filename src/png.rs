@@ -1,7 +1,7 @@
 //! Minimal PNG encoder (RGB8, zlib "stored" blocks, no compression) so
 //! screenshots open in any image viewer without extra dependencies.
 
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &b in data {
         crc ^= b as u32;

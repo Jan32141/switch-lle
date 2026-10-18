@@ -45,6 +45,8 @@ pub struct Config {
     /// A `prod.keys`-style key file (name = hex) for console keys the
     /// emulator cannot derive itself (see `apply_key_file`).
     pub keys: Option<PathBuf>,
+    /// Folder to build a virtual eMMC user area from (see `nand`).
+    pub nand: Option<PathBuf>,
     /// Extra BootROM image for RCM mode (so payloads can read IROM).
     pub bootrom_for_rcm: Option<PathBuf>,
 }
@@ -78,14 +80,17 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
     }
 
     // eMMC on SDMMC4: [user, boot0, boot1]
-    if cfg.boot0.is_some() || cfg.boot1.is_some() || cfg.rawnand.is_some() {
+    if cfg.boot0.is_some() || cfg.boot1.is_some() || cfg.rawnand.is_some() || cfg.nand.is_some() {
         let mk = |p: &Option<PathBuf>, default_len: usize| -> Result<Storage, String> {
             match p {
                 Some(p) => storage(p, cfg.writable_storage),
                 None => Ok(Storage::Memory(vec![0; default_len])),
             }
         };
-        let user = mk(&cfg.rawnand, 64 << 20)?;
+        let user = match &cfg.nand {
+            Some(dir) => crate::nand::build(dir)?,
+            None => mk(&cfg.rawnand, 64 << 20)?,
+        };
         let boot0 = mk(&cfg.boot0, 4 << 20)?;
         let boot1 = mk(&cfg.boot1, 4 << 20)?;
         m.bus.dev.sdmmc[3].attach(Card::new(CardKind::Emmc, vec![user, boot0, boot1]));
