@@ -42,6 +42,9 @@ pub struct Config {
     pub fuse_overrides: Vec<(u32, u32)>,
     /// APB_MISC_PP_STRAPPING_OPT_A (boot select / recovery straps).
     pub straps: Option<u32>,
+    /// A `prod.keys`-style key file (name = hex) for console keys the
+    /// emulator cannot derive itself (see `apply_key_file`).
+    pub keys: Option<PathBuf>,
     /// Extra BootROM image for RCM mode (so payloads can read IROM).
     pub bootrom_for_rcm: Option<PathBuf>,
 }
@@ -104,6 +107,9 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
         m.bus.dev.gpio.set_input(z, 1, false);
     }
 
+    if let Some(path) = &cfg.keys {
+        apply_key_file(&mut m, path)?;
+    }
     for (slot, key) in &cfg.keyslots {
         m.bus.dev.se.set_aes_key(*slot, key);
     }
@@ -153,4 +159,56 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
         }
     }
     Ok(m)
+}
+
+/// Parse a `name = hex` key file (the format Lockpick_RCM writes).
+pub fn parse_key_file(text: &str) -> std::collections::HashMap<String, Vec<u8>> {
+    let mut keys = std::collections::HashMap::new();
+    for line in text.lines() {
+        let line = line.split(';').next().unwrap_or("");
+        if let Some((name, value)) = line.split_once('=') {
+            let hex: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+            if hex.len() % 2 == 0 {
+                if let Ok(bytes) = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16)).collect() {
+                    keys.insert(name.trim().to_lowercase(), bytes);
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// Use console keys from a key file where hardware secrets are needed:
+/// * `secure_boot_key` is burned into the fuses (and SE slot 14, where the
+///   BootROM leaves it),
+/// * `tsec_key` / `tsec_root_key_02` are what the TSEC keygen firmware
+///   would derive; the TSEC model hands them out when firmware runs.
+fn apply_key_file(m: &mut Machine, path: &std::path::Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+    let keys = parse_key_file(&text);
+    let key16 = |name: &str| -> Option<[u8; 16]> { keys.get(name).and_then(|k| k.as_slice().try_into().ok()) };
+    let mut used = Vec::new();
+    if let Some(sbk) = key16("secure_boot_key") {
+        for i in 0..4 {
+            let w = u32::from_le_bytes(sbk[4 * i..4 * i + 4].try_into().unwrap());
+            m.bus.dev.fuse.set_cache(crate::soc::fuse::FUSE_PRIVATE_KEY0 + 4 * i as u32, w);
+        }
+        m.bus.dev.se.set_aes_key(14, &sbk);
+        used.push("secure_boot_key");
+    }
+    use crate::soc::tsec::{SE_SLOT_TSEC_KEY, SE_SLOT_TSEC_ROOT_KEY};
+    if let Some(k) = key16("tsec_key") {
+        m.bus.dev.tsec.results.push((SE_SLOT_TSEC_KEY, k));
+        used.push("tsec_key");
+    }
+    if let Some(k) = key16("tsec_root_key_02") {
+        m.bus.dev.tsec.results.push((SE_SLOT_TSEC_ROOT_KEY, k));
+        used.push("tsec_root_key_02");
+    }
+    crate::info!(
+        "keys from {}: {}",
+        path.display(),
+        if used.is_empty() { "none usable".into() } else { used.join(", ") }
+    );
+    Ok(())
 }

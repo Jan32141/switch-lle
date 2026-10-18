@@ -17,6 +17,7 @@ pub mod gic;
 pub mod gpio;
 pub mod i2c;
 pub mod ictlr;
+pub mod kfuse;
 pub mod map;
 pub mod max77620_rtc;
 pub mod mc;
@@ -28,6 +29,7 @@ pub mod sysctr;
 pub mod sysreg;
 pub mod timer;
 pub mod touch;
+pub mod tsec;
 pub mod uart;
 pub mod vic;
 

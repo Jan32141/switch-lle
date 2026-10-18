@@ -22,6 +22,9 @@ STORAGE / CONSOLE DATA (all are your own dumps):
     --writable                     let the guest write to the images
     --fuses <file>                 fuse cache dump (0x7000F900.., 0x300 bytes)
     --keyslot <n>=<hex>            preload an SE AES key slot
+    --keys <prod.keys>             console keys (Lockpick_RCM format) for secrets the
+                                   emulator cannot derive: secure_boot_key, tsec_key,
+                                   tsec_root_key_02 (stand-in for the TSEC keygen run)
     --fuse <off>=<val>             set one fuse cache word (offset from 0x7000F800)
     --straps <val>                 APB_MISC_PP_STRAPPING_OPT_A (boot strap pins)
     --rcm-bootrom <file>           also map a BootROM in RCM mode
@@ -165,6 +168,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
                 let (o, x) = v.split_once('=').ok_or("--fuse expects <off>=<val>")?;
                 cfg.fuse_overrides.push((parse_num(o)? as u32, parse_num(x)? as u32));
             }
+            "--keys" => cfg.keys = Some(next(&mut it, &a)?.into()),
             "--straps" => cfg.straps = Some(parse_num(&next(&mut it, &a)?)? as u32),
             "--keyslot" => {
                 let v = next(&mut it, &a)?;

@@ -15,6 +15,8 @@ pub struct Devices {
     pub timer: timer::Timer,
     pub uart: [uart::Uart; 5],
     pub fuse: fuse::Fuse,
+    pub kfuse: kfuse::Kfuse,
+    pub tsec: tsec::Tsec,
     pub gpio: gpio::Gpio,
     pub ictlr: ictlr::Ictlr,
     pub evp: evp::Evp,
@@ -58,6 +60,8 @@ impl Devices {
             timer: timer::Timer::new(),
             uart: ['A', 'B', 'C', 'D', 'E'].map(uart::Uart::new),
             fuse: fuse::Fuse::new(),
+            kfuse: Default::default(),
+            tsec: Default::default(),
             gpio: gpio::Gpio::new(),
             ictlr: ictlr::Ictlr::new(),
             evp: evp::Evp::new(),
@@ -130,6 +134,8 @@ fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> 
         }
         0x7000_e000..=0x7000_efff => at!(&mut dev.pmc, RTC_BASE),
         0x7000_f800..=0x7000_fbff => at!(&mut dev.fuse, FUSE_BASE),
+        0x7000_fc00..=0x7000_fcff => at!(&mut dev.kfuse, 0x7000_fc00),
+        0x5450_0000..=0x5453_ffff => at!(&mut dev.tsec, 0x5450_0000),
         0x7001_2000..=0x7001_3fff => at!(&mut dev.se, SE_BASE),
         0x7041_2000..=0x7041_3fff => at!(&mut dev.se2, SE2_BASE),
         0x7001_9000..=0x7001_9fff => at!(&mut dev.mc, MC_BASE),
@@ -343,6 +349,13 @@ impl Bus {
         }
         if size >= 4 && addr & 3 == 0 {
             route(&mut self.dev, addr, |d, off| d.write(off, val, &mut ctx));
+            // A finished TSEC run leaves its derived keys in the SE.
+            if self.dev.tsec.pending_keys {
+                self.dev.tsec.pending_keys = false;
+                for (slot, key) in self.dev.tsec.results.clone() {
+                    self.dev.se.set_aes_key(slot, &key);
+                }
+            }
         } else {
             let shift = (addr & 3) * 8;
             let mask = ((1u64 << (size * 8)) - 1) as u32;
