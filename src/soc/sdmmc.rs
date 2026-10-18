@@ -471,6 +471,7 @@ impl Card {
                 }
                 let mut d = vec![0u8; len];
                 self.parts[part].read_at(a, &mut d);
+                crate::debug!("{:?}: read part {} offset {:#x} len {:#x}", self.kind, part, a, len);
                 self.state = CardState::Data;
                 (Resp::R1(st), DataPhase::Read(d))
             }
