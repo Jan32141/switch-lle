@@ -2,3 +2,7 @@
 *.ppm
 /fw/build
 /payloads
+/local
+*.keys
+BOOT0*
+BOOT1*
