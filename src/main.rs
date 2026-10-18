@@ -566,13 +566,16 @@ fn main() -> ExitCode {
     for c in &m.cores {
         if c.instructions > 0 || !c.halted {
             eprintln!(
-                "     core{} pc {:#018x} EL{} {}{} instr {}",
+                "     core{} pc {:#018x} EL{} {}{} instr {} (EL0 {} EL1 {} EL3 {})",
                 c.id,
                 c.pc,
                 c.el,
                 if c.halted { "halted " } else { "" },
                 if c.waiting { "wfi" } else { "" },
-                c.instructions
+                c.instructions,
+                c.el_instructions[0],
+                c.el_instructions[1],
+                c.el_instructions[3]
             );
             if matches!(reason, StopReason::Breakpoint(_)) {
                 for row in c.x.chunks(4).enumerate() {

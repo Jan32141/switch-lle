@@ -127,6 +127,8 @@ pub struct Core {
     /// Waiting in WFI/WFE.
     pub waiting: bool,
     pub event_register: bool,
+    /// Instructions executed per exception level (diagnostics).
+    pub el_instructions: [u64; 4],
     pub irq_line: bool,
     pub fiq_line: bool,
     pub instructions: u64,
@@ -195,6 +197,7 @@ impl Core {
             halted: true,
             waiting: false,
             event_register: false,
+            el_instructions: [0; 4],
             irq_line: false,
             fiq_line: false,
             instructions: 0,
@@ -528,6 +531,7 @@ impl Core {
                 }
                 self.hit_breakpoint = false;
             }
+            self.el_instructions[self.el as usize & 3] += 1;
             self.step(bus);
             done += 1;
         }
