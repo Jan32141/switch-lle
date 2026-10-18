@@ -106,6 +106,15 @@ impl Aes {
         Aes { rounds, round_keys }
     }
 
+    /// Round key `r` (0..=rounds) of the expanded schedule.
+    pub fn round_key(&self, r: usize) -> [u8; 16] {
+        self.round_keys[r]
+    }
+
+    pub fn rounds(&self) -> usize {
+        self.rounds
+    }
+
     pub fn encrypt_block(&self, block: &mut [u8; 16]) {
         add_round_key(block, &self.round_keys[0]);
         for r in 1..self.rounds {

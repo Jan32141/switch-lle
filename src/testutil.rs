@@ -26,7 +26,7 @@ pub fn assemble(target: &str, src: &str, base: u64) -> Vec<u8> {
     let bin = dir.join(format!("t{}.bin", id));
     std::fs::write(&s, src).unwrap();
     let mut cc = Command::new("clang");
-    cc.args(["--target", target, "-c", "-o"]).arg(&o).arg(&s);
+    cc.arg(format!("--target={}", target)).args(["-c", "-o"]).arg(&o).arg(&s);
     if target.starts_with("aarch64") {
         cc.arg("-march=armv8-a+crypto");
     }

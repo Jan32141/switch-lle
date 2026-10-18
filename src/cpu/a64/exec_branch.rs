@@ -69,8 +69,8 @@ impl Core {
                 self.pc = t;
             }
             (2, 0, 0) => self.pc = self.xr(rn),
-            (4, 0, 0x1f) if rn == 0x1f => return self.eret(),
-            (5, 0, 0x1f) if rn == 0x1f => return Err(self.undefined()), // DRPS
+            (4, 0, 0) if rn == 0x1f => return self.eret(),
+            (5, 0, 0) if rn == 0x1f => return Err(self.undefined()), // DRPS
             _ => return Err(self.undefined()),
         }
         Ok(())
