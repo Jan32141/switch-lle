@@ -184,12 +184,8 @@ impl Machine {
         if !self.bpmp.halted {
             return false;
         }
-        let deadline = self
-            .cores
-            .iter()
-            .filter(|c| !c.halted && !c.stopped)
-            .filter_map(|c| c.next_timer_deadline())
-            .min();
+        let deadline =
+            self.cores.iter().filter(|c| !c.halted && !c.stopped).filter_map(|c| c.next_timer_deadline()).min();
         match deadline {
             Some(d) => {
                 let wait = self.bus.clock.ticks_until_cnt(d).max(1);

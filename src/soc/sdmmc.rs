@@ -335,7 +335,7 @@ impl Card {
                     d[3 + 2 * (5 - g)] = 0x1f;
                 }
                 d[13] = 0x1f; // group 1 support (SDR12..SDR104/DDR50)
-                // selected function per group in bytes 14..16 (4 bits each)
+                              // selected function per group in bytes 14..16 (4 bits each)
                 let sel = arg & 0x00ff_ffff;
                 d[16] = (sel & 0xf) as u8 | (((sel >> 4) & 0xf) as u8) << 4;
                 d[15] = ((sel >> 8) & 0xf) as u8 | (((sel >> 12) & 0xf) as u8) << 4;
@@ -376,7 +376,8 @@ impl Card {
             }
             16 => (Resp::R1(st), DataPhase::None),
             17 | 18 => {
-                let count = if idx == 17 { 1 } else { self.block_count_preset.take().map(|c| c as usize).unwrap_or(blk_count) };
+                let count =
+                    if idx == 17 { 1 } else { self.block_count_preset.take().map(|c| c as usize).unwrap_or(blk_count) };
                 let a = addr(self);
                 let len = count * blk_size.max(1);
                 let part = self.current_part;
@@ -399,7 +400,8 @@ impl Card {
                 (Resp::R1(st), DataPhase::None)
             }
             24 | 25 => {
-                let count = if idx == 24 { 1 } else { self.block_count_preset.take().map(|c| c as usize).unwrap_or(blk_count) };
+                let count =
+                    if idx == 24 { 1 } else { self.block_count_preset.take().map(|c| c as usize).unwrap_or(blk_count) };
                 let a = addr(self);
                 let len = count * blk_size.max(1);
                 self.state = CardState::Rcv;
@@ -648,7 +650,13 @@ impl Sdmmc {
         if !is64 {
             desc &= 0xffff_ffff;
         }
-        let desc_len = if self.r16(HOST_CONTROL2) & (1 << 12) != 0 && is64 { 16 } else if is64 { 12 } else { 8 };
+        let desc_len = if self.r16(HOST_CONTROL2) & (1 << 12) != 0 && is64 {
+            16
+        } else if is64 {
+            12
+        } else {
+            8
+        };
         for _ in 0..4096 {
             let mut d = [0u8; 16];
             ctx.mem.read_bytes(desc, &mut d[..desc_len]);
@@ -891,4 +899,122 @@ impl Mmio for Sdmmc {
             0
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::Bus;
+    use crate::soc::map::SDMMC4_BASE;
+
+    const B: u64 = SDMMC4_BASE;
+
+    fn w32(bus: &mut Bus, off: u32, v: u32) {
+        bus.write(B + off as u64, 4, v as u64, 4);
+    }
+    fn w16(bus: &mut Bus, off: u32, v: u16) {
+        bus.write(B + off as u64, 2, v as u64, 4);
+    }
+    fn r32(bus: &mut Bus, off: u32) -> u32 {
+        bus.read(B + off as u64, 4, 4) as u32
+    }
+
+    /// Issue a command the way the Tegra drivers do: argument, then a
+    /// combined 32-bit TRANSFER_MODE | COMMAND << 16 write.
+    fn cmd(bus: &mut Bus, idx: u32, arg: u32, flags: u32, tm: u32) -> u32 {
+        w32(bus, 0x30, 0xffff_ffff); // clear all interrupts
+        w32(bus, ARGUMENT, arg);
+        w32(bus, TRANSFER_MODE, tm | (((idx << 8) | flags) << 16));
+        let st = r32(bus, 0x30);
+        assert_eq!(st & 1, 1, "CMD{} did not complete (status {:#x})", idx, st);
+        r32(bus, RESPONSE)
+    }
+
+    fn setup() -> Bus {
+        let mut bus = Bus::new(false, 16 << 20);
+        let boot0: Vec<u8> = (0..4 << 20).map(|i| (i / 512) as u8 ^ (i as u8)).collect();
+        let user: Vec<u8> = vec![0x5a; 1 << 20];
+        bus.dev.sdmmc[3].attach(Card::new(
+            CardKind::Emmc,
+            vec![Storage::Memory(user), Storage::Memory(boot0), Storage::Memory(vec![0; 4 << 20])],
+        ));
+        bus
+    }
+
+    fn expected_boot0(lba: usize, len: usize) -> Vec<u8> {
+        (lba * 512..lba * 512 + len).map(|i| (i / 512) as u8 ^ (i as u8)).collect()
+    }
+
+    #[test]
+    fn emmc_init_and_transfers() {
+        let mut bus = setup();
+        w16(&mut bus, CLOCK_CONTROL, 1);
+        assert_eq!(r32(&mut bus, CLOCK_CONTROL) & 2, 2, "internal clock stable");
+        assert_ne!(r32(&mut bus, 0x24) & (1 << 16), 0, "card present");
+
+        cmd(&mut bus, 0, 0, 0, 0);
+        let ocr = cmd(&mut bus, 1, 0x40ff_8080, 0x02, 0);
+        assert_ne!(ocr & (1 << 31), 0, "power-up done");
+        cmd(&mut bus, 2, 0, 0x09, 0);
+        cmd(&mut bus, 3, 1 << 16, 0x1a, 0);
+        cmd(&mut bus, 7, 1 << 16, 0x1b, 0);
+        // EXT_CSD via PIO
+        w16(&mut bus, BLOCK_SIZE, 512);
+        cmd(&mut bus, 8, 0, 0x3a, TM_READ_FLAG);
+        let mut ext = vec![];
+        for _ in 0..128 {
+            ext.extend_from_slice(&r32(&mut bus, BUFFER_DATA_PORT).to_le_bytes());
+        }
+        assert_eq!(u32::from_le_bytes(ext[212..216].try_into().unwrap()), 2048, "SEC_COUNT");
+        assert_ne!(r32(&mut bus, 0x30) & 2, 0, "transfer complete after PIO");
+
+        // Select BOOT0 and read LBA 3 with SDMA.
+        cmd(&mut bus, 6, (3 << 24) | (179 << 16) | (1 << 8), 0x1b, 0);
+        w32(&mut bus, SDMA_ADDR, 0x8000_1000);
+        cmd(&mut bus, 17, 3, 0x3a, TM_READ_FLAG | TM_DMA_EN as u32);
+        let mut buf = vec![0u8; 512];
+        bus.read_bytes(0x8000_1000, &mut buf);
+        assert_eq!(buf, expected_boot0(3, 512));
+
+        // Two blocks with ADMA2 (32-bit descriptors), split over two buffers.
+        let desc: Vec<u8> = [
+            (0x0021u16, 512u16, 0x8000_2000u32), // valid, tran
+            (0x0023, 512, 0x8000_3000),          // valid, end, tran
+        ]
+        .iter()
+        .flat_map(|&(attr, len, addr)| {
+            let mut d = attr.to_le_bytes().to_vec();
+            d.extend_from_slice(&len.to_le_bytes());
+            d.extend_from_slice(&addr.to_le_bytes());
+            d
+        })
+        .collect();
+        bus.load(0x8000_0800, &desc);
+        bus.write(B + HOST_CONTROL as u64, 1, 2 << 3, 4); // ADMA2 32-bit
+        w32(&mut bus, ADMA_ADDR, 0x8000_0800);
+        w16(&mut bus, BLOCK_COUNT, 2);
+        cmd(&mut bus, 18, 10, 0x3a, TM_READ_FLAG | (TM_DMA_EN | TM_BLK_CNT_EN | TM_MULTI) as u32);
+        bus.read_bytes(0x8000_2000, &mut buf);
+        assert_eq!(buf, expected_boot0(10, 512));
+        bus.read_bytes(0x8000_3000, &mut buf);
+        assert_eq!(buf, expected_boot0(11, 512));
+
+        // PIO write to BOOT0 LBA 7, then read it back by DMA.
+        bus.write(B + HOST_CONTROL as u64, 1, 0, 4);
+        cmd(&mut bus, 24, 7, 0x3a, 0);
+        for k in 0..128u32 {
+            w32(&mut bus, BUFFER_DATA_PORT, 0xa5a5_0000 | k);
+        }
+        w32(&mut bus, SDMA_ADDR, 0x8000_4000);
+        cmd(&mut bus, 17, 7, 0x3a, TM_READ_FLAG | TM_DMA_EN as u32);
+        bus.read_bytes(0x8000_4000, &mut buf);
+        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 0xa5a5_0001);
+
+        // Unknown command reports a timeout error.
+        w32(&mut bus, 0x30, 0xffff_ffff);
+        w32(&mut bus, TRANSFER_MODE, (60 << 8 | 0x1a) << 16);
+        assert_ne!(r32(&mut bus, 0x30) & ((ERR_CMD_TIMEOUT as u32) << 16), 0);
+    }
+
+    const TM_READ_FLAG: u32 = 1 << 4;
 }

@@ -146,7 +146,8 @@ impl Core {
                 if !sf && n != 0 {
                     return Err(self.undefined());
                 }
-                let Some((imm, _)) = decode_bit_masks(n, bits(i, 15, 10), bits(i, 21, 16), true, if sf { 64 } else { 32 })
+                let Some((imm, _)) =
+                    decode_bit_masks(n, bits(i, 15, 10), bits(i, 21, 16), true, if sf { 64 } else { 32 })
                 else {
                     return Err(self.undefined());
                 };
@@ -175,9 +176,9 @@ impl Core {
                 let pos = hw * 16;
                 let imm = (bits(i, 20, 5) as u64) << pos;
                 let r = match opc {
-                    0 => !imm,                                          // MOVN
-                    2 => imm,                                           // MOVZ
-                    3 => (self.xr(rd) & !(0xffffu64 << pos)) | imm,     // MOVK
+                    0 => !imm,                                      // MOVN
+                    2 => imm,                                       // MOVZ
+                    3 => (self.xr(rd) & !(0xffffu64 << pos)) | imm, // MOVK
                     _ => return Err(self.undefined()),
                 };
                 self.set_reg(sf, rd, r);

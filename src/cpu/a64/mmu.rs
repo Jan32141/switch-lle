@@ -126,11 +126,7 @@ impl Core {
         let ia_bits = 64 - tsz;
         // Range check: upper bits must be all 0 (TTBR0) or all 1 (TTBR1).
         let upper = va >> ia_bits;
-        let upper_ok = if regime == 1 && (va >> 55) & 1 != 0 {
-            upper == (u64::MAX >> ia_bits)
-        } else {
-            upper == 0
-        };
+        let upper_ok = if regime == 1 && (va >> 55) & 1 != 0 { upper == (u64::MAX >> ia_bits) } else { upper == 0 };
         if !upper_ok {
             return Err(fault0);
         }

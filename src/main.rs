@@ -57,7 +57,7 @@ fn parse_num(s: &str) -> Result<u64, String> {
 }
 
 fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err(format!("odd-length hex string '{}'", s));
     }
     (0..s.len())
@@ -254,7 +254,9 @@ fn main() -> ExitCode {
     }
 
     match reason {
-        StopReason::PowerOff | StopReason::Idle | StopReason::InstructionLimit | StopReason::Reboot => ExitCode::SUCCESS,
+        StopReason::PowerOff | StopReason::Idle | StopReason::InstructionLimit | StopReason::Reboot => {
+            ExitCode::SUCCESS
+        }
         _ => ExitCode::from(3),
     }
 }

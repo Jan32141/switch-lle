@@ -82,7 +82,11 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
         // A blank eMMC so drivers can still initialise the controller.
         m.bus.dev.sdmmc[3].attach(Card::new(
             CardKind::Emmc,
-            vec![Storage::Memory(vec![0; 16 << 20]), Storage::Memory(vec![0; 4 << 20]), Storage::Memory(vec![0; 4 << 20])],
+            vec![
+                Storage::Memory(vec![0; 16 << 20]),
+                Storage::Memory(vec![0; 4 << 20]),
+                Storage::Memory(vec![0; 4 << 20]),
+            ],
         ));
     }
     if let Some(sd) = &cfg.sd {

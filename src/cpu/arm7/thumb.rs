@@ -36,7 +36,8 @@ impl Arm7 {
                 let rd = (op & 7) as usize;
                 let b = if imm { rn_or_imm } else { self.r[rn_or_imm as usize] };
                 let a = self.r[rs];
-                self.r[rd] = if sub { self.sub_with_flags(a, b, true, true) } else { self.add_with_flags(a, b, false, true) };
+                self.r[rd] =
+                    if sub { self.sub_with_flags(a, b, true, true) } else { self.add_with_flags(a, b, false, true) };
             }
             // Format 3: move/compare/add/subtract immediate
             0b00100..=0b00111 => {
@@ -162,7 +163,8 @@ impl Arm7 {
                 if op & 0x0f00 == 0x0000 {
                     // Format 13: add offset to SP
                     let imm = (op32 & 0x7f) << 2;
-                    self.r[13] = if op & 0x80 != 0 { self.r[13].wrapping_sub(imm) } else { self.r[13].wrapping_add(imm) };
+                    self.r[13] =
+                        if op & 0x80 != 0 { self.r[13].wrapping_sub(imm) } else { self.r[13].wrapping_add(imm) };
                 } else if op & 0x0600 == 0x0400 {
                     // Format 14: push/pop
                     self.thumb_push_pop(bus, op);

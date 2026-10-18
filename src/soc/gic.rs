@@ -113,7 +113,7 @@ impl Gic {
             if id >= 32 && s.targets & (1 << cpu) == 0 {
                 continue;
             }
-            if best.map_or(true, |(_, p, _)| s.priority < p) {
+            if best.is_none_or(|(_, p, _)| s.priority < p) {
                 best = Some((id as u32, s.priority, s.group1));
             }
         }
@@ -232,7 +232,13 @@ impl Gic {
             }),
             0x800..=0xbf8 => (0..4).fold(0, |acc, i| {
                 let id = o - 0x800 + i;
-                let t = if id < 32 { 1u32 << cpu } else if id < NUM_IRQS { self.st_ref(cpu, id).targets as u32 } else { 0 };
+                let t = if id < 32 {
+                    1u32 << cpu
+                } else if id < NUM_IRQS {
+                    self.st_ref(cpu, id).targets as u32
+                } else {
+                    0
+                };
                 acc | (t << (8 * i))
             }),
             0xc00..=0xcfc => (0..16).fold(0, |acc, i| {

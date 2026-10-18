@@ -475,12 +475,7 @@ impl Core {
         let spsr = self.spsr[t];
         let ret = self.elr[t];
         if spsr & (1 << 4) != 0 {
-            crate::error!(
-                "core{}: ERET to AArch32 (SPSR {:#x}, ELR {:#x}) is not supported",
-                self.id,
-                spsr,
-                ret
-            );
+            crate::error!("core{}: ERET to AArch32 (SPSR {:#x}, ELR {:#x}) is not supported", self.id, spsr, ret);
             self.stopped = true;
             return Err(Abort);
         }
@@ -518,8 +513,13 @@ impl Core {
                     break;
                 }
             }
-            if (self.irq_line || self.fiq_line) && self.check_interrupts() {
-                continue;
+            if self.irq_line || self.fiq_line {
+                // The lines were sampled at the start of the slice; resample
+                // before acting on them (the handler may have acked/EOId).
+                self.refresh_irq_lines(bus);
+                if self.check_interrupts() {
+                    continue;
+                }
             }
             if !self.breakpoints.is_empty() && self.breakpoints.contains(&self.pc) {
                 if !self.hit_breakpoint {
@@ -568,15 +568,25 @@ impl Core {
         bus.clock.cntpct()
     }
 
+    /// Push this core's timer outputs into the GIC and resample its IRQ/FIQ
+    /// outputs for this core.
+    pub fn refresh_irq_lines(&mut self, bus: &mut Bus) {
+        use crate::soc::gic;
+        let t = self.timer_outputs(bus.clock.cntpct());
+        let g = &mut bus.dev.gic;
+        g.set_ppi(self.id, gic::PPI_NS_PHYS_TIMER, t[0]);
+        g.set_ppi(self.id, gic::PPI_VIRT_TIMER, t[1]);
+        g.set_ppi(self.id, gic::PPI_HYP_TIMER, t[2]);
+        g.set_ppi(self.id, gic::PPI_SEC_PHYS_TIMER, t[3]);
+        let (irq, fiq) = g.outputs(self.id);
+        self.irq_line = irq;
+        self.fiq_line = fiq;
+    }
+
     /// Recompute timer interrupt outputs: (phys NS, virt, hyp, secure phys).
     pub fn timer_outputs(&self, count: u64) -> [bool; 4] {
         let vcount = count.wrapping_sub(self.cntvoff_el2);
-        [
-            self.cntp.asserted(count),
-            self.cntv.asserted(vcount),
-            self.cnthp.asserted(count),
-            self.cntps.asserted(count),
-        ]
+        [self.cntp.asserted(count), self.cntv.asserted(vcount), self.cnthp.asserted(count), self.cntps.asserted(count)]
     }
 
     /// Earliest counter value at which an enabled, unmasked timer fires.

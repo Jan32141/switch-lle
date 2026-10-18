@@ -16,7 +16,7 @@ impl Core {
     #[inline]
     pub fn set_velem(&mut self, reg: u32, idx: usize, ebytes: usize, val: u64) {
         let sh = idx * ebytes * 8;
-        let mask: u128 = if ebytes == 8 { u64::MAX as u128 } else { ((1u128 << (ebytes * 8)) - 1) as u128 };
+        let mask: u128 = if ebytes == 8 { u64::MAX as u128 } else { (1u128 << (ebytes * 8)) - 1 };
         let r = &mut self.vreg[reg as usize];
         *r = (*r & !(mask << sh)) | (((val as u128) & mask) << sh);
     }
@@ -404,7 +404,7 @@ impl Core {
         for r in 0..rpt {
             for e in 0..elements {
                 for s in 0..selem {
-                    let t = (rt + r as u32 + s as u32) % 32;
+                    let t = (rt + r + s) % 32;
                     if l {
                         let v = self.read_mem(bus, addr, ebytes)?;
                         self.set_velem(t, e, ebytes, v);

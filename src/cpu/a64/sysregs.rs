@@ -366,6 +366,10 @@ impl Core {
                 self.sysreg_store.insert(key, v);
             }
         }
+        if (key >> 7) & 0xf == 14 {
+            // Generic timer register: update the interrupt line right away.
+            self.refresh_irq_lines(bus);
+        }
         Ok(())
     }
 

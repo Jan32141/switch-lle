@@ -157,7 +157,10 @@ impl SecurityEngine {
         for i in 0..n.min(64) {
             let mut e = [0u8; 8];
             ctx.mem.read_bytes(ll_addr as u64 + 4 + 8 * i as u64, &mut e);
-            out.push((u32::from_le_bytes(e[0..4].try_into().unwrap()), u32::from_le_bytes(e[4..8].try_into().unwrap())));
+            out.push((
+                u32::from_le_bytes(e[0..4].try_into().unwrap()),
+                u32::from_le_bytes(e[4..8].try_into().unwrap()),
+            ));
         }
         out
     }
@@ -224,8 +227,7 @@ impl SecurityEngine {
         } else {
             Vec::new()
         };
-        let mut vctram: [u8; 16] =
-            self.keyslots[slot].bytes(if iv_updated { 12 } else { 8 }, 4).try_into().unwrap();
+        let mut vctram: [u8; 16] = self.keyslots[slot].bytes(if iv_updated { 12 } else { 8 }, 4).try_into().unwrap();
         let mut ctr = [0u8; 16];
         for i in 0..4 {
             ctr[4 * i..4 * i + 4].copy_from_slice(&self.regs.get(CRYPTO_LINEAR_CTR + 4 * i as u32).to_le_bytes());
@@ -275,7 +277,8 @@ impl SecurityEngine {
         // Chaining value and counter are left in the hardware for the next op.
         self.keyslots[slot].set_bytes(12, &vctram);
         for i in 0..4 {
-            self.regs.set(CRYPTO_LINEAR_CTR + 4 * i as u32, u32::from_le_bytes(ctr[4 * i..4 * i + 4].try_into().unwrap()));
+            self.regs
+                .set(CRYPTO_LINEAR_CTR + 4 * i as u32, u32::from_le_bytes(ctr[4 * i..4 * i + 4].try_into().unwrap()));
         }
         match dst {
             DST_MEMORY => self.scatter_output(ctx, &out),
@@ -518,7 +521,11 @@ mod tests {
             let mut c = env.ctx();
             for i in 0..4 {
                 se.write(CRYPTO_KEYTABLE_ADDR, (3 << 4) | i, &mut c);
-                se.write(CRYPTO_KEYTABLE_DATA, u32::from_le_bytes(key[4 * i as usize..4 * i as usize + 4].try_into().unwrap()), &mut c);
+                se.write(
+                    CRYPTO_KEYTABLE_DATA,
+                    u32::from_le_bytes(key[4 * i as usize..4 * i as usize + 4].try_into().unwrap()),
+                    &mut c,
+                );
             }
         }
         env.mem.write_bytes(IN_BUF, &pt);
@@ -542,14 +549,18 @@ mod tests {
             let mut c = env.ctx();
             for i in 0..4u32 {
                 se.write(CRYPTO_KEYTABLE_ADDR, (3 << 4) | 8 | i, &mut c);
-                se.write(CRYPTO_KEYTABLE_DATA, u32::from_le_bytes(iv[4 * i as usize..4 * i as usize + 4].try_into().unwrap()), &mut c);
+                se.write(
+                    CRYPTO_KEYTABLE_DATA,
+                    u32::from_le_bytes(iv[4 * i as usize..4 * i as usize + 4].try_into().unwrap()),
+                    &mut c,
+                );
             }
         }
         let cbc = run(&mut se, &mut env, ALG_AES << 12, (3 << 24) | 0x144);
         assert_eq!(cbc, hex("7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2"));
         // CBC decrypt back
         env.mem.write_bytes(IN_BUF, &cbc);
-        let dec = run(&mut se, &mut env, (ALG_AES << 8) | 0, (3 << 24) | 0x66);
+        let dec = run(&mut se, &mut env, (ALG_AES << 8), (3 << 24) | 0x66);
         assert_eq!(dec, pt);
 
         // CTR, counter f0f1..ff
@@ -558,7 +569,11 @@ mod tests {
         {
             let mut c = env.ctx();
             for i in 0..4u32 {
-                se.write(CRYPTO_LINEAR_CTR + 4 * i, u32::from_le_bytes(ctr[4 * i as usize..4 * i as usize + 4].try_into().unwrap()), &mut c);
+                se.write(
+                    CRYPTO_LINEAR_CTR + 4 * i,
+                    u32::from_le_bytes(ctr[4 * i as usize..4 * i as usize + 4].try_into().unwrap()),
+                    &mut c,
+                );
             }
         }
         let out = run(&mut se, &mut env, ALG_AES << 12, (3 << 24) | 0x91e);

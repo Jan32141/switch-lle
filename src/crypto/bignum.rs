@@ -192,7 +192,7 @@ mod tests {
     fn small_modpow() {
         assert_eq!(modpow(&[4], &[13], &[497]), vec![445]);
         assert_eq!(modpow(&[3], &[200], &[1000]), vec![1]); // even modulus path
-        // (2^64 - 59) is prime; Fermat: a^(p-1) = 1
+                                                            // (2^64 - 59) is prime; Fermat: a^(p-1) = 1
         let p = [0xffff_ffc5u32, 0xffff_ffff];
         let e = [0xffff_ffc4u32, 0xffff_ffff];
         assert_eq!(modpow(&[12345, 678], &e, &p), vec![1, 0]);

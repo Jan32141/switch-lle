@@ -65,7 +65,7 @@ impl Pmc {
                 self.rtc_shadow_seconds = secs as u32;
                 secs as u32
             }
-            0x08 => self.rtc_shadow_seconds, // SECONDS (shadowed copy)
+            0x08 => self.rtc_shadow_seconds,     // SECONDS (shadowed copy)
             0x10 => ((us / 1000) % 1000) as u32, // MILLI_SECONDS
             0x0c => 0,                           // BUSY
             _ => self.rtc.get(off),

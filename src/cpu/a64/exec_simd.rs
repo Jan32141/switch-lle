@@ -633,9 +633,9 @@ impl Core {
                 (false, 2) => n | m,
                 (false, _) => n | !m,
                 (true, 0) => n ^ m,
-                (true, 1) => (d & n) | (!d & m),  // BSL
-                (true, 2) => (d & !m) | (n & m),  // BIT
-                (true, _) => (d & m) | (n & !m),  // BIF
+                (true, 1) => (d & n) | (!d & m), // BSL
+                (true, 2) => (d & !m) | (n & m), // BIT
+                (true, _) => (d & m) | (n & !m), // BIF
             };
             self.vfinish(rd, q);
             return Ok(());
@@ -653,9 +653,13 @@ impl Core {
             (0b10000, true) => self.vmap2(rd, rn, rm, q, eb, |a, b, _| a.wrapping_sub(b)),
             (0b10001, true) => self.vmap2(rd, rn, rm, q, eb, |a, b, _| if a == b { u64::MAX } else { 0 }),
             (0b10001, false) => self.vmap2(rd, rn, rm, q, eb, |a, b, _| if a & b != 0 { u64::MAX } else { 0 }),
-            (0b00110, false) => self.vmap2(rd, rn, rm, q, eb, |a, b, _| if sx(a, eb) > sx(b, eb) { u64::MAX } else { 0 }),
+            (0b00110, false) => {
+                self.vmap2(rd, rn, rm, q, eb, |a, b, _| if sx(a, eb) > sx(b, eb) { u64::MAX } else { 0 })
+            }
             (0b00110, true) => self.vmap2(rd, rn, rm, q, eb, |a, b, _| if a > b { u64::MAX } else { 0 }),
-            (0b00111, false) => self.vmap2(rd, rn, rm, q, eb, |a, b, _| if sx(a, eb) >= sx(b, eb) { u64::MAX } else { 0 }),
+            (0b00111, false) => {
+                self.vmap2(rd, rn, rm, q, eb, |a, b, _| if sx(a, eb) >= sx(b, eb) { u64::MAX } else { 0 })
+            }
             (0b00111, true) => self.vmap2(rd, rn, rm, q, eb, |a, b, _| if a >= b { u64::MAX } else { 0 }),
             (0b01100, false) => self.vmap2(rd, rn, rm, q, eb, |a, b, _| if sx(a, eb) > sx(b, eb) { a } else { b }),
             (0b01100, true) => self.vmap2(rd, rn, rm, q, eb, |a, b, _| a.max(b)),
@@ -671,7 +675,8 @@ impl Core {
             (0b00001, false) => {
                 // SQADD
                 self.vmap2(rd, rn, rm, q, eb, |a, b, _| {
-                    let r = (sx(a, eb) as i128 + sx(b, eb) as i128).clamp(-(1i128 << (bits_e - 1)), (1i128 << (bits_e - 1)) - 1);
+                    let r = (sx(a, eb) as i128 + sx(b, eb) as i128)
+                        .clamp(-(1i128 << (bits_e - 1)), (1i128 << (bits_e - 1)) - 1);
                     r as u64 & m
                 })
             }
@@ -837,9 +842,9 @@ impl Core {
             let b = ext(self.velem(rm, part * lanes + e, eb));
             let d = self.velem(rd, e, eb * 2);
             let r = match opcode {
-                0b0000 => a.wrapping_add(b),               // [SU]ADDL
-                0b0010 => a.wrapping_sub(b),               // [SU]SUBL
-                0b1100 => a.wrapping_mul(b),               // [SU]MULL
+                0b0000 => a.wrapping_add(b),                 // [SU]ADDL
+                0b0010 => a.wrapping_sub(b),                 // [SU]SUBL
+                0b1100 => a.wrapping_mul(b),                 // [SU]MULL
                 0b1000 => d.wrapping_add(a.wrapping_mul(b)), // [SU]MLAL
                 0b1010 => d.wrapping_sub(a.wrapping_mul(b)), // [SU]MLSL
                 0b0111 => {
@@ -871,11 +876,41 @@ impl Core {
             // Scalar forms operate on a single element of size `eb`.
             let a = self.velem(rn, 0, eb);
             let r = match (u, opcode) {
-                (false, 0b01001) => if a == 0 { u64::MAX } else { 0 },
-                (false, 0b01000) => if sx(a, eb) > 0 { u64::MAX } else { 0 },
-                (true, 0b01000) => if sx(a, eb) >= 0 { u64::MAX } else { 0 },
-                (true, 0b01001) => if sx(a, eb) <= 0 { u64::MAX } else { 0 },
-                (false, 0b01010) => if sx(a, eb) < 0 { u64::MAX } else { 0 },
+                (false, 0b01001) => {
+                    if a == 0 {
+                        u64::MAX
+                    } else {
+                        0
+                    }
+                }
+                (false, 0b01000) => {
+                    if sx(a, eb) > 0 {
+                        u64::MAX
+                    } else {
+                        0
+                    }
+                }
+                (true, 0b01000) => {
+                    if sx(a, eb) >= 0 {
+                        u64::MAX
+                    } else {
+                        0
+                    }
+                }
+                (true, 0b01001) => {
+                    if sx(a, eb) <= 0 {
+                        u64::MAX
+                    } else {
+                        0
+                    }
+                }
+                (false, 0b01010) => {
+                    if sx(a, eb) < 0 {
+                        u64::MAX
+                    } else {
+                        0
+                    }
+                }
                 (false, 0b01011) => sx(a, eb).unsigned_abs(),
                 (true, 0b01011) => (sx(a, eb) as u64).wrapping_neg(),
                 (false, 0b11101) if size >> 1 == 0 => {
@@ -895,7 +930,15 @@ impl Core {
                 }
                 _ => return Err(self.undefined()),
             };
-            let eb_out = if opcode == 0b11101 { if size & 1 == 0 { 4 } else { 8 } } else { eb };
+            let eb_out = if opcode == 0b11101 {
+                if size & 1 == 0 {
+                    4
+                } else {
+                    8
+                }
+            } else {
+                eb
+            };
             self.set_vscalar(rd, eb_out, (r & emask(eb_out)) as u128);
             return Ok(());
         }
@@ -998,7 +1041,14 @@ impl Core {
                 self.vreg[rd as usize] = v;
                 return Ok(());
             }
-            (_, 0b11101) | (_, 0b11011) | (_, 0b11010) | (_, 0b01111) | (_, 0b11000) | (_, 0b11001) | (_, 0b11100) | (_, 0b11111) => {
+            (_, 0b11101)
+            | (_, 0b11011)
+            | (_, 0b11010)
+            | (_, 0b01111)
+            | (_, 0b11000)
+            | (_, 0b11001)
+            | (_, 0b11100)
+            | (_, 0b11111) => {
                 return self.simd_fp_two_misc(i);
             }
             _ => return Err(self.undefined()),
@@ -1021,7 +1071,9 @@ impl Core {
         let bits64 = sz;
         let r = self.rmode();
         let f: Box<dyn Fn(u64) -> u64> = match (u, a_bit, opcode) {
-            (false, false, 0b11101) => Box::new(move |v| from(if bits64 { v as i64 as f64 } else { v as u32 as i32 as f64 })), // SCVTF
+            (false, false, 0b11101) => {
+                Box::new(move |v| from(if bits64 { v as i64 as f64 } else { v as u32 as i32 as f64 }))
+            } // SCVTF
             (true, false, 0b11101) => Box::new(move |v| from(if bits64 { v as f64 } else { v as u32 as f64 })), // UCVTF
             (false, true, 0b11011) => Box::new(move |v| fp_to_int(to(v), Round::Zero, true, bits64)), // FCVTZS
             (true, true, 0b11011) => Box::new(move |v| fp_to_int(to(v), Round::Zero, false, bits64)), // FCVTZU
@@ -1116,12 +1168,48 @@ impl Core {
         let r = match (u, opcode) {
             (false, 0b10000) => a.wrapping_add(b),
             (true, 0b10000) => a.wrapping_sub(b),
-            (true, 0b10001) => if a == b { u64::MAX } else { 0 },
-            (false, 0b10001) => if a & b != 0 { u64::MAX } else { 0 },
-            (false, 0b00110) => if (a as i64) > (b as i64) { u64::MAX } else { 0 },
-            (true, 0b00110) => if a > b { u64::MAX } else { 0 },
-            (false, 0b00111) => if (a as i64) >= (b as i64) { u64::MAX } else { 0 },
-            (true, 0b00111) => if a >= b { u64::MAX } else { 0 },
+            (true, 0b10001) => {
+                if a == b {
+                    u64::MAX
+                } else {
+                    0
+                }
+            }
+            (false, 0b10001) => {
+                if a & b != 0 {
+                    u64::MAX
+                } else {
+                    0
+                }
+            }
+            (false, 0b00110) => {
+                if (a as i64) > (b as i64) {
+                    u64::MAX
+                } else {
+                    0
+                }
+            }
+            (true, 0b00110) => {
+                if a > b {
+                    u64::MAX
+                } else {
+                    0
+                }
+            }
+            (false, 0b00111) => {
+                if (a as i64) >= (b as i64) {
+                    u64::MAX
+                } else {
+                    0
+                }
+            }
+            (true, 0b00111) => {
+                if a >= b {
+                    u64::MAX
+                } else {
+                    0
+                }
+            }
             (true, 0b01000) => {
                 let sh = (b & 0xff) as u8 as i8 as i32;
                 if sh >= 0 {
@@ -1228,7 +1316,17 @@ impl Core {
                 let fb = shr;
                 let sz = esize_log == 3;
                 let to = move |v: u64| -> u64 {
-                    let x = if u { if sz { v as f64 } else { v as u32 as f64 } } else if sz { v as i64 as f64 } else { v as u32 as i32 as f64 };
+                    let x = if u {
+                        if sz {
+                            v as f64
+                        } else {
+                            v as u32 as f64
+                        }
+                    } else if sz {
+                        v as i64 as f64
+                    } else {
+                        v as u32 as i32 as f64
+                    };
                     let x = x / (2f64).powi(fb as i32);
                     if sz {
                         x.to_bits()

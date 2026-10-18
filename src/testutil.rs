@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 pub fn have_toolchain() -> bool {
-    Command::new("clang").arg("--version").output().is_ok() && Command::new("llvm-objcopy").arg("--version").output().is_ok()
+    Command::new("clang").arg("--version").output().is_ok()
+        && Command::new("llvm-objcopy").arg("--version").output().is_ok()
 }
 
 fn tmpdir() -> PathBuf {

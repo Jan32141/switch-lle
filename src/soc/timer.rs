@@ -121,7 +121,7 @@ impl Mmio for Timer {
             }
             return;
         }
-        if off >= 0x100 && off < 0x200 {
+        if (0x100..0x200).contains(&off) {
             crate::trace!("watchdog write {:#x} = {:#x}", off, val);
         }
         self.regs.set(off, val);

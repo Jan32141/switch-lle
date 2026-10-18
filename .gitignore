@@ -1,4 +1,3 @@
 /target
-*.bin.out
 *.ppm
-/tests/fw/build
+/fw/build

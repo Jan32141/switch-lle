@@ -38,7 +38,11 @@ impl Mmio for Flow {
         if off == HALT_COP_EVENTS {
             let halt = mode != 0;
             if halt != ctx.sig.bpmp_halted {
-                crate::info!("FLOW: BPMP {} (HALT_COP_EVENTS = {:#010x})", if halt { "halted" } else { "resumed" }, val);
+                crate::info!(
+                    "FLOW: BPMP {} (HALT_COP_EVENTS = {:#010x})",
+                    if halt { "halted" } else { "resumed" },
+                    val
+                );
             }
             ctx.sig.bpmp_halted = halt;
         } else if let Some(core) = HALT_CPU_EVENTS.iter().position(|&o| o == off) {

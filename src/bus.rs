@@ -165,7 +165,7 @@ impl Bus {
     /// Is `addr` normal RAM (cacheable memory, not MMIO)?
     #[inline]
     pub fn is_ram(&self, addr: u64) -> bool {
-        (addr >= IRAM_BASE && addr < IRAM_BASE + IRAM_SIZE)
+        (IRAM_BASE..IRAM_BASE + IRAM_SIZE).contains(&addr)
             || (addr >= DRAM_BASE && addr < DRAM_BASE + self.mem.dram.size())
     }
 
@@ -257,7 +257,7 @@ impl Bus {
             return;
         }
         if !Self::is_mmio(addr) {
-            if !(addr >= IROM_BASE && addr < IROM_BASE + IROM_SIZE) {
+            if !(IROM_BASE..IROM_BASE + IROM_SIZE).contains(&addr) {
                 self.note_unmapped(addr);
             }
             return;

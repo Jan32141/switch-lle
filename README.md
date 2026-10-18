@@ -1,0 +1,184 @@
+# switch-lle
+
+A **low-level (hardware) emulator** for the Nintendo Switch's SoC, the NVIDIA
+Tegra X1 (T210 "Erista", with the T210B01 "Mariko" ID selectable).
+
+High-level emulators (yuzu, Ryujinx, …) re-implement the Horizon OS *services*
+and run games on top of that. This project goes the other way. It emulates the
+*hardware* (processors, buses and peripheral registers) so that the real boot
+chain can run unmodified: the BootROM, RCM payloads, package1, the Secure
+Monitor and the kernel.
+
+```
+$ make -C fw && cargo run --release -- rcm fw/build/demo.bin
+[uartA] [bpmp] switch-lle demo payload
+[uartA] [bpmp] chip id 21 rev 1 (T210/Erista)
+[uartA] [bpmp] fuse SKU 83, security mode 1
+[uartA] [bpmp] MAX77620 PMIC CID1 = 35
+[uartA] [bpmp] SE SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+[uartA] [bpmp] SE AES-128(FIPS-197) = 69c4e0d86a7b0430d8cdb78070b4c55a
+[uartA] [bpmp] eMMC BOOT0 LBA0: 00000000000000000000000000000000
+[uartA] [bpmp] slept 1000 us
+[uartA] [bpmp] starting CCPLEX (5516 byte image)
+[info ] CAR: CCPLEX core 0 released from reset
+[info ] FLOW: BPMP halted (HALT_COP_EVENTS = 0x40000000)
+[uartA] [a57] core 0 at EL3, MIDR 411fd071
+[uartA] [a57] 3 timer interrupts in 57612 counter ticks
+[uartA] [a57] core 1 online at EL3
+[uartA] [a57] core 2 online at EL3
+[uartA] [a57] core 3 online at EL3
+[uartA] [a57] all 4 cores online
+[uartA] [a57] MMU on, memcpy ok
+[uartA] [a57] powering off via PMIC
+---- stopped: PowerOff
+```
+
+## Clean-room policy
+
+All code in this repository was written from scratch. The design is based on
+publicly documented knowledge:
+
+* the **NVIDIA Tegra X1 Technical Reference Manual** (register layouts of the
+  CAR, PMC, flow controller, SE, SDMMC, I2C, GPIO, fuses, …),
+* the **ARM Architecture Reference Manuals** (ARMv4T for the BPMP, ARMv8-A for
+  the Cortex-A57) and the **GIC-400 / GICv2** specification,
+* the **SD Host Controller**, **SD Physical Layer** and **JEDEC eMMC**
+  specifications,
+* **community research** documented on the switchbrew wiki and in public talks
+  and write-ups: the memory map, the boot chain (BootROM → BCT/package1ldr on
+  the BPMP → TrustZone Secure Monitor on the A57 → kernel), RCM and the
+  payload entry state (payload at `0x40010000`, ARM state), how the BPMP
+  starts the CCPLEX (`SB_AA64_RESET_LOW/HIGH` plus CAR reset release), the
+  EVP exception vectors, the fuse-cache layout, and which board chips sit on
+  which I2C bus (MAX77620 PMIC/RTC, MAX77621 regulators, MAX17050 fuel gauge,
+  BQ24193 charger).
+
+Atmosphère (fusée / Exosphère / Mesosphère) and hekate are well-documented
+real-world consumers of this hardware. They define *what* the emulator has to
+get right: the SE linked-list DMA, keyslots and RSA unit, SDMMC tuning and
+DMA, I2C "normal mode" transfers, CCPLEX bring-up and so on. **No code from
+them, from other emulators, or from Nintendo/NVIDIA is included.** The
+emulator ships no firmware, keys or ROMs. Everything console-specific (the
+BootROM, fuses, eMMC/SD images, keys) has to come from your own console.
+
+There are no third-party crates. AES, SHA-1/224/256 and the RSA big-number
+arithmetic are implemented in `src/crypto` and checked against FIPS/NIST
+vectors.
+
+## What is emulated
+
+| Block | Status |
+|---|---|
+| **BPMP** (ARM7TDMI, ARMv4T) | Full ARM + Thumb ISA, banked modes, exceptions through the EVP vector registers, IRQ/FIQ from the legacy ICTLR |
+| **CCPLEX** 4× Cortex-A57 (ARMv8-A AArch64) | EL0–EL3, sync exceptions/IRQ/FIQ routing (SCR_EL3/HCR_EL2), ERET, VMSAv8-64 stage-1 MMU (4 KiB granule, permissions, AF, faults) with a software TLB, exclusives, generic timers (phys/virt/hyp/secure), WFI/WFE/SEV, full integer ISA, loads/stores, most commonly used AdvSIMD and scalar FP, **AES / SHA-1 / SHA-256 / PMULL** crypto extension |
+| Physical bus | IROM (BootROM), IRAM 256 KiB, sparse DRAM (default 4 GiB), MMIO routing, exclusive monitor |
+| CAR (clock & reset) | Device reset/clock banks with SET/CLR aliases, PLL lock bits, CCPLEX per-core reset → starts cores at the AArch64 reset vector, BPMP reset |
+| Flow controller | BPMP halt/stop, CPU halt requests |
+| PMC + RTC | Power partitions (PWRGATE_TOGGLE/STATUS), MAIN_RST reboot, scratch registers, RTC counters |
+| TMR | TIMERUS µs counter, TMR0–9, watchdog registers |
+| SYSCTR0 | System counter (19.2 MHz) feeding CNTPCT |
+| GIC-400 | Distributor + CPU interface, SGIs/PPIs/SPIs, banking, priorities, IAR/EOIR |
+| ICTLR | BPMP interrupt controller |
+| UART A–E | 16550-style; output printed on stdout |
+| FUSE | Fuse cache (loadable from a dump), sense/read interface, SBK extraction |
+| GPIO | All ports, masked writes, inputs (SD card detect, buttons idle) |
+| I2C 1–6 | Normal-mode master transfers; MAX77620 PMIC (power off/reset), MAX77620 RTC, MAX77621, MAX17050, BQ24193 |
+| **Security Engine** (SE, SE2) | Linked-list DMA; AES-128/192/256 through the generic CRYPTO_CONFIG datapath (ECB/CBC/CTR/CBC-MAC/CMAC), decrypt-into-keyslot, keyslot read/write, SHA-1/224/256 with multi-part continuation, RSA-2048 exp-mod, RNG |
+| **SDMMC 1–4** | SDHCI + Tegra vendor registers (auto-cal, DLL, tuning), PIO/SDMA/ADMA2 (32/64-bit); SD card and eMMC models (BOOT0/BOOT1/USER partitions, EXT_CSD, CMD6 partition switch, CMD23, tuning) backed by image files |
+| MC / EMC | Storage plus status/self-clearing bits so DRAM training code runs |
+| APB_MISC | HIDREV chip ID (Erista/Mariko), strapping, pinmux storage |
+| Display controller | Banked window registers; framebuffer can be dumped to PPM |
+| Everything else | Recorded by a catch-all stub; long polling loops are detected and broken (logged as warnings) so you can see which hardware still needs a model |
+
+### Not yet emulated
+
+* **USB / XUSB** (real RCM over USB). RCM is modelled by placing the payload
+  where the BootROM would put it.
+* **TSEC** (Falcon microcontroller), used for key derivation on newer
+  package1. Needs a Falcon CPU core.
+* **GPU** (GM20B), host1x channels, NVDEC/NVENC/VIC, audio (APE/ADSP), DSI
+  panel and HDMI output beyond framebuffer dumping.
+* **SMMU** translation for device DMA, MC carveout enforcement.
+* **AArch32 lower ELs** (32-bit userland processes).
+* SE context save/restore (sleep), deep sleep (SC7), BPMP cache controller
+  details.
+* Cycle accuracy. The scheduler interleaves processors in time slices, and
+  time is derived from executed instructions (`--ticks-per-us`).
+
+## Building and running
+
+```
+cargo build --release
+```
+
+Run a payload the way RCM would (fusée, hekate, your own code):
+
+```
+switch-lle rcm payload.bin --sd sd.img --fuses fuse_cached.bin
+```
+
+Cold boot from your BootROM dump and eMMC dump:
+
+```
+switch-lle bootrom bootrom.bin --boot0 BOOT0 --boot1 BOOT1 --rawnand rawnand.bin --fuses fuse_cached.bin
+```
+
+Run AArch64 code directly on core 0 at EL3 (Secure Monitor / kernel bring-up):
+
+```
+switch-lle a64 image.bin --addr 0x40030000 --entry 0x40030000
+```
+
+Useful debugging options: `--log debug`, `--trace-bpmp`, `--trace-a64`,
+`--trace-mmio`, `--break-bpmp <addr>`, `--break-a64 <addr>`,
+`--stop-on-undef`, `--fb-dump out.ppm`, `--dump-iram iram.bin`,
+`--keyslot 14=<hex>`, `--load file@addr`, `--mariko`. Run
+`switch-lle --help` for the full list.
+
+By default the guest cannot write to the storage images. Pass `--writable` to
+let it, but only ever on copies of your dumps.
+
+## Source layout
+
+```
+src/
+  cpu/arm7/      BPMP: ARMv4T ARM + Thumb interpreter
+  cpu/a64/       Cortex-A57: AArch64 interpreter
+    mmu.rs         stage-1 translation + TLB
+    sysregs.rs     system registers, generic timer
+    exec_*.rs      instruction groups (dp, branch, ldst, simd/fp/crypto, system)
+  soc/           Tegra X1 peripherals (one file per block, map.rs = memory map)
+  crypto/        AES, SHA, big-number modexp (clean-room)
+  bus.rs         physical address space + MMIO routing
+  machine.rs     BPMP + 4 cores + scheduler, reset/interrupt plumbing
+  loader.rs      boot modes (BootROM / RCM / AArch64)
+fw/              demo firmware in C (BPMP payload + A57 image), built with clang
+tests/           end-to-end test booting the demo firmware
+```
+
+## Tests
+
+```
+cargo test
+```
+
+The CPU tests assemble real ARM, Thumb and A64 code with the host's
+`clang`/`ld.lld`/`llvm-objcopy` and run it on the emulated machine. They cover
+the ALU and flags, memory ops, exclusives, exception levels, MMU faults,
+SIMD/FP, and AES/SHA-256 instructions checked against FIPS vectors. They also
+cover GIC timer interrupts with WFI and the BPMP→CCPLEX hand-off. The SE,
+SDMMC and GIC models have register-level unit tests. `tests/demo_firmware.rs`
+builds `fw/` and boots it end to end. Tests that need the toolchain skip
+themselves if it is missing.
+
+## Roadmap towards booting Atmosphère / Horizon
+
+1. Run real payloads (hekate, fusée) and model each peripheral they poll.
+   The stub/poll-breaker warnings point at what is missing (display/DSI init,
+   remaining CAR/PMC details, SD card FAT access).
+2. TSEC/Falcon core, for package1 key generation.
+3. Exosphère: SE context save, SMMU, PSCI CPU_ON paths through flow/PMC,
+   warmboot.
+4. Mesosphère/Horizon kernel: AArch32 EL0, remaining SIMD/FP, performance
+   (block-based decoding cache or a JIT).
+5. GPU / host1x / display output for the boot logo and beyond.
