@@ -19,10 +19,25 @@ const PRELUDE: &str = "
     .endm
 ";
 
+/// Runs the program with the interpreter and with the JIT and checks both
+/// end in the same state.
 fn run(src: &str) -> Machine {
     let bin = assemble("armv4t-none-eabi", &format!("{}\n{}", PRELUDE, src), BASE);
+    let a = run_bin(&bin, false);
+    let b = run_bin(&bin, true);
+    assert_eq!(a.bpmp.r, b.bpmp.r, "JIT register state differs");
+    assert_eq!(a.bpmp.cpsr, b.bpmp.cpsr, "JIT CPSR differs");
+    assert_eq!(a.bpmp.instructions, b.bpmp.instructions, "JIT instruction count differs");
+    assert_eq!(a.bus.clock.ticks, b.bus.clock.ticks, "JIT clock differs");
+    b
+}
+
+fn run_bin(bin: &[u8], jit: bool) -> Machine {
     let mut m = Machine::new(false, 64 << 20);
-    m.bus.load(BASE, &bin);
+    if jit {
+        m.enable_jit();
+    }
+    m.bus.load(BASE, bin);
     m.start_bpmp(BASE as u32);
     m.bpmp.r[13] = 0x4000_f000;
     for u in m.bus.dev.uart.iter_mut() {

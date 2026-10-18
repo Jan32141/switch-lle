@@ -89,6 +89,8 @@ pub struct PhysMem {
     pub tzram: Ram,
     /// When the BootROM disables IROM access (SB_PIROM_START) reads return 0.
     pub irom_enabled: bool,
+    /// Pages holding JIT-translated code (writes invalidate them).
+    pub code_pages: crate::jit::code_pages::CodePages,
 }
 
 impl PhysMem {
@@ -119,6 +121,7 @@ impl PhysMem {
 
     pub fn write_bytes(&mut self, addr: u64, data: &[u8]) -> bool {
         let len = data.len() as u64;
+        self.code_pages.on_write(addr, data.len());
         if addr >= map::IRAM_BASE && addr + len <= map::IRAM_BASE + map::IRAM_SIZE {
             let o = (addr - map::IRAM_BASE) as usize;
             self.iram.data[o..o + data.len()].copy_from_slice(data);

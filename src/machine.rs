@@ -34,6 +34,9 @@ pub struct Machine {
     pub cores: Vec<Core>,
     pub slice: u64,
     pub bpmp_started: bool,
+    /// BPMP block translator (None = interpreter only).
+    #[cfg(all(target_arch = "x86_64", unix))]
+    pub jit: Option<crate::jit::Jit>,
 }
 
 impl Machine {
@@ -42,7 +45,26 @@ impl Machine {
         bpmp.halted = true;
         let mut bus = Bus::new(mariko, dram_size);
         bus.sig.ccplex_in_reset = [true; 4];
-        Machine { bus, bpmp, cores: (0..4).map(Core::new).collect(), slice: 256, bpmp_started: false }
+        Machine {
+            bus,
+            bpmp,
+            cores: (0..4).map(Core::new).collect(),
+            slice: 256,
+            bpmp_started: false,
+            #[cfg(all(target_arch = "x86_64", unix))]
+            jit: None,
+        }
+    }
+
+    /// Translate BPMP code to host code instead of interpreting it.
+    pub fn enable_jit(&mut self) {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            self.jit = crate::jit::Jit::new();
+            if self.jit.is_none() {
+                crate::warn!("JIT: cannot map executable memory, using the interpreter");
+            }
+        }
     }
 
     /// Start the BPMP at `pc` in ARM state, SVC mode.
@@ -156,6 +178,14 @@ impl Machine {
     }
 
     fn run_bpmp_master(&mut self) -> u64 {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        let n = match &mut self.jit {
+            Some(jit) if !self.bpmp.trace && self.bpmp.breakpoints.is_empty() => {
+                jit.run(&mut self.bpmp, &mut self.bus, self.slice)
+            }
+            _ => self.bpmp.run_ticking(&mut self.bus, self.slice, true),
+        };
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
         let n = self.bpmp.run_ticking(&mut self.bus, self.slice, true);
         if self.bus.sig.bpmp_halted || self.bus.sig.bpmp_in_reset {
             self.bpmp.halted = true;

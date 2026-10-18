@@ -177,6 +177,7 @@ impl Bus {
                 dram: SparseRam::new(dram_size),
                 tzram: Ram::new(TZRAM_SIZE as usize),
                 irom_enabled: true,
+                code_pages: Default::default(),
             },
             dev: Devices::new(mariko, (dram_size >> 20) as u32),
             clock: Clock { ticks: 0, ticks_per_us: 408 },
@@ -219,6 +220,7 @@ impl Bus {
     #[inline]
     pub fn write(&mut self, addr: u64, size: usize, val: u64, cpu: usize) {
         self.clear_exclusive_others(addr, cpu);
+        self.mem.code_pages.on_write(addr, size);
         if addr >= DRAM_BASE {
             let off = addr - DRAM_BASE;
             if off + size as u64 <= self.mem.dram.size() {

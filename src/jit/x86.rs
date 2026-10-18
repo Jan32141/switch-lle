@@ -1,0 +1,389 @@
+//! A minimal x86-64 machine code emitter: just the instruction forms the
+//! ARM translator needs. Registers are numbered like the hardware encoding
+//! (0 = rax/eax ... 15 = r15).
+
+pub const RAX: u8 = 0;
+pub const RCX: u8 = 1;
+pub const RDX: u8 = 2;
+pub const RBX: u8 = 3;
+pub const RSP: u8 = 4;
+pub const RBP: u8 = 5;
+pub const RSI: u8 = 6;
+pub const RDI: u8 = 7;
+pub const R8: u8 = 8;
+pub const R9: u8 = 9;
+pub const R10: u8 = 10;
+pub const R11: u8 = 11;
+pub const R12: u8 = 12;
+pub const R13: u8 = 13;
+pub const R14: u8 = 14;
+pub const R15: u8 = 15;
+
+/// x86 condition codes (low nibble of Jcc / SETcc opcodes).
+pub mod cc {
+    pub const O: u8 = 0x0;
+    pub const NO: u8 = 0x1;
+    pub const B: u8 = 0x2; // CF = 1
+    pub const AE: u8 = 0x3; // CF = 0
+    pub const E: u8 = 0x4;
+    pub const NE: u8 = 0x5;
+    pub const BE: u8 = 0x6;
+    pub const A: u8 = 0x7;
+    pub const S: u8 = 0x8;
+    pub const NS: u8 = 0x9;
+    pub const L: u8 = 0xc;
+    pub const GE: u8 = 0xd;
+    pub const LE: u8 = 0xe;
+    pub const G: u8 = 0xf;
+}
+
+/// Two-operand ALU operations (the /digit of opcode 0x81 and the base of
+/// the register forms).
+#[derive(Clone, Copy)]
+pub enum Alu {
+    Add = 0,
+    Or = 1,
+    Adc = 2,
+    Sbb = 3,
+    And = 4,
+    Sub = 5,
+    Xor = 6,
+    Cmp = 7,
+}
+
+#[derive(Clone, Copy)]
+pub enum Shift {
+    Rol = 0,
+    Ror = 1,
+    Rcl = 2,
+    Rcr = 3,
+    Shl = 4,
+    Shr = 5,
+    Sar = 7,
+}
+
+/// A forward jump whose 32-bit displacement is patched later.
+#[derive(Clone, Copy)]
+pub struct Label(usize);
+
+pub struct Emitter {
+    pub code: Vec<u8>,
+}
+
+impl Emitter {
+    pub fn new() -> Emitter {
+        Emitter { code: Vec::with_capacity(4096) }
+    }
+
+    #[inline]
+    fn b(&mut self, v: u8) {
+        self.code.push(v);
+    }
+
+    fn d32(&mut self, v: u32) {
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// REX prefix if needed. `force` emits it even when all bits are zero
+    /// (needed to address sil/dil/r8b.. as byte registers).
+    fn rex(&mut self, w: bool, r: u8, x: u8, b: u8, force: bool) {
+        let v = 0x40 | ((w as u8) << 3) | (((r >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1);
+        if v != 0x40 || force {
+            self.b(v);
+        }
+    }
+
+    fn modrm(&mut self, md: u8, reg: u8, rm: u8) {
+        self.b((md << 6) | ((reg & 7) << 3) | (rm & 7));
+    }
+
+    /// ModRM for [base + disp32] (base must not be rsp/r12).
+    fn mem(&mut self, reg: u8, base: u8, disp: i32) {
+        debug_assert!(base & 7 != 4, "rsp/r12 base needs a SIB byte");
+        self.modrm(2, reg, base);
+        self.d32(disp as u32);
+    }
+
+    // --- moves ---------------------------------------------------------------
+
+    /// mov r32, [base + disp]
+    pub fn load32(&mut self, dst: u8, base: u8, disp: i32) {
+        self.rex(false, dst, 0, base, false);
+        self.b(0x8b);
+        self.mem(dst, base, disp);
+    }
+
+    /// mov [base + disp], r32
+    pub fn store32(&mut self, base: u8, disp: i32, src: u8) {
+        self.rex(false, src, 0, base, false);
+        self.b(0x89);
+        self.mem(src, base, disp);
+    }
+
+    /// mov dword [base + disp], imm32
+    pub fn store32_imm(&mut self, base: u8, disp: i32, imm: u32) {
+        self.rex(false, 0, 0, base, false);
+        self.b(0xc7);
+        self.mem(0, base, disp);
+        self.d32(imm);
+    }
+
+    /// add qword [base + disp], imm32 (sign-extended)
+    pub fn add64_mem_imm(&mut self, base: u8, disp: i32, imm: i32) {
+        self.rex(true, 0, 0, base, false);
+        self.b(0x81);
+        self.mem(0, base, disp);
+        self.d32(imm as u32);
+    }
+
+    /// mov r32, imm32
+    pub fn mov_ri(&mut self, dst: u8, imm: u32) {
+        self.rex(false, 0, 0, dst, false);
+        self.b(0xb8 + (dst & 7));
+        self.d32(imm);
+    }
+
+    /// mov r64, imm64
+    pub fn mov_ri64(&mut self, dst: u8, imm: u64) {
+        self.rex(true, 0, 0, dst, false);
+        self.b(0xb8 + (dst & 7));
+        self.code.extend_from_slice(&imm.to_le_bytes());
+    }
+
+    /// mov r32, r32
+    pub fn mov_rr(&mut self, dst: u8, src: u8) {
+        self.rex(false, src, 0, dst, false);
+        self.b(0x89);
+        self.modrm(3, src, dst);
+    }
+
+    /// mov r64, r64
+    pub fn mov_rr64(&mut self, dst: u8, src: u8) {
+        self.rex(true, src, 0, dst, false);
+        self.b(0x89);
+        self.modrm(3, src, dst);
+    }
+
+    /// movzx r32, r8
+    pub fn movzx_r8(&mut self, dst: u8, src: u8) {
+        self.rex(false, dst, 0, src, src >= 4);
+        self.b(0x0f);
+        self.b(0xb6);
+        self.modrm(3, dst, src);
+    }
+
+    /// ModRM + SIB for [base + index * 2^scale] (base must not be rbp/r13).
+    fn sib(&mut self, reg: u8, base: u8, index: u8, scale: u8) {
+        debug_assert!(base & 7 != 5, "rbp/r13 base needs a displacement");
+        self.modrm(0, reg, 4);
+        self.b((scale << 6) | ((index & 7) << 3) | (base & 7));
+    }
+
+    /// Load from [base + index] into a 32-bit register: `size` bytes,
+    /// zero- or sign-extended.
+    pub fn load_idx(&mut self, dst: u8, base: u8, index: u8, size: u8, signed: bool) {
+        self.rex(false, dst, index, base, false);
+        match (size, signed) {
+            (4, _) => self.b(0x8b),
+            (2, false) => self.code.extend_from_slice(&[0x0f, 0xb7]),
+            (2, true) => self.code.extend_from_slice(&[0x0f, 0xbf]),
+            (_, false) => self.code.extend_from_slice(&[0x0f, 0xb6]),
+            (_, true) => self.code.extend_from_slice(&[0x0f, 0xbe]),
+        }
+        self.sib(dst, base, index, 0);
+    }
+
+    /// Store the low `size` bytes of `src` to [base + index].
+    pub fn store_idx(&mut self, base: u8, index: u8, src: u8, size: u8) {
+        if size == 2 {
+            self.b(0x66);
+        }
+        self.rex(false, src, index, base, size == 1 && src >= 4);
+        self.b(if size == 1 { 0x88 } else { 0x89 });
+        self.sib(src, base, index, 0);
+    }
+
+    /// mov r64, [base + index * 8]
+    pub fn load64_idx8(&mut self, dst: u8, base: u8, index: u8) {
+        self.rex(true, dst, index, base, false);
+        self.b(0x8b);
+        self.sib(dst, base, index, 3);
+    }
+
+    // --- arithmetic ------------------------------------------------------------
+
+    /// op r32, r32
+    pub fn alu_rr(&mut self, op: Alu, dst: u8, src: u8) {
+        self.rex(false, src, 0, dst, false);
+        self.b(((op as u8) << 3) | 1);
+        self.modrm(3, src, dst);
+    }
+
+    /// op r32, imm32
+    pub fn alu_ri(&mut self, op: Alu, dst: u8, imm: u32) {
+        self.rex(false, 0, 0, dst, false);
+        self.b(0x81);
+        self.modrm(3, op as u8, dst);
+        self.d32(imm);
+    }
+
+    /// shift r32 by an immediate count (1..31)
+    pub fn shift_ri(&mut self, op: Shift, dst: u8, n: u8) {
+        self.rex(false, 0, 0, dst, false);
+        if n == 1 {
+            self.b(0xd1);
+            self.modrm(3, op as u8, dst);
+        } else {
+            self.b(0xc1);
+            self.modrm(3, op as u8, dst);
+            self.b(n);
+        }
+    }
+
+    /// shift r32 by cl
+    pub fn shift_rcl(&mut self, op: Shift, dst: u8) {
+        self.rex(false, 0, 0, dst, false);
+        self.b(0xd3);
+        self.modrm(3, op as u8, dst);
+    }
+
+    pub fn not(&mut self, dst: u8) {
+        self.rex(false, 0, 0, dst, false);
+        self.b(0xf7);
+        self.modrm(3, 2, dst);
+    }
+
+    /// imul r32, r32
+    pub fn imul_rr(&mut self, dst: u8, src: u8) {
+        self.rex(false, dst, 0, src, false);
+        self.b(0x0f);
+        self.b(0xaf);
+        self.modrm(3, dst, src);
+    }
+
+    /// test r32, r32
+    pub fn test_rr(&mut self, a: u8, b: u8) {
+        self.rex(false, b, 0, a, false);
+        self.b(0x85);
+        self.modrm(3, b, a);
+    }
+
+    /// test r32, imm32
+    pub fn test_ri(&mut self, a: u8, imm: u32) {
+        self.rex(false, 0, 0, a, false);
+        self.b(0xf7);
+        self.modrm(3, 0, a);
+        self.d32(imm);
+    }
+
+    /// bt r32, imm8 (CF = bit)
+    pub fn bt_ri(&mut self, a: u8, bit: u8) {
+        self.rex(false, 0, 0, a, false);
+        self.b(0x0f);
+        self.b(0xba);
+        self.modrm(3, 4, a);
+        self.b(bit);
+    }
+
+    /// bt r64, r64 (CF = bit `bit & 63` of `a`)
+    pub fn bt_rr64(&mut self, a: u8, bit: u8) {
+        self.rex(true, bit, 0, a, false);
+        self.code.extend_from_slice(&[0x0f, 0xa3]);
+        self.modrm(3, bit, a);
+    }
+
+    /// test r64, r64
+    pub fn test_rr64(&mut self, a: u8, b: u8) {
+        self.rex(true, b, 0, a, false);
+        self.b(0x85);
+        self.modrm(3, b, a);
+    }
+
+    pub fn cmc(&mut self) {
+        self.b(0xf5);
+    }
+
+    /// setcc r8
+    pub fn setcc(&mut self, c: u8, dst: u8) {
+        self.rex(false, 0, 0, dst, dst >= 4);
+        self.b(0x0f);
+        self.b(0x90 | c);
+        self.modrm(3, 0, dst);
+    }
+
+    pub fn pushfq(&mut self) {
+        self.b(0x9c);
+    }
+
+    pub fn popfq(&mut self) {
+        self.b(0x9d);
+    }
+
+    pub fn push(&mut self, r: u8) {
+        self.rex(false, 0, 0, r, false);
+        self.b(0x50 + (r & 7));
+    }
+
+    pub fn pop(&mut self, r: u8) {
+        self.rex(false, 0, 0, r, false);
+        self.b(0x58 + (r & 7));
+    }
+
+    /// sub rsp, imm8 / add rsp, imm8
+    pub fn sub_rsp(&mut self, n: u8) {
+        self.code.extend_from_slice(&[0x48, 0x83, 0xec, n]);
+    }
+
+    pub fn add_rsp(&mut self, n: u8) {
+        self.code.extend_from_slice(&[0x48, 0x83, 0xc4, n]);
+    }
+
+    pub fn ret(&mut self) {
+        self.b(0xc3);
+    }
+
+    /// call an absolute address (clobbers rax)
+    pub fn call_abs(&mut self, addr: u64) {
+        self.mov_ri64(RAX, addr);
+        self.code.extend_from_slice(&[0xff, 0xd0]);
+    }
+
+    // --- control flow ---------------------------------------------------------
+
+    pub fn jmp_fwd(&mut self) -> Label {
+        self.b(0xe9);
+        let l = Label(self.code.len());
+        self.d32(0);
+        l
+    }
+
+    pub fn jcc_fwd(&mut self, c: u8) -> Label {
+        self.b(0x0f);
+        self.b(0x80 | c);
+        let l = Label(self.code.len());
+        self.d32(0);
+        l
+    }
+
+    /// Point a forward jump at the current position.
+    pub fn bind(&mut self, l: Label) {
+        let rel = (self.code.len() - (l.0 + 4)) as u32;
+        self.code[l.0..l.0 + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+
+    /// Point a forward jump at a known earlier/later position.
+    pub fn bind_to(&mut self, l: Label, target: usize) {
+        let rel = (target as i64 - (l.0 as i64 + 4)) as i32;
+        self.code[l.0..l.0 + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+
+    pub fn pos(&self) -> usize {
+        self.code.len()
+    }
+}
+
+impl Default for Emitter {
+    fn default() -> Self {
+        Self::new()
+    }
+}

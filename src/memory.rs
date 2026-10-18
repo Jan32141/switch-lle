@@ -42,8 +42,8 @@ impl Ram {
     }
 }
 
-const CHUNK_SHIFT: u32 = 16;
-const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
+pub const CHUNK_SHIFT: u32 = 16;
+pub const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
 
 /// Lazily allocated RAM for DRAM: a 4 GiB console only costs host memory for
 /// the 64 KiB chunks that are actually touched.
@@ -62,6 +62,13 @@ impl SparseRam {
 
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Table of chunk pointers (null = not allocated yet), for generated
+    /// code. The table itself never moves.
+    pub fn chunk_table(&self) -> *const *const u8 {
+        // Option<Box<T>> has the layout of a nullable pointer.
+        self.chunks.as_ptr() as *const *const u8
     }
 
     #[inline]

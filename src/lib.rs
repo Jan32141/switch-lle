@@ -10,6 +10,7 @@ pub mod log;
 pub mod bus;
 pub mod cpu;
 pub mod crypto;
+pub mod jit;
 pub mod loader;
 pub mod machine;
 pub mod memory;

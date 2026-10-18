@@ -194,7 +194,7 @@ impl Arm7 {
     }
 
     /// Check interrupt lines from the ICTLR.
-    fn check_interrupts(&mut self, bus: &Bus) -> bool {
+    pub(crate) fn check_interrupts(&mut self, bus: &Bus) -> bool {
         if bus.sig.bpmp_fiq && self.cpsr & FLAG_F == 0 {
             let ret = self.r[15] + 4;
             self.exception(bus, VEC_FIQ, ret);
@@ -426,7 +426,7 @@ impl Arm7 {
         self.exception(bus, VEC_UNDEF, ret);
     }
 
-    fn exec_arm(&mut self, bus: &mut Bus, op: u32) {
+    pub(crate) fn exec_arm(&mut self, bus: &mut Bus, op: u32) {
         match (op >> 25) & 7 {
             0b000 => {
                 if op & 0x0fff_fff0 == 0x012f_ff10 {

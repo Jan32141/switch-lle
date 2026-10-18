@@ -455,6 +455,7 @@ mod tests {
                     dram: SparseRam::new(0x100000),
                     tzram: Ram::new(0x100),
                     irom_enabled: true,
+                    code_pages: Default::default(),
                 },
                 clock: Clock { ticks: 0, ticks_per_us: 1 },
                 sig: Signals::default(),

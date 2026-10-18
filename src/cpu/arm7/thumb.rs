@@ -13,7 +13,7 @@ impl Arm7 {
         }
     }
 
-    pub(super) fn exec_thumb(&mut self, bus: &mut Bus, op: u16) {
+    pub(crate) fn exec_thumb(&mut self, bus: &mut Bus, op: u16) {
         let op32 = op as u32;
         match op >> 11 {
             // Format 1: move shifted register

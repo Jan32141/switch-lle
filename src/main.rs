@@ -35,6 +35,7 @@ EXECUTION:
     --ticks-per-us <n>             instructions per emulated microsecond (default 408,
                                    the BPMP clock in MHz)
     --slice <n>                    scheduler slice length (default 256)
+    --no-jit                       interpret BPMP code instead of translating it
     --no-timer-skip                emulate busy-waits on the microsecond timer cycle by cycle
     --dram <MiB>                   DRAM size (default 4096)
     --break-bpmp <addr>            stop when the BPMP reaches addr
@@ -98,6 +99,8 @@ struct Options {
     fb_raw: bool,
     window: bool,
     no_timer_skip: bool,
+    no_jit: bool,
+    jit_verify: bool,
     /// Scripted taps: (x, y, at ms of emulated time, duration ms)
     taps: Vec<(u32, u32, u64, u64)>,
     dump_iram: Option<PathBuf>,
@@ -129,6 +132,8 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         fb_raw: false,
         window: false,
         no_timer_skip: false,
+        no_jit: false,
+        jit_verify: false,
         taps: vec![],
         dump_iram: None,
         dump_mem: vec![],
@@ -187,6 +192,8 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--fb-raw" => o.fb_raw = true,
             "--window" => o.window = true,
             "--no-timer-skip" => o.no_timer_skip = true,
+            "--no-jit" => o.no_jit = true,
+            "--jit-verify" => o.jit_verify = true,
             "--tap" => {
                 // x,y@ms[+duration]
                 let v = next(&mut it, &a)?;
@@ -379,6 +386,57 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
 
 /// Ctrl+C: ask the machine to stop so the final screenshot still gets
 /// written. A second Ctrl+C exits immediately.
+/// Debug aid: run the interpreter and the JIT side by side and report the
+/// first slice after which the BPMP state differs.
+fn jit_verify(mut a: switch_lle::machine::Machine, o: &Options) -> ExitCode {
+    let mut b = match loader::build(&o.mode, &o.cfg) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return ExitCode::from(1);
+        }
+    };
+    b.slice = o.slice;
+    b.enable_jit();
+    for m in [&mut a, &mut b] {
+        m.bus.skip_timer_polls = !o.no_timer_skip;
+        for u in m.bus.dev.uart.iter_mut() {
+            u.echo = false;
+        }
+    }
+    let max = o.max_instr.unwrap_or(u64::MAX);
+    let mut target = 0u64;
+    while target < max {
+        target = (target + o.slice).min(max);
+        let ra = a.run(Some(target));
+        let rb = b.run(Some(target));
+        let same = a.bpmp.r == b.bpmp.r
+            && a.bpmp.cpsr == b.bpmp.cpsr
+            && a.bus.clock.ticks == b.bus.clock.ticks
+            && a.total_instructions() == b.total_instructions()
+            && ra == rb;
+        if !same {
+            eprintln!("JIT diverged by instruction {} (previous check at {})", target, target - o.slice);
+            eprintln!("  interp: {:?} ticks {} {}", ra, a.bus.clock.ticks, a.bpmp.reg_summary());
+            eprintln!("  jit:    {:?} ticks {} {}", rb, b.bus.clock.ticks, b.bpmp.reg_summary());
+            return ExitCode::from(1);
+        }
+        if ra != StopReason::InstructionLimit {
+            break;
+        }
+    }
+    let mut ia = vec![0u8; 0x40000];
+    let mut ib = vec![0u8; 0x40000];
+    a.bus.read_bytes(0x4000_0000, &mut ia);
+    b.bus.read_bytes(0x4000_0000, &mut ib);
+    if let Some(i) = (0..ia.len()).find(|&i| ia[i] != ib[i]) {
+        eprintln!("IRAM differs at {:#x}: interp {:#x} jit {:#x}", 0x4000_0000 + i, ia[i], ib[i]);
+        return ExitCode::from(1);
+    }
+    eprintln!("JIT matched the interpreter for {} instructions", a.total_instructions());
+    ExitCode::SUCCESS
+}
+
 fn install_sigint_handler() {
     extern "C" fn on_sigint(_: i32) {
         use std::sync::atomic::Ordering;
@@ -417,12 +475,18 @@ fn main() -> ExitCode {
         }
     };
     m.slice = o.slice;
+    if o.jit_verify {
+        return jit_verify(m, &o);
+    }
     let tracing_deferred = o.trace_from > 0;
     m.bpmp.trace = o.trace_bpmp && !tracing_deferred;
     m.bpmp.breakpoints = o.break_bpmp.clone();
     m.bus.trace_mmio = o.trace_mmio && !tracing_deferred;
     m.bus.trace_range = o.trace_range;
     m.bus.skip_timer_polls = !o.no_timer_skip;
+    if !o.no_jit {
+        m.enable_jit();
+    }
     for c in m.cores.iter_mut() {
         c.trace = o.trace_a64 && !tracing_deferred;
         c.breakpoints = o.break_a64.clone();
