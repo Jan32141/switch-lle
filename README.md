@@ -82,12 +82,14 @@ vectors.
 | UART A–E | 16550-style; output printed on stdout |
 | FUSE | Fuse cache (loadable from a dump), sense/read interface, SBK extraction |
 | GPIO | All ports, masked writes, inputs (SD card detect, buttons idle) |
-| I2C 1–6 | Normal-mode master transfers; MAX77620 PMIC (power off/reset), MAX77620 RTC, MAX77621, MAX17050, BQ24193 |
+| I2C 1–6 | Normal and packet (FIFO) mode; MAX77620 PMIC (power off/reset), MAX77620 RTC (wall clock from the host), MAX77621, MAX17050, BQ24193, TMP451 |
 | **Security Engine** (SE, SE2) | Linked-list DMA; AES-128/192/256 through the generic CRYPTO_CONFIG datapath (ECB/CBC/CTR/CBC-MAC/CMAC), decrypt-into-keyslot, keyslot read/write, SHA-1/224/256 with multi-part continuation, RSA-2048 exp-mod, RNG |
 | **SDMMC 1–4** | SDHCI + Tegra vendor registers (auto-cal, DLL, tuning), PIO/SDMA/ADMA2 (32/64-bit); SD card and eMMC models (BOOT0/BOOT1/USER partitions, EXT_CSD, CMD6 partition switch, CMD23, tuning) backed by image files |
 | MC / EMC | Storage plus status/self-clearing bits so DRAM training code runs |
 | APB_MISC | HIDREV chip ID (Erista/Mariko), strapping, pinmux storage |
-| Display controller | Banked window registers; framebuffer can be dumped to PPM |
+| Display controller | Windows A–D, banked registers; enabled windows are composited for `--fb-dump` (rotated to landscape like the panel) |
+| DSI + panel | Host-triggered packets, bus turn-around, DCS reads (panel ID) |
+| VIC | High-level model of the composition boot software uses (1280×720 → 720×1280 rotation); the Falcon microcode is not executed |
 | Everything else | Recorded by a catch-all stub; long polling loops are detected and broken (logged as warnings) so you can see which hardware still needs a model |
 
 ### Not yet emulated
@@ -96,8 +98,9 @@ vectors.
   where the BootROM would put it.
 * **TSEC** (Falcon microcontroller), used for key derivation on newer
   package1. Needs a Falcon CPU core.
-* **GPU** (GM20B), host1x channels, NVDEC/NVENC/VIC, audio (APE/ADSP), DSI
-  panel and HDMI output beyond framebuffer dumping.
+* **GPU** (GM20B), host1x channels, NVDEC/NVENC, audio (APE/ADSP), HDMI;
+  VIC only as a high-level model.
+* Touchscreen (STMFTS) and Joy-Con input.
 * **SMMU** translation for device DMA, MC carveout enforcement.
 * **AArch32 lower ELs** (32-bit userland processes).
 * SE context save/restore (sleep), deep sleep (SC7), BPMP cache controller
@@ -153,8 +156,11 @@ switch-lle rcm hekate_ctcaer_X.Y.Z.bin --sd sd.img --writable --fb-dump screen.p
 ```
 
 Current state: hekate initialises the hardware, trains DRAM, mounts the SD
-card, loads Minerva and Nyx, and Nyx enters its GUI main loop. Its first GUI
-frame does not reach the framebuffer yet (work in progress).
+card, loads Minerva and Nyx, and **Nyx's GUI comes up** (about 2 emulated
+seconds after boot) with the real time from the PMIC RTC, the SoC
+temperature and battery state. On a fresh SD card Nyx opens its first-run
+date/time dialog. There is no touchscreen or button input yet, so the GUI
+cannot be operated.
 
 ## Source layout
 

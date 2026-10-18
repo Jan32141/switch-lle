@@ -18,6 +18,7 @@ pub mod gpio;
 pub mod i2c;
 pub mod ictlr;
 pub mod map;
+pub mod max77620_rtc;
 pub mod mc;
 pub mod pmc;
 pub mod sdmmc;
@@ -27,6 +28,7 @@ pub mod sysctr;
 pub mod sysreg;
 pub mod timer;
 pub mod uart;
+pub mod vic;
 
 use crate::memory::{Ram, SparseRam};
 

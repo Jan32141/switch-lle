@@ -46,6 +46,7 @@ DEBUG OUTPUT:
     --trace-range <lo>-<hi>        only trace MMIO in [lo, hi)
     --fb-dump <file.ppm>           write the display framebuffer on exit
     --profile                      print a PC histogram of the BPMP / core 0
+    --fb-raw                       dump the portrait scan-out without rotating
     --fb-every <ms>                also save <file>-NNNN.ppm every ms of emulated time
     --dump-iram <file>             write IRAM contents on exit
     --dump-mem <addr>+<len>=<file> write a physical memory range on exit
@@ -85,6 +86,7 @@ struct Options {
     fb_dump: Option<PathBuf>,
     fb_every_ms: u64,
     profile: bool,
+    fb_raw: bool,
     dump_iram: Option<PathBuf>,
     dump_mem: Vec<(u64, usize, PathBuf)>,
     quiet_uart: bool,
@@ -111,6 +113,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         fb_dump: None,
         fb_every_ms: 0,
         profile: false,
+        fb_raw: false,
         dump_iram: None,
         dump_mem: vec![],
         quiet_uart: false,
@@ -165,6 +168,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--trace-from" => o.trace_from = parse_num(&next(&mut it, &a)?)?,
             "--fb-dump" => o.fb_dump = Some(next(&mut it, &a)?.into()),
             "--profile" => o.profile = true,
+            "--fb-raw" => o.fb_raw = true,
             "--fb-every" => o.fb_every_ms = parse_num(&next(&mut it, &a)?)?,
             "--dump-mem" => {
                 let v = next(&mut it, &a)?;
@@ -199,9 +203,24 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
 }
 
 /// Write the current scan-out framebuffer as PPM. Returns its size.
-fn dump_framebuffer(m: &switch_lle::machine::Machine, path: &std::path::Path) -> Option<(u32, u32)> {
+fn dump_framebuffer(m: &switch_lle::machine::Machine, path: &std::path::Path, raw: bool) -> Option<(u32, u32)> {
     let read = |a, out: &mut [u8]| m.bus.read_bytes(a, out);
     let (w, h, rgb) = m.bus.dev.display[0].composite(read).or_else(|| m.bus.dev.display[1].composite(read))?;
+    // The panel is mounted rotated: show portrait scan-out as the landscape
+    // picture the user sees (portrait row 1279-x, column y = screen (x, y)).
+    let (w, h, rgb) = if raw || w >= h {
+        (w, h, rgb)
+    } else {
+        let mut out = vec![0u8; rgb.len()];
+        for y in 0..w {
+            for x in 0..h {
+                let s = (((h - 1 - x) * w + y) * 3) as usize;
+                let d = ((y * h + x) * 3) as usize;
+                out[d..d + 3].copy_from_slice(&rgb[s..s + 3]);
+            }
+        }
+        (h, w, out)
+    };
     let mut img = format!("P6\n{} {}\n255\n", w, h).into_bytes();
     img.extend_from_slice(&rgb);
     std::fs::write(path, img).ok()?;
@@ -251,7 +270,7 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
         if m.bus.clock.us() >= next_us {
             n += 1;
             let path = PathBuf::from(format!("{}-{:04}.ppm", stem.display(), n));
-            let shot = dump_framebuffer(m, &path);
+            let shot = dump_framebuffer(m, &path, o.fb_raw);
             eprintln!(
                 "[snap ] t={} ms bpmp pc {:#010x} -> {}",
                 m.bus.clock.us() / 1000,
@@ -369,7 +388,7 @@ fn main() -> ExitCode {
         }
     }
     if let Some(path) = &o.fb_dump {
-        match dump_framebuffer(&m, path) {
+        match dump_framebuffer(&m, path, o.fb_raw) {
             Some((w, h)) => eprintln!("     framebuffer {}x{} written to {}", w, h, path.display()),
             None => eprintln!("     no framebuffer configured by the guest"),
         }

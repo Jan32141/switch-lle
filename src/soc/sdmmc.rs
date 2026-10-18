@@ -36,6 +36,7 @@ const ADMA_ADDR: u32 = 0x58;
 const HOST_VERSION: u32 = 0xfe;
 
 // --- vendor registers -------------------------------------------------------
+const VENDOR_DLLCAL_CFG: u32 = 0x1b0;
 const VENDOR_DLLCAL_STA: u32 = 0x1bc;
 const VENDOR_TUNING_STATUS0: u32 = 0x1c8;
 const AUTO_CAL_CONFIG: u32 = 0x1e4;
@@ -921,6 +922,10 @@ impl Sdmmc {
             // internal clock stable mirrors enable
             let v = self.regs[CLOCK_CONTROL as usize];
             self.regs[CLOCK_CONTROL as usize] = if v & 1 != 0 { v | 2 } else { v & !2 };
+        }
+        if touches(VENDOR_DLLCAL_CFG, 4) {
+            // CALIBRATE (bit 31) self clears: DLL calibration is instant.
+            self.regs[VENDOR_DLLCAL_CFG as usize + 3] &= !0x80;
         }
         if touches(AUTO_CAL_CONFIG, 4) {
             // START bit (31) self clears

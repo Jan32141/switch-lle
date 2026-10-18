@@ -303,6 +303,7 @@ pub const MAX77621_CPU_ADDR: u8 = 0x1b;
 pub const MAX77621_GPU_ADDR: u8 = 0x1c;
 pub const MAX17050_ADDR: u8 = 0x36;
 pub const BQ24193_ADDR: u8 = 0x6b;
+pub const TMP451_ADDR: u8 = 0x4c;
 
 const MAX77620_ONOFFCNFG1: u8 = 0x41;
 const ONOFFCNFG1_PWR_OFF: u8 = 1 << 1;
@@ -322,13 +323,6 @@ fn max77620_write(regs: &mut [u8; 256], reg: u8, v: u8, ctx: &mut Ctx) {
     }
 }
 
-fn max77620_rtc_write(regs: &mut [u8; 256], reg: u8, v: u8, _ctx: &mut Ctx) {
-    // RTCUPDATE0: UDR / RBUDR complete immediately.
-    if reg == 0x04 {
-        regs[reg as usize] = v & !0x11;
-    }
-}
-
 /// Populate the power I2C bus (I2C5) and the battery bus (I2C1).
 pub fn attach_board_devices(i2c1: &mut I2c, i2c5: &mut I2c) {
     let mut pmic = RegChip::new("MAX77620 PMIC");
@@ -339,12 +333,9 @@ pub fn attach_board_devices(i2c1: &mut I2c, i2c5: &mut I2c) {
     pmic.regs[0x5e] = 0x53;
     i2c5.attach(MAX77620_PMIC_ADDR, Box::new(pmic));
 
-    let mut rtc = RegChip::new("MAX77620 RTC");
-    rtc.on_write = Some(max77620_rtc_write);
-    rtc.regs[0x0c] = 26; // year 2026 (years since 2000)
-    rtc.regs[0x0b] = 1;
-    rtc.regs[0x0d] = 1;
-    i2c5.attach(MAX77620_RTC_ADDR, Box::new(rtc));
+    let now =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    i2c5.attach(MAX77620_RTC_ADDR, Box::new(super::max77620_rtc::Max77620Rtc::new(now)));
 
     let mut cpu = RegChip::new("MAX77621 CPU");
     cpu.regs[0x03] = 0x08; // CHIPID1
@@ -357,6 +348,15 @@ pub fn attach_board_devices(i2c1: &mut I2c, i2c5: &mut I2c) {
     fg.regs[0x08] = 25 << 8; // TEMP 25 C
     fg.regs[0x21] = 0x00ac; // DevName
     i2c1.attach(MAX17050_ADDR, Box::new(fg));
+
+    // TMP451 temperature sensor: local (PCB) and remote (SoC diode) channels.
+    let mut tmp = RegChip::new("TMP451 thermal sensor");
+    tmp.regs[0x00] = 30; // local temperature, integer part
+    tmp.regs[0x01] = 38; // remote (SoC) temperature, integer part
+    tmp.regs[0x10] = 0x80; // remote fractional part: .5
+    tmp.regs[0x15] = 0x00; // local fractional part
+    tmp.regs[0xfe] = 0x55; // manufacturer ID (TI)
+    i2c1.attach(TMP451_ADDR, Box::new(tmp));
 
     let mut chg = RegChip::new("BQ24193 charger");
     chg.regs[0x0a] = 0x2f; // vendor / part / revision
