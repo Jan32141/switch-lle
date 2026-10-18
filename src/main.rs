@@ -551,6 +551,18 @@ fn main() -> ExitCode {
         m.bus.clock.us() as f64 / 1000.0
     );
     eprintln!("     BPMP pc {:#010x} cpsr {:#010x}", m.bpmp.pc(), m.bpmp.cpsr);
+    // Physical addresses behind register values (for breakpoint debugging).
+    let mut reg_pa: Vec<Vec<Option<u64>>> = Vec::new();
+    if matches!(reason, StopReason::Breakpoint(_)) {
+        for i in 0..m.cores.len() {
+            let (el, xs) = (m.cores[i].el, m.cores[i].x);
+            let pas = xs
+                .iter()
+                .map(|&v| m.cores[i].translate_raw(&mut m.bus, v, switch_lle::cpu::a64::mmu::Access::Read, el).ok())
+                .collect();
+            reg_pa.push(pas);
+        }
+    }
     for c in &m.cores {
         if c.instructions > 0 || !c.halted {
             eprintln!(
@@ -562,6 +574,20 @@ fn main() -> ExitCode {
                 if c.waiting { "wfi" } else { "" },
                 c.instructions
             );
+            if matches!(reason, StopReason::Breakpoint(_)) {
+                for row in c.x.chunks(4).enumerate() {
+                    let line: Vec<String> =
+                        row.1.iter().enumerate().map(|(i, v)| format!("x{:<2}={:016x}", row.0 * 4 + i, v)).collect();
+                    eprintln!("       {}", line.join(" "));
+                }
+                for (i, pa) in reg_pa.get(c.id).into_iter().flatten().enumerate() {
+                    if let Some(pa) = pa {
+                        if *pa != c.x[i] {
+                            eprintln!("       x{} -> PA {:#x}", i, pa);
+                        }
+                    }
+                }
+            }
         }
     }
     eprintln!("     SE operations: {}, MMIO accesses: {}", m.bus.dev.se.ops, m.bus.mmio_accesses);

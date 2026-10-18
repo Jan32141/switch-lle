@@ -33,6 +33,14 @@ use crate::crypto::aes::Aes;
 use crate::crypto::bignum;
 use crate::crypto::sha::{Sha, ShaKind};
 
+/// SE_SECURITY: [0] hard setting (1 = secure), [1] engine disable,
+/// [2] per-key setting, [16] soft setting. Reset value per hardware: secure.
+const SE_SECURITY: u32 = 0x000;
+const SE_SECURITY_RESET: u32 = 0x0001_0005;
+const CRYPTO_SECURITY_PERKEY: u32 = 0x280;
+const CRYPTO_KEYTABLE_ACCESS: u32 = 0x284;
+const RSA_SECURITY_PERKEY: u32 = 0x408;
+const RSA_KEYTABLE_ACCESS: u32 = 0x410;
 const OPERATION: u32 = 0x008;
 const INT_STATUS: u32 = 0x010;
 const CONFIG: u32 = 0x014;
@@ -112,9 +120,20 @@ pub struct SecurityEngine {
 
 impl SecurityEngine {
     pub fn new(name: &'static str) -> SecurityEngine {
+        let mut regs = RegFile::default();
+        regs.set(SE_SECURITY, SE_SECURITY_RESET);
+        // Key access controls reset to "everything allowed"; secure
+        // software clears bits to lock key slots down.
+        regs.set(CRYPTO_SECURITY_PERKEY, 0xffff);
+        for i in 0..16 {
+            regs.set(CRYPTO_KEYTABLE_ACCESS + 4 * i, 0x7f);
+        }
+        regs.set(RSA_SECURITY_PERKEY, 0x3);
+        regs.set(RSA_KEYTABLE_ACCESS, 0x7);
+        regs.set(RSA_KEYTABLE_ACCESS + 4, 0x7);
         SecurityEngine {
             name,
-            regs: RegFile::default(),
+            regs,
             keyslots: [KeySlot { words: [0; 16] }; 16],
             rsa_keys: [[[0; 64]; 2]; 2],
             hash_result: [0; 16],
@@ -393,6 +412,15 @@ impl Mmio for SecurityEngine {
 
     fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
         match off {
+            // Key access controls are sticky: bits can only be cleared.
+            CRYPTO_SECURITY_PERKEY
+            | CRYPTO_KEYTABLE_ACCESS..=0x2c0
+            | RSA_SECURITY_PERKEY
+            | RSA_KEYTABLE_ACCESS
+            | 0x414 => {
+                let v = self.regs.get(off) & val;
+                self.regs.set(off, v);
+            }
             OPERATION => {
                 if matches!(val, 1 | 2 | 4) {
                     self.start(ctx);
