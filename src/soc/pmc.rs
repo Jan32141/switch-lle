@@ -25,7 +25,8 @@ pub struct Pmc {
     pwrgate_status: u32,
     rtc: RegFile,
     rtc_shadow_seconds: u32,
-    /// Seconds since epoch at emulator start (RTC base).
+    /// RTC value at emulator start. The Tegra RTC counts from 0 at cold
+    /// boot; wall-clock time lives in the PMIC's RTC.
     pub rtc_base_seconds: u64,
 }
 
@@ -60,14 +61,15 @@ impl Pmc {
         let us = ctx.clock.us();
         let secs = self.rtc_base_seconds + us / 1_000_000;
         match off {
-            0x04 => {
-                // RTC_SHADOW_SECONDS read latches the milliseconds
+            0x04 => 0,                       // RTC_BUSY
+            0x08 => secs as u32,             // SECONDS
+            0x0c => self.rtc_shadow_seconds, // SHADOW_SECONDS
+            0x10 => {
+                // MILLI_SECONDS: reading it latches SECONDS into
+                // SHADOW_SECONDS so the pair can be read consistently.
                 self.rtc_shadow_seconds = secs as u32;
-                secs as u32
+                ((us / 1000) % 1000) as u32
             }
-            0x08 => self.rtc_shadow_seconds,     // SECONDS (shadowed copy)
-            0x10 => ((us / 1000) % 1000) as u32, // MILLI_SECONDS
-            0x0c => 0,                           // BUSY
             _ => self.rtc.get(off),
         }
     }

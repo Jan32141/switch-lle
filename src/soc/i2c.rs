@@ -22,6 +22,20 @@ const INTERRUPT_STATUS: u32 = 0x68;
 const BUS_CLEAR_CONFIG: u32 = 0x84;
 const BUS_CLEAR_STATUS: u32 = 0x88;
 const CONFIG_LOAD: u32 = 0x8c;
+// Packet (FIFO) mode
+const TX_PACKET_FIFO: u32 = 0x50;
+const RX_FIFO: u32 = 0x54;
+const PACKET_TRANSFER_STATUS: u32 = 0x58;
+const FIFO_CONTROL: u32 = 0x5c;
+const FIFO_STATUS: u32 = 0x60;
+
+const PKT_STATUS_NOACK_ADDR: u32 = 1 << 2;
+const PKT_STATUS_COMPLETE: u32 = 1 << 24;
+const INT_NOACK: u32 = 1 << 3;
+const INT_PACKET_XFER_COMPLETE: u32 = 1 << 7;
+const INT_ALL_PACKETS_XFER_COMPLETE: u32 = 1 << 8;
+const HDR_READ: u32 = 1 << 19;
+const FIFO_DEPTH_WORDS: usize = 8;
 
 const CNFG_READ: u32 = 1 << 6;
 const CNFG_SEND: u32 = 1 << 9;
@@ -120,11 +134,75 @@ pub struct I2c {
     regs: RegFile,
     status: u32,
     pub devices: BTreeMap<u8, Box<dyn I2cDevice>>,
+    /// Packet mode: words written to TX_PACKET_FIFO not yet consumed.
+    tx: Vec<u32>,
+    rx: std::collections::VecDeque<u32>,
+    pkt_status: u32,
+    int_status: u32,
 }
 
 impl I2c {
     pub fn new(index: u8) -> I2c {
-        I2c { index, regs: RegFile::default(), status: 0, devices: BTreeMap::new() }
+        I2c {
+            index,
+            regs: RegFile::default(),
+            status: 0,
+            devices: BTreeMap::new(),
+            tx: Vec::new(),
+            rx: Default::default(),
+            pkt_status: 0,
+            int_status: 0,
+        }
+    }
+
+    /// Packet mode (as used for transfers longer than 8 bytes): every
+    /// packet is three header words – generic header (protocol, controller
+    /// and packet id), payload size - 1, I2C header ([19] read, [16] repeated
+    /// start, [9:0] slave address << 1) – followed by the payload for writes.
+    /// Reads deliver their payload into RX_FIFO.
+    fn process_packets(&mut self, ctx: &mut Ctx) {
+        loop {
+            if self.tx.len() < 3 {
+                return;
+            }
+            let pkt_id = (self.tx[0] >> 16) & 0xff;
+            let len = (self.tx[1] & 0xfff) as usize + 1;
+            let hdr = self.tx[2];
+            let read = hdr & HDR_READ != 0;
+            let data_words = if read { 0 } else { len.div_ceil(4) };
+            if self.tx.len() < 3 + data_words {
+                return;
+            }
+            let words: Vec<u32> = self.tx.drain(..3 + data_words).collect();
+            let addr = ((hdr >> 1) & 0x7f) as u8;
+            let mut status = PKT_STATUS_COMPLETE | (pkt_id << 16);
+            match self.devices.get_mut(&addr) {
+                None => {
+                    crate::debug!("I2C{}: packet NACK from absent slave {:#04x}", self.index, addr);
+                    status |= PKT_STATUS_NOACK_ADDR;
+                    self.int_status |= INT_NOACK;
+                }
+                Some(dev) if read => {
+                    let mut buf = vec![0u8; len];
+                    dev.read(&mut buf, ctx);
+                    crate::trace!("I2C{}: packet read {:#04x} ({}) -> {:02x?}", self.index, addr, dev.name(), buf);
+                    for c in buf.chunks(4) {
+                        let mut w = [0u8; 4];
+                        w[..c.len()].copy_from_slice(c);
+                        self.rx.push_back(u32::from_le_bytes(w));
+                    }
+                    status |= (len as u32 & 0xfff) << 4;
+                }
+                Some(dev) => {
+                    let buf: Vec<u8> = words[3..].iter().flat_map(|w| w.to_le_bytes()).take(len).collect();
+                    crate::trace!("I2C{}: packet write {:#04x} ({}) <- {:02x?}", self.index, addr, dev.name(), buf);
+                    dev.write(&buf, ctx);
+                    status |= (len as u32 & 0xfff) << 4;
+                }
+            }
+            self.pkt_status = status;
+            self.int_status |= INT_PACKET_XFER_COMPLETE | INT_ALL_PACKETS_XFER_COMPLETE;
+        }
     }
 
     pub fn attach(&mut self, addr: u8, dev: Box<dyn I2cDevice>) {
@@ -159,11 +237,29 @@ impl I2c {
 
 impl Mmio for I2c {
     fn read(&mut self, off: u32, _ctx: &mut Ctx) -> u32 {
-        self.peek(off)
+        match off {
+            RX_FIFO => self.rx.pop_front().unwrap_or(0),
+            _ => self.peek(off),
+        }
     }
 
     fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
         match off {
+            TX_PACKET_FIFO => {
+                self.tx.push(val);
+                self.process_packets(ctx);
+            }
+            FIFO_CONTROL => {
+                // [0] RX flush, [1] TX flush (self clearing)
+                if val & 1 != 0 {
+                    self.rx.clear();
+                }
+                if val & 2 != 0 {
+                    self.tx.clear();
+                }
+                self.regs.set(off, val & !3);
+            }
+            PACKET_TRANSFER_STATUS => {}
             CNFG => {
                 if val & CNFG_SEND != 0 {
                     self.transfer(val, ctx);
@@ -171,8 +267,10 @@ impl Mmio for I2c {
                 self.regs.set(off, val & !CNFG_SEND);
             }
             INTERRUPT_STATUS => {
-                let v = self.regs.get(off) & !val;
-                self.regs.set(off, v);
+                self.int_status &= !val;
+                if val & INT_PACKET_XFER_COMPLETE != 0 {
+                    self.pkt_status &= !PKT_STATUS_COMPLETE;
+                }
             }
             CONFIG_LOAD => self.regs.set(off, 0),
             BUS_CLEAR_CONFIG => {
@@ -186,6 +284,10 @@ impl Mmio for I2c {
     fn peek(&self, off: u32) -> u32 {
         match off {
             STATUS => self.status,
+            PACKET_TRANSFER_STATUS => self.pkt_status,
+            INTERRUPT_STATUS => self.int_status,
+            // [7:4] TX FIFO empty slots, [3:0] RX FIFO full slots
+            FIFO_STATUS => ((FIFO_DEPTH_WORDS as u32) << 4) | (self.rx.len().min(15) as u32),
             _ => self.regs.get(off),
         }
     }

@@ -103,7 +103,8 @@ vectors.
 * SE context save/restore (sleep), deep sleep (SC7), BPMP cache controller
   details.
 * Cycle accuracy. The scheduler interleaves processors in time slices, and
-  time is derived from executed instructions (`--ticks-per-us`).
+  time is derived from executed instructions (`--ticks-per-us`, default 408 =
+  the BPMP's clock in MHz).
 
 ## Building and running
 
@@ -137,6 +138,23 @@ Useful debugging options: `--log debug`, `--trace-bpmp`, `--trace-a64`,
 
 By default the guest cannot write to the storage images. Pass `--writable` to
 let it, but only ever on copies of your dumps.
+
+## Running hekate
+
+hekate (CTCaer) runs as an RCM payload. Put the contents of the release zip
+(`bootloader/`) on a FAT32 partition of an MBR-partitioned SD image:
+
+```
+truncate -s 1G sd.img
+# one FAT32 (0x0C) partition starting at sector 2048, then:
+mkfs.vfat -F 32 --offset 2048 sd.img <size-in-KiB>
+mcopy -s -i sd.img@@1M bootloader ::/
+switch-lle rcm hekate_ctcaer_X.Y.Z.bin --sd sd.img --writable --fb-dump screen.ppm --fb-every 2000
+```
+
+Current state: hekate initialises the hardware, trains DRAM, mounts the SD
+card, loads Minerva and Nyx, and Nyx enters its GUI main loop. Its first GUI
+frame does not reach the framebuffer yet (work in progress).
 
 ## Source layout
 

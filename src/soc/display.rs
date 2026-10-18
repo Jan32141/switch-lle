@@ -2,8 +2,9 @@
 //!
 //! Registers are 32-bit words; the TRM lists them by *word* index. Window
 //! registers (word 0x700..0x8FF) are banked per window; which bank a CPU
-//! access hits is selected by DC_CMD_DISPLAY_WINDOW_HEADER bits 4..6.
-//! Enough is modelled to locate and dump the scan-out framebuffer.
+//! access hits is selected by DC_CMD_DISPLAY_WINDOW_HEADER bits 4..7
+//! (windows A, B, C and D). Enough is modelled to locate the scan-out
+//! windows and composite them into a screenshot.
 
 use super::{Ctx, Mmio, RegFile};
 
@@ -16,11 +17,14 @@ pub const WIN_COLOR_DEPTH: u32 = 0x703 * 4;
 pub const WIN_SIZE: u32 = 0x705 * 4;
 pub const WIN_LINE_STRIDE: u32 = 0x70a * 4;
 pub const WIN_OPTIONS: u32 = 0x700 * 4;
+pub const WIN_POSITION: u32 = 0x704 * 4;
+const WIN_OPTIONS_ENABLE: u32 = 1 << 30;
+pub const NUM_WINDOWS: usize = 4;
 pub const WINBUF_START_ADDR: u32 = 0x800 * 4;
 
 pub struct Display {
     regs: RegFile,
-    win: [RegFile; 3],
+    win: [RegFile; NUM_WINDOWS],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -34,12 +38,12 @@ pub struct FbInfo {
 
 impl Display {
     pub fn new() -> Display {
-        Display { regs: RegFile::default(), win: [RegFile::default(), RegFile::default(), RegFile::default()] }
+        Display { regs: RegFile::default(), win: Default::default() }
     }
 
     fn selected(&self) -> usize {
         let h = self.regs.get(CMD_DISPLAY_WINDOW_HEADER);
-        (0..3).find(|i| h & (0x10 << i) != 0).unwrap_or(0)
+        (0..NUM_WINDOWS).find(|i| h & (0x10 << i) != 0).unwrap_or(0)
     }
 
     /// Framebuffer description for window `w` if it is enabled.
@@ -56,6 +60,42 @@ impl Display {
             s => s,
         };
         Some(FbInfo { addr, width, height, stride, depth: r.get(WIN_COLOR_DEPTH) & 0x7f })
+    }
+
+    pub fn window_enabled(&self, w: usize) -> bool {
+        self.win[w].get(WIN_OPTIONS) & WIN_OPTIONS_ENABLE != 0
+    }
+
+    /// Composite all enabled windows (A at the bottom, D on top, alpha
+    /// blended) into an RGB image of the size of the largest extent.
+    pub fn composite(&self, read: impl Fn(u64, &mut [u8])) -> Option<(u32, u32, Vec<u8>)> {
+        let wins: Vec<(FbInfo, u32, u32)> = (0..NUM_WINDOWS)
+            .filter(|&w| self.window_enabled(w))
+            .filter_map(|w| {
+                let pos = self.win[w].get(WIN_POSITION);
+                self.framebuffer(w).map(|fb| (fb, pos & 0x1fff, (pos >> 16) & 0x1fff))
+            })
+            .collect();
+        let width = wins.iter().map(|(f, x, _)| f.width + x).max()?;
+        let height = wins.iter().map(|(f, _, y)| f.height + y).max()?;
+        let mut img = vec![0u8; (width * height * 3) as usize];
+        for (i, (fb, px, py)) in wins.iter().enumerate() {
+            let mut line = vec![0u8; fb.stride as usize];
+            for y in 0..fb.height {
+                read(fb.addr + y as u64 * fb.stride as u64, &mut line);
+                for x in 0..fb.width {
+                    let p = &line[(x * 4) as usize..(x * 4 + 4) as usize];
+                    let (r, g, b) = if fb.depth == 13 { (p[0], p[1], p[2]) } else { (p[2], p[1], p[0]) };
+                    // The bottom window is opaque; others blend by alpha.
+                    let a = if i == 0 { 255 } else { p[3] as u32 };
+                    let o = (((y + py) * width + x + px) * 3) as usize;
+                    for (c, v) in [r, g, b].into_iter().enumerate() {
+                        img[o + c] = ((v as u32 * a + img[o + c] as u32 * (255 - a)) / 255) as u8;
+                    }
+                }
+            }
+        }
+        Some((width, height, img))
     }
 }
 

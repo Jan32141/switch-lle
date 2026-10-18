@@ -57,8 +57,6 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
     if cfg.ticks_per_us != 0 {
         m.bus.clock.ticks_per_us = cfg.ticks_per_us;
     }
-    m.bus.dev.pmc.rtc_base_seconds =
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
 
     if let Some(f) = &cfg.fuses {
         let data = read(f)?;

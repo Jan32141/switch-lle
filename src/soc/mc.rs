@@ -51,6 +51,8 @@ const EMC_CFG_DIG_DLL: u32 = 0x2bc;
 const EMC_MRR: u32 = 0x0ec;
 
 const EMC_DIG_DLL_STATUS: u32 = 0x2c4;
+/// EMC_STATUS bit 20: mode register read data valid.
+const EMC_STATUS_MRR_DIVLD: u32 = 1 << 20;
 /// DLL locked / private settings updated.
 const DIG_DLL_STATUS_READY: u32 = (1 << 15) | (1 << 17);
 
@@ -61,6 +63,8 @@ pub struct Emc {
     pub base: u64,
     regs: RegFile,
     polls: super::stub::PollBreaker,
+    /// A mode register read completed and its data has not been read yet.
+    mrr_valid: bool,
 }
 
 impl Emc {
@@ -69,7 +73,7 @@ impl Emc {
     }
 
     pub fn channel(name: &'static str, base: u64) -> Emc {
-        Emc { name, base, regs: RegFile::default(), polls: Default::default() }
+        Emc { name, base, regs: RegFile::default(), polls: Default::default(), mrr_valid: false }
     }
 }
 
@@ -84,6 +88,9 @@ impl Mmio for Emc {
         // DRAM training waits on many status bits with specific values; any
         // that are not modelled are released by the poll breaker.
         let v = self.peek(off);
+        if off == EMC_MRR {
+            self.mrr_valid = false;
+        }
         self.polls.read(self.name, self.base, off, v)
     }
 
@@ -95,6 +102,11 @@ impl Mmio for Emc {
                 self.regs.set(off, v);
             }
             EMC_TIMING_CONTROL => {}
+            EMC_MRR => {
+                // Issuing a mode register read: the DRAM answers at once.
+                self.regs.set(off, val);
+                self.mrr_valid = true;
+            }
             _ => self.regs.set(off, val),
         }
     }
@@ -104,7 +116,13 @@ impl Mmio for Emc {
             // Clock change and mode register reads complete instantly.
             EMC_INTSTATUS => self.regs.get(off) | EMC_INTSTATUS_CLKCHANGE_COMPLETE | EMC_INTSTATUS_MRR_DIVLD,
             // Not busy, DRAM in self-refresh exit, timing update done.
-            EMC_EMC_STATUS => 0,
+            EMC_EMC_STATUS => {
+                if self.mrr_valid {
+                    EMC_STATUS_MRR_DIVLD
+                } else {
+                    0
+                }
+            }
             EMC_CFG_DIG_DLL => self.regs.get(off),
             EMC_DIG_DLL_STATUS => self.regs.get(off) | DIG_DLL_STATUS_READY,
             // Mode register read: report an LPDDR4 Samsung-like vendor ID.

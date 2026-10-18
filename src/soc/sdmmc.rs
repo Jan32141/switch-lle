@@ -40,6 +40,7 @@ const VENDOR_DLLCAL_STA: u32 = 0x1bc;
 const VENDOR_TUNING_STATUS0: u32 = 0x1c8;
 const AUTO_CAL_CONFIG: u32 = 0x1e4;
 const AUTO_CAL_STATUS: u32 = 0x1ec;
+const AUTO_CAL_STATUS_VALUE: u32 = 0x0000_0055;
 
 // Interrupt bits
 const INT_CMD_COMPLETE: u16 = 1 << 0;
@@ -949,7 +950,12 @@ impl Sdmmc {
                 0x33 => (self.err_int >> 8) as u8,
                 // DLL calibration / auto-calibration never busy
                 o if (VENDOR_DLLCAL_STA..VENDOR_DLLCAL_STA + 4).contains(&o) => 0,
-                o if (AUTO_CAL_STATUS..AUTO_CAL_STATUS + 4).contains(&o) => 0,
+                // Auto-calibration done ([31] ACTIVE clear) with a pull-up
+                // code in range: hekate/Nyx report 0x20 (and 0) as an open
+                // pad and 0x7F as shorted, 0x55 is accepted.
+                o if (AUTO_CAL_STATUS..AUTO_CAL_STATUS + 4).contains(&o) => {
+                    AUTO_CAL_STATUS_VALUE.to_le_bytes()[(o - AUTO_CAL_STATUS) as usize]
+                }
                 o if (VENDOR_TUNING_STATUS0..VENDOR_TUNING_STATUS0 + 4).contains(&o) => 0xff,
                 o if (o as usize) < self.regs.len() => self.regs[o as usize],
                 _ => 0,

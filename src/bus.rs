@@ -150,6 +150,8 @@ pub struct Bus {
     /// Exclusive monitor reservation per requester (granule address).
     pub exclusive: [Option<u64>; 6],
     pub trace_mmio: bool,
+    /// Only trace MMIO inside this physical range (inclusive start, exclusive end).
+    pub trace_range: Option<(u64, u64)>,
     pub mmio_accesses: u64,
     unmapped: BTreeMap<u64, u64>,
 }
@@ -165,10 +167,11 @@ impl Bus {
                 irom_enabled: true,
             },
             dev: Devices::new(mariko, (dram_size >> 20) as u32),
-            clock: Clock { ticks: 0, ticks_per_us: 100 },
+            clock: Clock { ticks: 0, ticks_per_us: 408 },
             sig: Signals::default(),
             exclusive: [None; 6],
             trace_mmio: false,
+            trace_range: None,
             mmio_accesses: 0,
             unmapped: BTreeMap::new(),
         }
@@ -259,7 +262,7 @@ impl Bus {
             let mask = if size >= 4 { u32::MAX } else { (1u32 << (size * 8)) - 1 };
             (word >> shift) & mask
         };
-        if self.trace_mmio {
+        if self.trace_mmio && self.trace_range.is_none_or(|(lo, hi)| (lo..hi).contains(&addr)) {
             crate::info!("mmio r{} [{:#010x}] -> {:#x} (cpu {})", size * 8, addr, v, cpu);
         }
         v as u64
@@ -281,7 +284,7 @@ impl Bus {
             return;
         }
         self.mmio_accesses += 1;
-        if self.trace_mmio {
+        if self.trace_mmio && self.trace_range.is_none_or(|(lo, hi)| (lo..hi).contains(&addr)) {
             crate::info!("mmio w{} [{:#010x}] <- {:#x} (cpu {})", size * 8, addr, val, cpu);
         }
         let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu };
@@ -290,6 +293,13 @@ impl Bus {
             return;
         }
         let val = val as u32;
+        // Writes to the EMC broadcast block reach both channel blocks.
+        if (EMC_BASE..EMC_BASE + 0x1000).contains(&addr) && size >= 4 && addr & 3 == 0 {
+            let off = (addr - EMC_BASE) as u32;
+            for ch in self.dev.emc_ch.iter_mut() {
+                ch.write(off, val, &mut ctx);
+            }
+        }
         if size >= 4 && addr & 3 == 0 {
             route(&mut self.dev, addr, |d, off| d.write(off, val, &mut ctx));
         } else {

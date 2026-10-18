@@ -31,7 +31,8 @@ AARCH64 MODE:
 
 EXECUTION:
     --max-instr <n>                stop after n instructions (all CPUs)
-    --ticks-per-us <n>             instructions per emulated microsecond (default 100)
+    --ticks-per-us <n>             instructions per emulated microsecond (default 408,
+                                   the BPMP clock in MHz)
     --slice <n>                    scheduler slice length (default 256)
     --dram <MiB>                   DRAM size (default 4096)
     --break-bpmp <addr>            stop when the BPMP reaches addr
@@ -42,9 +43,12 @@ DEBUG OUTPUT:
     --log <error|warn|info|debug|trace>
     --trace-bpmp  --trace-a64  --trace-mmio
     --trace-from <n>               start tracing after n instructions
+    --trace-range <lo>-<hi>        only trace MMIO in [lo, hi)
     --fb-dump <file.ppm>           write the display framebuffer on exit
+    --profile                      print a PC histogram of the BPMP / core 0
     --fb-every <ms>                also save <file>-NNNN.ppm every ms of emulated time
     --dump-iram <file>             write IRAM contents on exit
+    --dump-mem <addr>+<len>=<file> write a physical memory range on exit
     --quiet-uart                   do not echo UART output
 ";
 
@@ -77,9 +81,12 @@ struct Options {
     trace_a64: bool,
     trace_mmio: bool,
     trace_from: u64,
+    trace_range: Option<(u64, u64)>,
     fb_dump: Option<PathBuf>,
     fb_every_ms: u64,
+    profile: bool,
     dump_iram: Option<PathBuf>,
+    dump_mem: Vec<(u64, usize, PathBuf)>,
     quiet_uart: bool,
     break_bpmp: Vec<u32>,
     break_a64: Vec<u64>,
@@ -100,9 +107,12 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         trace_a64: false,
         trace_mmio: false,
         trace_from: 0,
+        trace_range: None,
         fb_dump: None,
         fb_every_ms: 0,
+        profile: false,
         dump_iram: None,
+        dump_mem: vec![],
         quiet_uart: false,
         break_bpmp: vec![],
         break_a64: vec![],
@@ -147,9 +157,21 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--trace-bpmp" => o.trace_bpmp = true,
             "--trace-a64" => o.trace_a64 = true,
             "--trace-mmio" => o.trace_mmio = true,
+            "--trace-range" => {
+                let v = next(&mut it, &a)?;
+                let (lo, hi) = v.split_once('-').ok_or("--trace-range expects <lo>-<hi>")?;
+                o.trace_range = Some((parse_num(lo)?, parse_num(hi)?));
+            }
             "--trace-from" => o.trace_from = parse_num(&next(&mut it, &a)?)?,
             "--fb-dump" => o.fb_dump = Some(next(&mut it, &a)?.into()),
+            "--profile" => o.profile = true,
             "--fb-every" => o.fb_every_ms = parse_num(&next(&mut it, &a)?)?,
+            "--dump-mem" => {
+                let v = next(&mut it, &a)?;
+                let (range, f) = v.split_once('=').ok_or("--dump-mem expects <addr>+<len>=<file>")?;
+                let (addr, len) = range.split_once('+').ok_or("--dump-mem expects <addr>+<len>=<file>")?;
+                o.dump_mem.push((parse_num(addr)?, parse_num(len)? as usize, f.into()));
+            }
             "--dump-iram" => o.dump_iram = Some(next(&mut it, &a)?.into()),
             "--quiet-uart" => o.quiet_uart = true,
             "--log" => {
@@ -178,10 +200,41 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
 
 /// Write the current scan-out framebuffer as PPM. Returns its size.
 fn dump_framebuffer(m: &switch_lle::machine::Machine, path: &std::path::Path) -> Option<(u32, u32)> {
-    let fb = m.bus.dev.display[0].framebuffer(0).or_else(|| m.bus.dev.display[1].framebuffer(0))?;
-    let img = display::framebuffer_to_ppm(&fb, |a, out| m.bus.read_bytes(a, out));
+    let read = |a, out: &mut [u8]| m.bus.read_bytes(a, out);
+    let (w, h, rgb) = m.bus.dev.display[0].composite(read).or_else(|| m.bus.dev.display[1].composite(read))?;
+    let mut img = format!("P6\n{} {}\n255\n", w, h).into_bytes();
+    img.extend_from_slice(&rgb);
     std::fs::write(path, img).ok()?;
-    Some((fb.width, fb.height))
+    Some((w, h))
+}
+
+/// Run while sampling the BPMP / core 0 PC every 997 instructions; prints
+/// the hottest 256-byte code regions at the end.
+fn run_with_profile(m: &mut switch_lle::machine::Machine, o: &Options) -> StopReason {
+    use std::collections::HashMap;
+    let mut hist: HashMap<(char, u64), u64> = HashMap::new();
+    let r = loop {
+        let limit = m.total_instructions() + 997;
+        let limit = o.max_instr.map_or(limit, |max| limit.min(max));
+        let r = m.run(Some(limit));
+        if !m.bpmp.halted {
+            *hist.entry(('B', m.bpmp.pc() as u64 & !0xff)).or_default() += 1;
+        }
+        if !m.cores[0].halted {
+            *hist.entry(('0', m.cores[0].pc & !0xff)).or_default() += 1;
+        }
+        if r != StopReason::InstructionLimit || o.max_instr.is_some_and(|max| m.total_instructions() >= max) {
+            break r;
+        }
+    };
+    let total: u64 = hist.values().sum();
+    let mut v: Vec<_> = hist.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    eprintln!("---- profile ({} samples, B = BPMP, 0 = core 0)", total);
+    for ((cpu, pc), n) in v.iter().take(20) {
+        eprintln!("     {} {:#010x}  {:5.1}%", cpu, pc, *n as f64 * 100.0 / total.max(1) as f64);
+    }
+    r
 }
 
 /// Run, saving a numbered framebuffer snapshot every `fb_every_ms` of
@@ -238,6 +291,7 @@ fn main() -> ExitCode {
     m.bpmp.trace = o.trace_bpmp && !tracing_deferred;
     m.bpmp.breakpoints = o.break_bpmp.clone();
     m.bus.trace_mmio = o.trace_mmio && !tracing_deferred;
+    m.bus.trace_range = o.trace_range;
     for c in m.cores.iter_mut() {
         c.trace = o.trace_a64 && !tracing_deferred;
         c.breakpoints = o.break_a64.clone();
@@ -262,6 +316,7 @@ fn main() -> ExitCode {
     }
     let reason = match reason {
         Some(r) => r,
+        None if o.profile => run_with_profile(&mut m, &o),
         None if o.fb_every_ms > 0 => run_with_snapshots(&mut m, &o),
         None => m.run(o.max_instr),
     };
@@ -296,17 +351,34 @@ fn main() -> ExitCode {
         eprintln!("     unmapped pages touched: {}", m.bus.unmapped_report().len());
     }
 
-    if let Some(path) = &o.fb_dump {
-        let fb = m.bus.dev.display[0].framebuffer(0).or_else(|| m.bus.dev.display[1].framebuffer(0));
-        match fb {
-            Some(fb) => {
-                let img = display::framebuffer_to_ppm(&fb, |a, out| m.bus.read_bytes(a, out));
-                match std::fs::write(path, img) {
-                    Ok(()) => eprintln!("     framebuffer {}x{} written to {}", fb.width, fb.height, path.display()),
-                    Err(e) => eprintln!("     cannot write {}: {}", path.display(), e),
-                }
+    for d in 0..2 {
+        for w in 0..display::NUM_WINDOWS {
+            if let Some(fb) = m.bus.dev.display[d].framebuffer(w) {
+                eprintln!(
+                    "     DC{} window {}{}: {}x{} @ {:#x} stride {} depth {}",
+                    ['A', 'B'][d],
+                    ['A', 'B', 'C', 'D'][w],
+                    if m.bus.dev.display[d].window_enabled(w) { "" } else { " (disabled)" },
+                    fb.width,
+                    fb.height,
+                    fb.addr,
+                    fb.stride,
+                    fb.depth
+                );
             }
+        }
+    }
+    if let Some(path) = &o.fb_dump {
+        match dump_framebuffer(&m, path) {
+            Some((w, h)) => eprintln!("     framebuffer {}x{} written to {}", w, h, path.display()),
             None => eprintln!("     no framebuffer configured by the guest"),
+        }
+    }
+    for (addr, len, path) in &o.dump_mem {
+        let mut buf = vec![0u8; *len];
+        m.bus.read_bytes(*addr, &mut buf);
+        if let Err(e) = std::fs::write(path, &buf) {
+            eprintln!("     cannot write {}: {}", path.display(), e);
         }
     }
     if let Some(path) = &o.dump_iram {
