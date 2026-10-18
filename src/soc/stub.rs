@@ -13,6 +13,42 @@ use std::collections::HashSet;
 
 const POLL_LIMIT: u32 = 4096;
 
+/// Detects a register being read over and over without intervening writes
+/// and flips the returned value once so the waiting loop can exit.
+#[derive(Default)]
+pub struct PollBreaker {
+    last_read: Option<u32>,
+    repeat: u32,
+}
+
+impl PollBreaker {
+    /// Filter a read of `off` returning `v`.
+    pub fn read(&mut self, name: &str, base: u64, off: u32, v: u32) -> u32 {
+        if self.last_read == Some(off) {
+            self.repeat += 1;
+            if self.repeat == POLL_LIMIT {
+                crate::warn!(
+                    "{}: register {:#x} polled {} times (value {:#x}); returning inverted value",
+                    name,
+                    base + off as u64,
+                    POLL_LIMIT,
+                    v
+                );
+                self.repeat = 0;
+                return !v;
+            }
+        } else {
+            self.last_read = Some(off);
+            self.repeat = 0;
+        }
+        v
+    }
+
+    pub fn write(&mut self) {
+        self.last_read = None;
+    }
+}
+
 pub struct Stub {
     pub name: &'static str,
     pub base: u64,

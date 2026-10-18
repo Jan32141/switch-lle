@@ -41,7 +41,9 @@ EXECUTION:
 DEBUG OUTPUT:
     --log <error|warn|info|debug|trace>
     --trace-bpmp  --trace-a64  --trace-mmio
+    --trace-from <n>               start tracing after n instructions
     --fb-dump <file.ppm>           write the display framebuffer on exit
+    --fb-every <ms>                also save <file>-NNNN.ppm every ms of emulated time
     --dump-iram <file>             write IRAM contents on exit
     --quiet-uart                   do not echo UART output
 ";
@@ -74,7 +76,9 @@ struct Options {
     trace_bpmp: bool,
     trace_a64: bool,
     trace_mmio: bool,
+    trace_from: u64,
     fb_dump: Option<PathBuf>,
+    fb_every_ms: u64,
     dump_iram: Option<PathBuf>,
     quiet_uart: bool,
     break_bpmp: Vec<u32>,
@@ -95,7 +99,9 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         trace_bpmp: false,
         trace_a64: false,
         trace_mmio: false,
+        trace_from: 0,
         fb_dump: None,
+        fb_every_ms: 0,
         dump_iram: None,
         quiet_uart: false,
         break_bpmp: vec![],
@@ -141,7 +147,9 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--trace-bpmp" => o.trace_bpmp = true,
             "--trace-a64" => o.trace_a64 = true,
             "--trace-mmio" => o.trace_mmio = true,
+            "--trace-from" => o.trace_from = parse_num(&next(&mut it, &a)?)?,
             "--fb-dump" => o.fb_dump = Some(next(&mut it, &a)?.into()),
+            "--fb-every" => o.fb_every_ms = parse_num(&next(&mut it, &a)?)?,
             "--dump-iram" => o.dump_iram = Some(next(&mut it, &a)?.into()),
             "--quiet-uart" => o.quiet_uart = true,
             "--log" => {
@@ -168,6 +176,43 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
     Ok(o)
 }
 
+/// Write the current scan-out framebuffer as PPM. Returns its size.
+fn dump_framebuffer(m: &switch_lle::machine::Machine, path: &std::path::Path) -> Option<(u32, u32)> {
+    let fb = m.bus.dev.display[0].framebuffer(0).or_else(|| m.bus.dev.display[1].framebuffer(0))?;
+    let img = display::framebuffer_to_ppm(&fb, |a, out| m.bus.read_bytes(a, out));
+    std::fs::write(path, img).ok()?;
+    Some((fb.width, fb.height))
+}
+
+/// Run, saving a numbered framebuffer snapshot every `fb_every_ms` of
+/// emulated time (`<fb-dump stem>-NNNN.ppm`).
+fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> StopReason {
+    let base = o.fb_dump.clone().unwrap_or_else(|| PathBuf::from("fb.ppm"));
+    let stem = base.with_extension("");
+    let mut next_us = o.fb_every_ms * 1000;
+    let mut n = 0;
+    loop {
+        let limit = m.total_instructions() + 1_000_000;
+        let limit = o.max_instr.map_or(limit, |max| limit.min(max));
+        let r = m.run(Some(limit));
+        if m.bus.clock.us() >= next_us {
+            n += 1;
+            let path = PathBuf::from(format!("{}-{:04}.ppm", stem.display(), n));
+            let shot = dump_framebuffer(m, &path);
+            eprintln!(
+                "[snap ] t={} ms bpmp pc {:#010x} -> {}",
+                m.bus.clock.us() / 1000,
+                m.bpmp.pc(),
+                if shot.is_some() { path.display().to_string() } else { "no framebuffer".into() }
+            );
+            next_us += o.fb_every_ms * 1000;
+        }
+        if r != StopReason::InstructionLimit || o.max_instr.is_some_and(|max| m.total_instructions() >= max) {
+            return r;
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
@@ -189,11 +234,12 @@ fn main() -> ExitCode {
         }
     };
     m.slice = o.slice;
-    m.bpmp.trace = o.trace_bpmp;
+    let tracing_deferred = o.trace_from > 0;
+    m.bpmp.trace = o.trace_bpmp && !tracing_deferred;
     m.bpmp.breakpoints = o.break_bpmp.clone();
-    m.bus.trace_mmio = o.trace_mmio;
+    m.bus.trace_mmio = o.trace_mmio && !tracing_deferred;
     for c in m.cores.iter_mut() {
-        c.trace = o.trace_a64;
+        c.trace = o.trace_a64 && !tracing_deferred;
         c.breakpoints = o.break_a64.clone();
         c.stop_on_undef = o.stop_on_undef;
     }
@@ -202,7 +248,23 @@ fn main() -> ExitCode {
     }
 
     let t0 = std::time::Instant::now();
-    let reason = m.run(o.max_instr);
+    let mut reason = None;
+    if tracing_deferred {
+        let r = m.run(Some(o.trace_from));
+        if r != StopReason::InstructionLimit || o.max_instr.is_some_and(|max| max <= o.trace_from) {
+            reason = Some(r);
+        }
+        m.bpmp.trace = o.trace_bpmp;
+        m.bus.trace_mmio = o.trace_mmio;
+        for c in m.cores.iter_mut() {
+            c.trace = o.trace_a64;
+        }
+    }
+    let reason = match reason {
+        Some(r) => r,
+        None if o.fb_every_ms > 0 => run_with_snapshots(&mut m, &o),
+        None => m.run(o.max_instr),
+    };
     let elapsed = t0.elapsed();
     m.flush_uarts();
 

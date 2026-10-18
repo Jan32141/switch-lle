@@ -235,33 +235,77 @@ impl Card {
         (1 << 8) | (self.state.code() << 9) | if self.app_cmd { 1 << 5 } else { 0 }
     }
 
+    /// Split a 128-bit register (CID/CSD) into the SDHCI R2 response
+    /// layout: the response registers hold bits [127:8] (no CRC) shifted
+    /// down by 8.
+    fn r2(reg: u128) -> [u32; 4] {
+        let v = reg >> 8;
+        [v as u32, (v >> 32) as u32, (v >> 64) as u32, (v >> 96) as u32]
+    }
+
     fn cid(&self) -> [u32; 4] {
-        // Response registers hold CID[127:8] (CRC stripped) shifted right by 8.
-        match self.kind {
-            // Samsung-like eMMC "BJTD4R"
-            CardKind::Emmc => [0x3b0b_3c00, 0x4a54_4434, 0x0001_4244, 0x0015_0100],
-            // Generic SD "SLLE"
-            CardKind::Sd => [0x1234_5678, 0x5445_0100, 0x4c4c_4553, 0x0003_5357],
-        }
+        let reg: u128 = match self.kind {
+            // MID, OEM/application ID, product name, revision, serial, date
+            CardKind::Sd => {
+                (0x03u128 << 120)
+                    | ((u16::from_be_bytes(*b"SL") as u128) << 104)
+                    | ((u64::from_be_bytes(*b"\0\0\0SLLE0") as u128 & 0xff_ffff_ffff) << 64)
+                    | (0x10u128 << 56)
+                    | (0x1234_5678u128 << 24)
+                    | (((26u128 << 4) | 1) << 8) // 2026-01
+                    | 1
+            }
+            CardKind::Emmc => {
+                (0x15u128 << 120)            // MID
+                    | (0x01u128 << 112)      // CBX: BGA
+                    | (0x00u128 << 104)      // OID
+                    | ((u64::from_be_bytes(*b"\0\0SLLE01") as u128 & 0xffff_ffff_ffff) << 56)
+                    | (0x10u128 << 48)       // PRV
+                    | (0x8765_4321u128 << 16) // PSN
+                    | (0x1au128 << 8)        // MDT
+                    | 1
+            }
+        };
+        Self::r2(reg)
     }
 
     fn csd(&self) -> [u32; 4] {
-        match self.kind {
+        let reg: u128 = match self.kind {
             CardKind::Sd => {
-                // CSD v2.0: C_SIZE = sectors/1024 - 1 in bits [69:48]
-                let c_size = (self.user_sectors() / 1024).saturating_sub(1) as u32 & 0x3f_ffff;
-                // After the 8-bit shift, bit n of CSD is bit n-8 of the response.
-                let mut r = [0u32; 4];
-                r[3] = 0x0040_0e00; // CSD_STRUCTURE = 1, TAAC, NSAC (shifted)
-                r[2] = 0x325b_5900; // TRAN_SPEED, CCC, READ_BL_LEN = 9
-                r[1] = (c_size >> 16) & 0x3f;
-                r[0] = ((c_size & 0xffff) << 16) | 0x7f80;
-                r
+                // CSD version 2.0 (SDHC/SDXC): capacity = (C_SIZE + 1) * 512 KiB
+                let c_size = ((self.user_sectors() / 1024).saturating_sub(1) as u128) & 0x3f_ffff;
+                (1u128 << 126)                // CSD_STRUCTURE = 1
+                    | (0x0eu128 << 112)       // TAAC
+                    | (0x32u128 << 96)        // TRAN_SPEED 25 MHz
+                    | (0x5b5u128 << 84)       // CCC
+                    | (9u128 << 80)           // READ_BL_LEN = 512
+                    | (c_size << 48)          // C_SIZE
+                    | (1u128 << 46)           // ERASE_BLK_EN
+                    | (0x7fu128 << 39)        // SECTOR_SIZE
+                    | (2u128 << 26)           // R2W_FACTOR
+                    | (9u128 << 22)           // WRITE_BL_LEN = 512
+                    | 1
             }
-            // eMMC: CSD_STRUCTURE 3 (version in EXT_CSD), READ_BL_LEN 9,
-            // C_SIZE = 0xFFF (capacity from EXT_CSD SEC_COUNT).
-            CardKind::Emmc => [0x0f5a_83ff, 0xffff_ffff, 0xd02f_ff00, 0x00d0_2700 | 0x00c0_0000],
-        }
+            CardKind::Emmc => {
+                // CSD_STRUCTURE 3 / SPEC_VERS 4; C_SIZE = 0xFFF means the
+                // real capacity is in EXT_CSD SEC_COUNT (> 2 GiB devices).
+                (3u128 << 126)
+                    | (4u128 << 122)
+                    | (0x27u128 << 112)       // TAAC
+                    | (0x01u128 << 104)       // NSAC
+                    | (0x32u128 << 96)        // TRAN_SPEED
+                    | (0x8f5u128 << 84)       // CCC
+                    | (9u128 << 80)           // READ_BL_LEN
+                    | (0xfffu128 << 62)       // C_SIZE
+                    | (7u128 << 47)           // C_SIZE_MULT
+                    | (0x1fu128 << 42)        // ERASE_GRP_SIZE
+                    | (0x1fu128 << 37)        // ERASE_GRP_MULT
+                    | (2u128 << 26)           // R2W_FACTOR
+                    | (9u128 << 22)           // WRITE_BL_LEN
+                    | 1
+            }
+        };
+        Self::r2(reg)
     }
 
     fn part_offset_ok(&self, part: usize, addr: u64, len: usize) -> bool {
@@ -572,12 +616,24 @@ impl Sdmmc {
         };
 
         let host_ctrl2 = self.r16(HOST_CONTROL2);
+        let (dma_addr, hc1) = (self.sdma_addr(), self.r8(HOST_CONTROL));
         let Some(card) = self.card.as_mut() else {
             self.err_int |= ERR_CMD_TIMEOUT;
             self.norm_int |= INT_ERROR;
             return;
         };
-        crate::trace!("SDMMC{}: CMD{} arg {:#010x} tm {:#x}", self.index, idx, arg, tm);
+        crate::trace!(
+            "SDMMC{}: CMD{} arg {:#010x} tm {:#x} blksz {} blkcnt {} dma {:#x} hc1 {:#x} hc2 {:#x}",
+            self.index,
+            idx,
+            arg,
+            tm,
+            blk_size,
+            blk_count,
+            dma_addr,
+            hc1,
+            host_ctrl2
+        );
         let result = card.command(idx, arg, blk_size, blk_count);
         let (resp, data) = match result {
             Ok(r) => r,
@@ -742,6 +798,7 @@ impl Sdmmc {
             }
         } else {
             let addr = self.sdma_addr();
+            crate::trace!("SDMMC{}: SDMA {} bytes -> {:#x}", self.index, data.len(), addr);
             ctx.mem.write_bytes(addr, data);
             self.set_sdma_addr(addr + data.len() as u64);
         }
@@ -1061,4 +1118,17 @@ mod tests {
     }
 
     const TM_READ_FLAG: u32 = 1 << 4;
+
+    #[test]
+    fn sd_csd_reports_capacity() {
+        let card = Card::new(CardKind::Sd, vec![Storage::Memory(vec![0; 1 << 30])]);
+        let r = card.csd();
+        // Reassemble CSD[127:8] from the response words.
+        let v = (r[0] as u128) | ((r[1] as u128) << 32) | ((r[2] as u128) << 64) | ((r[3] as u128) << 96);
+        let csd = v << 8;
+        assert_eq!(csd >> 126, 1);
+        let c_size = ((csd >> 48) & 0x3f_ffff) as u64;
+        assert_eq!((c_size + 1) * 512 * 1024, 1 << 30);
+        assert_eq!((csd >> 80) & 0xf, 9);
+    }
 }

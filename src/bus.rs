@@ -23,6 +23,7 @@ pub struct Devices {
     pub sysctr: sysctr::SysCtr,
     pub mc: mc::Mc,
     pub emc: mc::Emc,
+    pub emc_ch: [mc::Emc; 2],
     pub display: [display::Display; 2],
     pub dsi: [dsi::Dsi; 2],
     pub bpmp_cache: bpmp_cache::BpmpCache,
@@ -60,6 +61,7 @@ impl Devices {
             sysctr: sysctr::SysCtr::new(),
             mc: mc::Mc::new(dram_mb),
             emc: mc::Emc::new(),
+            emc_ch: [mc::Emc::channel("EMC0", 0x7001_e000), mc::Emc::channel("EMC1", 0x7001_f000)],
             display: [display::Display::new(), display::Display::new()],
             dsi: Default::default(),
             bpmp_cache: Default::default(),
@@ -124,6 +126,8 @@ fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> 
         0x7041_2000..=0x7041_3fff => at!(&mut dev.se2, SE2_BASE),
         0x7001_9000..=0x7001_9fff => at!(&mut dev.mc, MC_BASE),
         0x7001_b000..=0x7001_bfff => at!(&mut dev.emc, EMC_BASE),
+        0x7001_e000..=0x7001_efff => at!(&mut dev.emc_ch[0], 0x7001_e000),
+        0x7001_f000..=0x7001_ffff => at!(&mut dev.emc_ch[1], 0x7001_f000),
         0x700f_0000..=0x700f_0fff => at!(&mut dev.sysctr, SYSCTR0_BASE),
         _ => {}
     }

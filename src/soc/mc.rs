@@ -50,13 +50,26 @@ const EMC_EMC_STATUS: u32 = 0x2b4;
 const EMC_CFG_DIG_DLL: u32 = 0x2bc;
 const EMC_MRR: u32 = 0x0ec;
 
+const EMC_DIG_DLL_STATUS: u32 = 0x2c4;
+/// DLL locked / private settings updated.
+const DIG_DLL_STATUS_READY: u32 = (1 << 15) | (1 << 17);
+
+/// EMC broadcast block (0x7001B000) or one of the per-channel blocks
+/// (0x7001E000 / 0x7001F000).
 pub struct Emc {
+    pub name: &'static str,
+    pub base: u64,
     regs: RegFile,
+    polls: super::stub::PollBreaker,
 }
 
 impl Emc {
     pub fn new() -> Emc {
-        Emc { regs: RegFile::default() }
+        Self::channel("EMC", 0x7001_b000)
+    }
+
+    pub fn channel(name: &'static str, base: u64) -> Emc {
+        Emc { name, base, regs: RegFile::default(), polls: Default::default() }
     }
 }
 
@@ -68,10 +81,14 @@ impl Default for Emc {
 
 impl Mmio for Emc {
     fn read(&mut self, off: u32, _ctx: &mut Ctx) -> u32 {
-        self.peek(off)
+        // DRAM training waits on many status bits with specific values; any
+        // that are not modelled are released by the poll breaker.
+        let v = self.peek(off);
+        self.polls.read(self.name, self.base, off, v)
     }
 
     fn write(&mut self, off: u32, val: u32, _ctx: &mut Ctx) {
+        self.polls.write();
         match off {
             EMC_INTSTATUS => {
                 let v = self.regs.get(off) & !val;
@@ -89,6 +106,7 @@ impl Mmio for Emc {
             // Not busy, DRAM in self-refresh exit, timing update done.
             EMC_EMC_STATUS => 0,
             EMC_CFG_DIG_DLL => self.regs.get(off),
+            EMC_DIG_DLL_STATUS => self.regs.get(off) | DIG_DLL_STATUS_READY,
             // Mode register read: report an LPDDR4 Samsung-like vendor ID.
             EMC_MRR => (self.regs.get(off) & 0xffff_0000) | 0x01,
             _ => self.regs.get(off),
