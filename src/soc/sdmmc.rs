@@ -790,7 +790,7 @@ impl Sdmmc {
         };
         for _ in 0..4096 {
             let mut d = [0u8; 16];
-            ctx.mem.read_bytes(desc, &mut d[..desc_len]);
+            ctx.dma_read(desc, &mut d[..desc_len]);
             let attr = u16::from_le_bytes([d[0], d[1]]);
             let len = u16::from_le_bytes([d[2], d[3]]) as usize;
             let len = if len == 0 { 65536 } else { len };
@@ -833,13 +833,13 @@ impl Sdmmc {
                     break;
                 }
                 let n = len.min(data.len() - off);
-                ctx.mem.write_bytes(addr, &data[off..off + n]);
+                ctx.dma_write(addr, &data[off..off + n]);
                 off += n;
             }
         } else {
             let addr = self.sdma_addr();
             crate::trace!("SDMMC{}: SDMA {} bytes -> {:#x}", self.index, data.len(), addr);
-            ctx.mem.write_bytes(addr, data);
+            ctx.dma_write(addr, data);
             self.set_sdma_addr(addr + data.len() as u64);
         }
     }
@@ -853,12 +853,12 @@ impl Sdmmc {
                     break;
                 }
                 let n = dlen.min(len - off);
-                ctx.mem.read_bytes(addr, &mut buf[off..off + n]);
+                ctx.dma_read(addr, &mut buf[off..off + n]);
                 off += n;
             }
         } else {
             let addr = self.sdma_addr();
-            ctx.mem.read_bytes(addr, &mut buf);
+            ctx.dma_read(addr, &mut buf);
             self.set_sdma_addr(addr + len as u64);
         }
         buf
@@ -1010,7 +1010,8 @@ impl Sdmmc {
 
     pub fn interrupt_line(&self) -> bool {
         let en = self.r16(NORMAL_INT_SIGNAL_EN);
-        self.norm_int & en != 0 || (self.err_int != 0 && self.r16(NORMAL_INT_SIGNAL_EN + 2) != 0)
+        let err_en = self.r16(NORMAL_INT_SIGNAL_EN + 2);
+        self.norm_int & en != 0 || self.err_int & err_en != 0
     }
 
     /// Sized access entry points used by the bus (SDHCI has byte/word registers).

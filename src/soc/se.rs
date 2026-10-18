@@ -490,7 +490,7 @@ mod tests {
             }
         }
         fn ctx(&mut self) -> Ctx<'_> {
-            Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu: 4 }
+            Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu: 4, iommu: None }
         }
     }
 

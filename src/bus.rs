@@ -148,6 +148,17 @@ fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> 
     f(&mut dev.unknown, a as u32)
 }
 
+/// Tegra interrupt numbers of SDMMC1..4.
+const SDMMC_IRQS: [usize; 4] = [14, 15, 19, 31];
+
+impl Devices {
+    /// Drive the interrupt controller line of SD/eMMC controller `i`.
+    pub fn update_sdmmc_irq(&mut self, i: usize) {
+        let level = self.sdmmc[i].interrupt_line();
+        self.gic.set_spi(SDMMC_IRQS[i], level);
+    }
+}
+
 fn sdmmc_index(addr: u64) -> Option<(usize, u32)> {
     if (SDMMC1_BASE..SDMMC4_BASE + 0x200).contains(&addr) {
         let i = SDMMC_BASES.iter().rposition(|&b| addr >= b)?;
@@ -300,9 +311,12 @@ impl Bus {
         if cpu == REQ_BPMP {
             self.clock.ticks += self.mmio_latency;
         }
-        let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu };
+        let iommu = sdmmc_index(addr).and_then(|(i, _)| self.dev.mc.smmu_client_pd(mc::MC_SMMU_SDMMC_ASID[i]));
+        let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu, iommu };
         let v = if let Some((i, off)) = sdmmc_index(addr) {
-            self.dev.sdmmc[i].read_sized(off, size, &mut ctx)
+            let v = self.dev.sdmmc[i].read_sized(off, size, &mut ctx);
+            self.dev.update_sdmmc_irq(i);
+            v
         } else {
             let shift = (addr & 3) * 8;
             let word = route(&mut self.dev, addr & !3, |d, off| d.read(off, &mut ctx));
@@ -337,9 +351,11 @@ impl Bus {
         if self.trace_mmio && self.trace_range.is_none_or(|(lo, hi)| (lo..hi).contains(&addr)) {
             crate::info!("mmio w{} [{:#010x}] <- {:#x} (cpu {})", size * 8, addr, val, cpu);
         }
-        let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu };
+        let iommu = sdmmc_index(addr).and_then(|(i, _)| self.dev.mc.smmu_client_pd(mc::MC_SMMU_SDMMC_ASID[i]));
+        let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu, iommu };
         if let Some((i, off)) = sdmmc_index(addr) {
             self.dev.sdmmc[i].write_sized(off, size, val as u32, &mut ctx);
+            self.dev.update_sdmmc_irq(i);
             return;
         }
         let val = val as u32;

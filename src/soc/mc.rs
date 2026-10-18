@@ -6,22 +6,72 @@
 //! Carveout registers are kept so firmware can read them back; the CPU side
 //! does not enforce them.
 
-use super::{Ctx, Mmio, RegFile};
+use super::{Ctx, Mmio, PhysMem, RegFile};
 
 pub const MC_EMEM_CFG: u32 = 0x050;
+pub const MC_SMMU_CONFIG: u32 = 0x010;
+pub const MC_SMMU_PTB_ASID: u32 = 0x01c;
+pub const MC_SMMU_PTB_DATA: u32 = 0x020;
 pub const MC_SMMU_TLB_FLUSH: u32 = 0x030;
 pub const MC_SMMU_PTC_FLUSH: u32 = 0x034;
+/// MC_SMMU_SDMMC1A_ASID .. SDMMC4A_ASID: [31] translation enable, [6:0] ASID.
+pub const MC_SMMU_SDMMC_ASID: [u32; 4] = [0xa94, 0xa98, 0xa9c, 0xaa0];
+
+const SMMU_ASIDS: usize = 128;
+/// PTB_DATA / PDE / PTE attribute bits: [31] readable, [30] writable,
+/// [29] non-secure; [21:0] page number (address >> 12).
+const SMMU_ATTR_RW: u32 = 0b11 << 30;
+const SMMU_PAGE_MASK: u32 = 0x3f_ffff;
+/// PDE bit 28: entry points to a page table (else a 4 MB section).
+const SMMU_PDE_NEXT: u32 = 1 << 28;
 
 pub struct Mc {
     regs: RegFile,
+    /// Page directory base (PTB_DATA value) per address space.
+    ptb: Vec<u32>,
 }
 
 impl Mc {
     pub fn new(dram_mb: u32) -> Mc {
         let mut regs = RegFile::default();
         regs.set(MC_EMEM_CFG, dram_mb);
-        Mc { regs }
+        Mc { regs, ptb: vec![0; SMMU_ASIDS] }
     }
+
+    /// The page directory an SMMU client's DMA goes through, or None when
+    /// its addresses are physical (SMMU off or not enabled for it).
+    pub fn smmu_client_pd(&self, client_asid_reg: u32) -> Option<u64> {
+        if self.regs.get(MC_SMMU_CONFIG) & 1 == 0 {
+            return None;
+        }
+        let asid = self.regs.get(client_asid_reg);
+        if asid & (1 << 31) == 0 {
+            return None;
+        }
+        let ptb = self.ptb[(asid & 0x7f) as usize];
+        Some(((ptb & SMMU_PAGE_MASK) as u64) << 12)
+    }
+}
+
+/// Translate a 32-bit device address through the page directory at `pd`.
+pub fn smmu_translate(mem: &PhysMem, pd: u64, iova: u64) -> Option<u64> {
+    let mut word = [0u8; 4];
+    mem.read_bytes(pd + ((iova >> 22) & 0x3ff) * 4, &mut word);
+    let pde = u32::from_le_bytes(word);
+    if pde & SMMU_ATTR_RW == 0 {
+        return None;
+    }
+    if pde & SMMU_PDE_NEXT == 0 {
+        // 4 MB section.
+        return Some((((pde & SMMU_PAGE_MASK) as u64) << 12 & !0x3f_ffff) | (iova & 0x3f_ffff));
+    }
+    let pt = ((pde & SMMU_PAGE_MASK) as u64) << 12;
+    mem.read_bytes(pt + ((iova >> 12) & 0x3ff) * 4, &mut word);
+    let pte = u32::from_le_bytes(word);
+    if pte & SMMU_ATTR_RW == 0 {
+        return None;
+    }
+    Some((((pte & SMMU_PAGE_MASK) as u64) << 12) | (iova & 0xfff))
 }
 
 impl Mmio for Mc {
@@ -31,14 +81,22 @@ impl Mmio for Mc {
 
     fn write(&mut self, off: u32, val: u32, _ctx: &mut Ctx) {
         match off {
+            // No TLB / page-table cache: every access walks the tables.
             MC_SMMU_TLB_FLUSH | MC_SMMU_PTC_FLUSH => {}
+            MC_SMMU_PTB_DATA => {
+                let asid = (self.regs.get(MC_SMMU_PTB_ASID) & 0x7f) as usize;
+                self.ptb[asid] = val;
+            }
             MC_EMEM_CFG => {}
             _ => self.regs.set(off, val),
         }
     }
 
     fn peek(&self, off: u32) -> u32 {
-        self.regs.get(off)
+        match off {
+            MC_SMMU_PTB_DATA => self.ptb[(self.regs.get(MC_SMMU_PTB_ASID) & 0x7f) as usize],
+            _ => self.regs.get(off),
+        }
     }
 }
 
