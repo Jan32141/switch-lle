@@ -111,7 +111,36 @@ extern "C" fn h_interp(ctx: *mut JitCtx, op: u32, pc: u32) -> u32 {
         }
     }
     let next = pc.wrapping_add(if thumb { 2 } else { 4 });
-    (cpu.r[15] != next || cpu.cpsr & 0xff != ctrl_before || must_exit(cpu, bus) != 0) as u32
+    if must_exit(cpu, bus) != 0 {
+        EXIT_FORCED
+    } else if cpu.r[15] != next || cpu.cpsr & 0xff != ctrl_before {
+        EXIT_BRANCH
+    } else {
+        0
+    }
+}
+
+/// Helper results: return to the dispatcher / control flow changed.
+const EXIT_FORCED: u32 = 1;
+const EXIT_BRANCH: u32 = 2;
+
+/// One entry of the direct-mapped block cache shared by the dispatcher and
+/// generated code (which jumps straight to the next block on a hit).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CacheEntry {
+    /// Guest PC | Thumb bit, or `CACHE_EMPTY`.
+    pub key: u32,
+    pub _pad: u32,
+    /// Block body (after the prologue).
+    pub body: u64,
+}
+
+pub const CACHE_BITS: u32 = 14;
+pub const CACHE_EMPTY: u32 = u32::MAX;
+
+pub fn cache_index(key: u32) -> usize {
+    ((key >> 1) & ((1 << CACHE_BITS) - 1)) as usize
 }
 
 // --- translator ------------------------------------------------------------
@@ -170,6 +199,8 @@ enum Flow {
 
 pub struct Compiled {
     pub code: Vec<u8>,
+    /// Offset of the block body (the chaining entry point).
+    pub body: usize,
     /// Maximum number of guest instructions one run of the block executes.
     pub len: u32,
     /// Guest byte range covered.
@@ -179,16 +210,28 @@ pub struct Compiled {
 
 pub struct Translator {
     e: Emitter,
-    exits: Vec<Label>,
+    /// Exits that may continue directly with the next block.
+    chain_exits: Vec<Label>,
+    /// Exits that must return to the dispatcher.
+    ret_exits: Vec<Label>,
     /// Instructions already accounted in the emulated clock.
     ticks_done: u32,
     thumb: bool,
     ram: RamInfo,
+    cache: u64,
 }
 
 impl Translator {
-    fn new(thumb: bool, ram: RamInfo) -> Translator {
-        Translator { e: Emitter::new(), exits: Vec::new(), ticks_done: 0, thumb, ram }
+    fn new(thumb: bool, ram: RamInfo, cache: u64) -> Translator {
+        Translator {
+            e: Emitter::new(),
+            chain_exits: Vec::new(),
+            ret_exits: Vec::new(),
+            ticks_done: 0,
+            thumb,
+            ram,
+            cache,
+        }
     }
 
     fn prologue(&mut self) {
@@ -202,7 +245,44 @@ impl Translator {
         e.code.extend_from_slice(&[0x48, 0x8b, 0x1f]); // mov rbx, [rdi]
         e.code.extend_from_slice(&[0x4c, 0x8b, 0x6f, 0x08]); // mov r13, [rdi+8]
         e.load32(RBP, RDI, 16); // ebp = ctx->fast_stores
-        e.mov_rr(R15, RSI); // r15d = instruction budget
+        e.mov_rr(R15, RSI); // r15d = instruction budget left
+        e.code.extend_from_slice(&[0x89, 0x34, 0x24]); // mov [rsp], esi (initial budget)
+    }
+
+    /// Shared tail: continue with the cached block for the current guest PC
+    /// if budget is left, else return the instruction count.
+    fn chain_and_return(&mut self) {
+        let chain_pos = self.e.pos();
+        for l in std::mem::take(&mut self.chain_exits) {
+            self.e.bind_to(l, chain_pos);
+        }
+        let e = &mut self.e;
+        e.test_rr(R15, R15);
+        let out1 = e.jcc_fwd(cc::E);
+        // key = pc | T
+        e.load32(RAX, RBX, reg_off(15));
+        e.load32(RCX, RBX, OFF_CPSR);
+        e.shift_ri(Shift::Shr, RCX, 5);
+        e.alu_ri(Alu::And, RCX, 1);
+        e.alu_rr(Alu::Or, RAX, RCX);
+        e.mov_rr(RDX, RAX);
+        e.shift_ri(Shift::Shr, RDX, 1);
+        e.alu_ri(Alu::And, RDX, (1 << CACHE_BITS) - 1);
+        e.shift_ri64(Shift::Shl, RDX, 4);
+        e.mov_ri64(RCX, self.cache);
+        e.alu_rr64(Alu::Add, RCX, RDX);
+        e.load32(RDX, RCX, 0);
+        e.alu_rr(Alu::Cmp, RDX, RAX);
+        let out2 = e.jcc_fwd(cc::NE);
+        e.load64(RCX, RCX, 8);
+        e.jmp_reg(RCX);
+        let ret_pos = e.pos();
+        for l in [out1, out2].into_iter().chain(std::mem::take(&mut self.ret_exits)) {
+            self.e.bind_to(l, ret_pos);
+        }
+        // eax = initial budget - budget left
+        self.e.code.extend_from_slice(&[0x8b, 0x04, 0x24]); // mov eax, [rsp]
+        self.e.alu_rr(Alu::Sub, RAX, R15);
     }
 
     fn epilogue(&mut self) {
@@ -226,15 +306,23 @@ impl Translator {
     /// new guest PC first. Tick accounting is done on the exit path only, so
     /// the compile-time counter is restored afterwards.
     fn exit(&mut self, pc: Option<u32>, n: u32) {
+        self.exit_to(pc, n, true);
+    }
+
+    fn exit_to(&mut self, pc: Option<u32>, n: u32, chain: bool) {
         if let Some(pc) = pc {
             self.e.store32_imm(RBX, reg_off(15), pc);
         }
         let saved = self.ticks_done;
         self.sync_ticks(n);
         self.ticks_done = saved;
-        self.e.mov_ri(RAX, n);
+        self.e.alu_ri(Alu::Sub, R15, n);
         let l = self.e.jmp_fwd();
-        self.exits.push(l);
+        if chain {
+            self.chain_exits.push(l);
+        } else {
+            self.ret_exits.push(l);
+        }
     }
 
     fn call(&mut self, func: u64, args: &[ArgSrc]) {
@@ -248,11 +336,16 @@ impl Translator {
         self.e.call_abs(func);
     }
 
-    /// If the helper returned non-zero, exit after instruction `idx`.
+    /// If the helper returned non-zero, exit after instruction `idx`:
+    /// EXIT_FORCED returns to the dispatcher, EXIT_BRANCH may chain.
     fn exit_if_eax(&mut self, next_pc: Option<u32>, idx: u32) {
         self.e.test_rr(RAX, RAX);
         let cont = self.e.jcc_fwd(cc::E);
-        self.exit(next_pc, idx + 1);
+        self.e.alu_ri(Alu::Cmp, RAX, EXIT_FORCED);
+        let forced = self.e.jcc_fwd(cc::E);
+        self.exit_to(next_pc, idx + 1, true);
+        self.e.bind(forced);
+        self.exit_to(next_pc, idx + 1, false);
         self.e.bind(cont);
     }
 
@@ -1100,15 +1193,16 @@ enum ArgSrc {
 }
 
 /// Translate the block starting at `pc` (Thumb when `thumb`).
-pub fn compile(bus: &mut Bus, pc: u32, thumb: bool) -> Compiled {
+pub fn compile(bus: &mut Bus, pc: u32, thumb: bool, cache: *const CacheEntry) -> Compiled {
     let ram = RamInfo {
         iram: bus.mem.iram.data.as_ptr() as u64,
         dram_chunks: bus.mem.dram.chunk_table() as u64,
         dram_limit: bus.mem.dram.size().min(1 << 31) as u32,
         code_bits: bus.mem.code_pages.bits_ptr() as u64,
     };
-    let mut t = Translator::new(thumb, ram);
+    let mut t = Translator::new(thumb, ram, cache as u64);
     t.prologue();
+    let body = t.e.pos();
     let size = if thumb { 2 } else { 4 };
     let mut cur = pc;
     let mut n = 0u32;
@@ -1132,10 +1226,7 @@ pub fn compile(bus: &mut Bus, pc: u32, thumb: bool) -> Compiled {
             break;
         }
     }
-    let end_label_pos = t.e.pos();
-    for l in std::mem::take(&mut t.exits) {
-        t.e.bind_to(l, end_label_pos);
-    }
+    t.chain_and_return();
     t.epilogue();
-    Compiled { code: t.e.code, len: n, start: pc, end: cur }
+    Compiled { code: t.e.code, body, len: n, start: pc, end: cur }
 }

@@ -187,18 +187,37 @@ impl std::hash::Hasher for IntHasher {
 
 pub type IntMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<IntHasher>>;
 
-/// Simple sparse register storage used by many devices.
+/// Register storage used by many devices: a flat array for the first
+/// 64 KiB of offsets (register blocks are small and dense), a map beyond.
 #[derive(Default, Clone)]
 pub struct RegFile {
-    regs: IntMap<u32, u32>,
+    low: Vec<u32>,
+    high: IntMap<u32, u32>,
 }
 
+const REGFILE_FLAT: usize = 0x4000;
+
 impl RegFile {
+    #[inline]
     pub fn get(&self, off: u32) -> u32 {
-        self.regs.get(&(off & !3)).copied().unwrap_or(0)
+        let i = (off >> 2) as usize;
+        if i < REGFILE_FLAT {
+            self.low.get(i).copied().unwrap_or(0)
+        } else {
+            self.high.get(&(off & !3)).copied().unwrap_or(0)
+        }
     }
 
+    #[inline]
     pub fn set(&mut self, off: u32, v: u32) {
-        self.regs.insert(off & !3, v);
+        let i = (off >> 2) as usize;
+        if i < REGFILE_FLAT {
+            if i >= self.low.len() {
+                self.low.resize(i + 1, 0);
+            }
+            self.low[i] = v;
+        } else {
+            self.high.insert(off & !3, v);
+        }
     }
 }

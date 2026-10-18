@@ -140,6 +140,18 @@ Useful debugging options: `--log debug`, `--trace-bpmp`, `--trace-a64`,
 `--keyslot 14=<hex>`, `--load file@addr`, `--mariko`. Run
 `switch-lle --help` for the full list.
 
+### Speed
+
+BPMP code is translated to x86-64 by a block JIT (`src/jit/`) on x86-64
+Linux/Unix hosts, at roughly 100 million guest instructions per second.
+Translated code produces exactly the same state and device timing as the
+interpreter (`--jit-verify` runs both side by side and stops at the first
+difference). `--no-jit` uses the interpreter only. Each BPMP register access
+costs `--mmio-latency` extra ticks (default 40, about 100 ns), since
+peripheral registers are much slower than plain instructions on the real
+chip. Busy-waits on the microsecond timer are fast-forwarded
+(`--no-timer-skip` turns that off).
+
 By default the guest cannot write to the storage images. Pass `--writable` to
 let it, but only ever on copies of your dumps.
 
@@ -157,8 +169,9 @@ switch-lle rcm hekate_ctcaer_X.Y.Z.bin --sd sd.img --writable --fb-dump screen.p
 ```
 
 Current state: hekate initialises the hardware, trains DRAM, mounts the SD
-card, loads Minerva and Nyx, and **Nyx's GUI comes up** (about 2 emulated
-seconds after boot) with the real time from the PMIC RTC, the SoC
+card, loads Minerva and Nyx, and **Nyx's GUI comes up** (about 4 seconds
+after start on a typical desktop, and the GUI then runs at about real-time
+speed) with the real time from the PMIC RTC, the SoC
 temperature and battery state, and it can be operated through the emulated
 touchscreen: with `--window` the left mouse button is your finger, and
 `--tap x,y@ms` scripts touches for headless runs.
@@ -168,6 +181,7 @@ touchscreen: with `--window` the left mouse button is your finger, and
 ```
 src/
   cpu/arm7/      BPMP: ARMv4T ARM + Thumb interpreter
+  jit/           BPMP block translator to x86-64 (+ code page tracking)
   cpu/a64/       Cortex-A57: AArch64 interpreter
     mmu.rs         stage-1 translation + TLB
     sysregs.rs     system registers, generic timer
@@ -193,7 +207,9 @@ the ALU and flags, memory ops, exclusives, exception levels, MMU faults,
 SIMD/FP, and AES/SHA-256 instructions checked against FIPS vectors. They also
 cover GIC timer interrupts with WFI and the BPMP→CCPLEX hand-off. The SE,
 SDMMC and GIC models have register-level unit tests. `tests/demo_firmware.rs`
-builds `fw/` and boots it end to end. Tests that need the toolchain skip
+builds `fw/` and boots it end to end. The JIT is tested differentially: the
+BPMP tests and hundreds of random ARM/Thumb programs run on both the
+interpreter and the JIT, and the final states must match. Tests that need the toolchain skip
 themselves if it is missing.
 
 ## Roadmap towards booting Atmosphère / Horizon
@@ -205,5 +221,5 @@ themselves if it is missing.
 3. Exosphère: SE context save, SMMU, PSCI CPU_ON paths through flow/PMC,
    warmboot.
 4. Mesosphère/Horizon kernel: AArch32 EL0, remaining SIMD/FP, performance
-   (block-based decoding cache or a JIT).
+   (an AArch64 JIT like the BPMP one).
 5. GPU / host1x / display output for the boot logo and beyond.

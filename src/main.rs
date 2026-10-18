@@ -35,6 +35,7 @@ EXECUTION:
     --ticks-per-us <n>             instructions per emulated microsecond (default 408,
                                    the BPMP clock in MHz)
     --slice <n>                    scheduler slice length (default 256)
+    --mmio-latency <ticks>         extra ticks per BPMP register access (default 40)
     --no-jit                       interpret BPMP code instead of translating it
     --no-timer-skip                emulate busy-waits on the microsecond timer cycle by cycle
     --dram <MiB>                   DRAM size (default 4096)
@@ -100,6 +101,7 @@ struct Options {
     window: bool,
     no_timer_skip: bool,
     no_jit: bool,
+    mmio_latency: u64,
     jit_verify: bool,
     /// Scripted taps: (x, y, at ms of emulated time, duration ms)
     taps: Vec<(u32, u32, u64, u64)>,
@@ -133,6 +135,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         window: false,
         no_timer_skip: false,
         no_jit: false,
+        mmio_latency: switch_lle::bus::DEFAULT_MMIO_LATENCY,
         jit_verify: false,
         taps: vec![],
         dump_iram: None,
@@ -193,6 +196,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--window" => o.window = true,
             "--no-timer-skip" => o.no_timer_skip = true,
             "--no-jit" => o.no_jit = true,
+            "--mmio-latency" => o.mmio_latency = parse_num(&next(&mut it, &a)?)?,
             "--jit-verify" => o.jit_verify = true,
             "--tap" => {
                 // x,y@ms[+duration]
@@ -400,6 +404,7 @@ fn jit_verify(mut a: switch_lle::machine::Machine, o: &Options) -> ExitCode {
     b.enable_jit();
     for m in [&mut a, &mut b] {
         m.bus.skip_timer_polls = !o.no_timer_skip;
+        m.bus.mmio_latency = o.mmio_latency;
         for u in m.bus.dev.uart.iter_mut() {
             u.echo = false;
         }
@@ -484,6 +489,7 @@ fn main() -> ExitCode {
     m.bus.trace_mmio = o.trace_mmio && !tracing_deferred;
     m.bus.trace_range = o.trace_range;
     m.bus.skip_timer_polls = !o.no_timer_skip;
+    m.bus.mmio_latency = o.mmio_latency;
     if !o.no_jit {
         m.enable_jit();
     }

@@ -150,6 +150,9 @@ fn sdmmc_index(addr: u64) -> Option<(usize, u32)> {
     None
 }
 
+/// Default BPMP register access cost in ticks (about 100 ns at 408 MHz).
+pub const DEFAULT_MMIO_LATENCY: u64 = 40;
+
 pub struct Bus {
     pub mem: PhysMem,
     pub dev: Devices,
@@ -165,6 +168,10 @@ pub struct Bus {
     last_timer_read: u64,
     /// Fast-forward time while software spins on TIMERUS.
     pub skip_timer_polls: bool,
+    /// Extra clock ticks charged for each BPMP register access: device
+    /// registers sit behind slow peripheral buses, so MMIO-heavy loops
+    /// (DRAM training, polling) take far longer than plain instructions.
+    pub mmio_latency: u64,
     unmapped: BTreeMap<u64, u64>,
 }
 
@@ -188,6 +195,7 @@ impl Bus {
             mmio_accesses: 0,
             last_timer_read: 0,
             skip_timer_polls: true,
+            mmio_latency: DEFAULT_MMIO_LATENCY,
             unmapped: BTreeMap::new(),
         }
     }
@@ -264,7 +272,7 @@ impl Bus {
             // instructions means the CPU is busy-waiting on it: jump to the
             // next microsecond instead of emulating the whole spin.
             let now = self.clock.ticks;
-            if now.wrapping_sub(self.last_timer_read) <= 16 {
+            if now.wrapping_sub(self.last_timer_read) <= 16 + self.mmio_latency {
                 let tpu = self.clock.ticks_per_us;
                 self.clock.ticks = (now / tpu + 1) * tpu;
             }
@@ -280,6 +288,9 @@ impl Bus {
             return 0;
         }
         self.mmio_accesses += 1;
+        if cpu == REQ_BPMP {
+            self.clock.ticks += self.mmio_latency;
+        }
         let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu };
         let v = if let Some((i, off)) = sdmmc_index(addr) {
             self.dev.sdmmc[i].read_sized(off, size, &mut ctx)
@@ -311,6 +322,9 @@ impl Bus {
             return;
         }
         self.mmio_accesses += 1;
+        if cpu == REQ_BPMP {
+            self.clock.ticks += self.mmio_latency;
+        }
         if self.trace_mmio && self.trace_range.is_none_or(|(lo, hi)| (lo..hi).contains(&addr)) {
             crate::info!("mmio w{} [{:#010x}] <- {:#x} (cpu {})", size * 8, addr, val, cpu);
         }

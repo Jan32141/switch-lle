@@ -136,6 +136,13 @@ impl Emitter {
         self.d32(imm as u32);
     }
 
+    /// mov r64, [base + disp]
+    pub fn load64(&mut self, dst: u8, base: u8, disp: i32) {
+        self.rex(true, dst, 0, base, false);
+        self.b(0x8b);
+        self.mem(dst, base, disp);
+    }
+
     /// mov r32, imm32
     pub fn mov_ri(&mut self, dst: u8, imm: u32) {
         self.rex(false, 0, 0, dst, false);
@@ -219,6 +226,13 @@ impl Emitter {
         self.modrm(3, src, dst);
     }
 
+    /// op r64, r64
+    pub fn alu_rr64(&mut self, op: Alu, dst: u8, src: u8) {
+        self.rex(true, src, 0, dst, false);
+        self.b(((op as u8) << 3) | 1);
+        self.modrm(3, src, dst);
+    }
+
     /// op r32, imm32
     pub fn alu_ri(&mut self, op: Alu, dst: u8, imm: u32) {
         self.rex(false, 0, 0, dst, false);
@@ -238,6 +252,14 @@ impl Emitter {
             self.modrm(3, op as u8, dst);
             self.b(n);
         }
+    }
+
+    /// shift r64 by an immediate count
+    pub fn shift_ri64(&mut self, op: Shift, dst: u8, n: u8) {
+        self.rex(true, 0, 0, dst, false);
+        self.b(0xc1);
+        self.modrm(3, op as u8, dst);
+        self.b(n);
     }
 
     /// shift r32 by cl
@@ -346,6 +368,13 @@ impl Emitter {
     pub fn call_abs(&mut self, addr: u64) {
         self.mov_ri64(RAX, addr);
         self.code.extend_from_slice(&[0xff, 0xd0]);
+    }
+
+    /// jmp r64
+    pub fn jmp_reg(&mut self, r: u8) {
+        self.rex(false, 0, 0, r, false);
+        self.b(0xff);
+        self.modrm(3, 4, r);
     }
 
     // --- control flow ---------------------------------------------------------
