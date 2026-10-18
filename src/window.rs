@@ -1,0 +1,409 @@
+//! A small X11 client that shows the emulated screen in a window.
+//!
+//! It speaks the X11 wire protocol directly over the display socket (no
+//! Xlib / third-party crates): connection setup with MIT-MAGIC-COOKIE-1
+//! authentication, CreateWindow, PutImage (split into strips that fit the
+//! server's maximum request size) and a non-blocking event reader for the
+//! close button, mouse and keyboard. Works on X11 desktops and on Wayland
+//! through XWayland.
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+
+/// Input events reported by the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Close,
+    /// Mouse button pressed/released at window coordinates.
+    Button {
+        x: i32,
+        y: i32,
+        button: u8,
+        pressed: bool,
+    },
+    /// Pointer moved (with any button state).
+    Motion {
+        x: i32,
+        y: i32,
+        buttons: u16,
+    },
+    Key {
+        keycode: u8,
+        pressed: bool,
+    },
+}
+
+enum Conn {
+    Unix(UnixStream),
+    Tcp(std::net::TcpStream),
+}
+
+impl Conn {
+    fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+        match self {
+            Conn::Unix(s) => s.write_all(b),
+            Conn::Tcp(s) => s.write_all(b),
+        }
+    }
+    fn read_exact(&mut self, b: &mut [u8]) -> std::io::Result<()> {
+        match self {
+            Conn::Unix(s) => s.read_exact(b),
+            Conn::Tcp(s) => s.read_exact(b),
+        }
+    }
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Unix(s) => s.read(b),
+            Conn::Tcp(s) => s.read(b),
+        }
+    }
+    fn set_nonblocking(&self, v: bool) -> std::io::Result<()> {
+        match self {
+            Conn::Unix(s) => s.set_nonblocking(v),
+            Conn::Tcp(s) => s.set_nonblocking(v),
+        }
+    }
+}
+
+pub struct Window {
+    conn: Conn,
+    window: u32,
+    gc: u32,
+    depth: u8,
+    pub width: u32,
+    pub height: u32,
+    max_request_bytes: usize,
+    wm_protocols: u32,
+    wm_delete: u32,
+    rx: Vec<u8>,
+    image: Vec<u8>,
+}
+
+fn pad4(n: usize) -> usize {
+    (4 - n % 4) % 4
+}
+
+fn push_padded(v: &mut Vec<u8>, data: &[u8]) {
+    v.extend_from_slice(data);
+    v.extend(std::iter::repeat_n(0u8, pad4(data.len())));
+}
+
+fn u16le(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+
+fn u32le(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+/// Parse $DISPLAY into (host, display number). Empty host = local socket.
+fn parse_display(d: &str) -> Option<(String, u32)> {
+    let (host, rest) = d.rsplit_once(':')?;
+    let num = rest.split('.').next()?.parse().ok()?;
+    let host = if host == "unix" { String::new() } else { host.to_string() };
+    Some((host, num))
+}
+
+/// Find an MIT-MAGIC-COOKIE-1 for this display in ~/.Xauthority.
+fn find_cookie(display: u32) -> Option<Vec<u8>> {
+    let path = std::env::var_os("XAUTHORITY")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".Xauthority")))?;
+    let data = std::fs::read(path).ok()?;
+    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string();
+    let want = display.to_string();
+    let mut fallback = None;
+    let mut p = 0;
+    let field = |p: &mut usize| -> Option<Vec<u8>> {
+        if *p + 2 > data.len() {
+            return None;
+        }
+        let n = u16::from_be_bytes([data[*p], data[*p + 1]]) as usize;
+        *p += 2;
+        let v = data.get(*p..*p + n)?.to_vec();
+        *p += n;
+        Some(v)
+    };
+    while p + 2 <= data.len() {
+        let family = u16::from_be_bytes([data[p], data[p + 1]]);
+        p += 2;
+        let (Some(addr), Some(num), Some(name), Some(cookie)) =
+            (field(&mut p), field(&mut p), field(&mut p), field(&mut p))
+        else {
+            break;
+        };
+        if name != b"MIT-MAGIC-COOKIE-1" || !(num.is_empty() || num == want.as_bytes()) {
+            continue;
+        }
+        let host_match = family == 65535 || (family == 256 && addr == hostname.as_bytes());
+        if host_match {
+            return Some(cookie);
+        }
+        fallback.get_or_insert(cookie);
+    }
+    fallback
+}
+
+impl Window {
+    /// Open a window of `width`×`height` on $DISPLAY.
+    pub fn open(title: &str, width: u32, height: u32) -> Result<Window, String> {
+        let display =
+            std::env::var("DISPLAY").map_err(|_| "DISPLAY is not set (no X11/XWayland session)".to_string())?;
+        let (host, num) = parse_display(&display).ok_or_else(|| format!("cannot parse DISPLAY={}", display))?;
+        let mut conn = if host.is_empty() {
+            let path = format!("/tmp/.X11-unix/X{}", num);
+            Conn::Unix(UnixStream::connect(&path).map_err(|e| format!("{}: {}", path, e))?)
+        } else {
+            let addr = format!("{}:{}", host, 6000 + num);
+            Conn::Tcp(std::net::TcpStream::connect(&addr).map_err(|e| format!("{}: {}", addr, e))?)
+        };
+
+        // --- connection setup -------------------------------------------
+        let cookie = find_cookie(num);
+        let (auth_name, auth_data): (&[u8], Vec<u8>) = match &cookie {
+            Some(c) => (b"MIT-MAGIC-COOKIE-1", c.clone()),
+            None => (b"", Vec::new()),
+        };
+        let mut req = vec![b'l', 0];
+        req.extend_from_slice(&11u16.to_le_bytes());
+        req.extend_from_slice(&0u16.to_le_bytes());
+        req.extend_from_slice(&(auth_name.len() as u16).to_le_bytes());
+        req.extend_from_slice(&(auth_data.len() as u16).to_le_bytes());
+        req.extend_from_slice(&[0, 0]);
+        push_padded(&mut req, auth_name);
+        push_padded(&mut req, &auth_data);
+        conn.write_all(&req).map_err(|e| e.to_string())?;
+        let mut hdr = [0u8; 8];
+        conn.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+        let extra = u16le(&hdr, 6) as usize * 4;
+        let mut body = vec![0u8; extra];
+        conn.read_exact(&mut body).map_err(|e| e.to_string())?;
+        if hdr[0] != 1 {
+            let reason = String::from_utf8_lossy(&body[..(hdr[1] as usize).min(body.len())]).into_owned();
+            return Err(format!("X server refused the connection: {}", reason));
+        }
+        let id_base = u32le(&body, 4);
+        let vendor_len = u16le(&body, 16) as usize;
+        let max_request_units = u16le(&body, 18) as usize;
+        let num_formats = body[21] as usize;
+        let mut o = 32 + vendor_len + pad4(vendor_len);
+        let mut bpp_for_depth = std::collections::HashMap::new();
+        for _ in 0..num_formats {
+            bpp_for_depth.insert(body[o], body[o + 1]);
+            o += 8;
+        }
+        let root = u32le(&body, o);
+        let root_depth = body[o + 38];
+        if bpp_for_depth.get(&root_depth) != Some(&32) {
+            return Err(format!("unsupported X visual: depth {} without 32 bits per pixel", root_depth));
+        }
+
+        let mut w = Window {
+            conn,
+            window: id_base | 1,
+            gc: id_base | 2,
+            depth: root_depth,
+            width,
+            height,
+            max_request_bytes: max_request_units * 4,
+            wm_protocols: 0,
+            wm_delete: 0,
+            rx: Vec::new(),
+            image: Vec::new(),
+        };
+
+        // CreateWindow: background black, events we care about.
+        let event_mask: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x40 | 0x8000 | 0x20000;
+        let mut r = vec![1u8, 0, 10, 0];
+        r.extend_from_slice(&w.window.to_le_bytes());
+        r.extend_from_slice(&root.to_le_bytes());
+        r.extend_from_slice(&[0, 0, 0, 0]); // x, y
+        r.extend_from_slice(&(width as u16).to_le_bytes());
+        r.extend_from_slice(&(height as u16).to_le_bytes());
+        r.extend_from_slice(&0u16.to_le_bytes()); // border
+        r.extend_from_slice(&1u16.to_le_bytes()); // InputOutput
+        r.extend_from_slice(&0u32.to_le_bytes()); // visual: CopyFromParent
+        r.extend_from_slice(&(0x2u32 | 0x800).to_le_bytes());
+        r.extend_from_slice(&0u32.to_le_bytes()); // background pixel
+        r.extend_from_slice(&event_mask.to_le_bytes());
+        w.send(&r)?;
+
+        w.set_string_property(39, 31, title.as_bytes())?; // WM_NAME, STRING
+                                                          // Fixed size: WM_NORMAL_HINTS with min = max = size.
+        let mut hints = [0u32; 18];
+        hints[0] = (1 << 4) | (1 << 5); // PMinSize | PMaxSize
+        hints[5] = width;
+        hints[6] = height;
+        hints[7] = width;
+        hints[8] = height;
+        let hints: Vec<u8> = hints.iter().flat_map(|v| v.to_le_bytes()).collect();
+        w.change_property(40, 41, 32, &hints)?; // WM_NORMAL_HINTS, WM_SIZE_HINTS
+
+        w.wm_protocols = w.intern_atom("WM_PROTOCOLS")?;
+        w.wm_delete = w.intern_atom("WM_DELETE_WINDOW")?;
+        let del = w.wm_delete.to_le_bytes();
+        w.change_property(w.wm_protocols, 4, 32, &del)?; // type ATOM
+
+        // CreateGC without graphics exposures
+        let mut r = vec![55u8, 0, 5, 0];
+        r.extend_from_slice(&w.gc.to_le_bytes());
+        r.extend_from_slice(&w.window.to_le_bytes());
+        r.extend_from_slice(&0x10000u32.to_le_bytes());
+        r.extend_from_slice(&0u32.to_le_bytes());
+        w.send(&r)?;
+
+        // MapWindow
+        let mut r = vec![8u8, 0, 2, 0];
+        r.extend_from_slice(&w.window.to_le_bytes());
+        w.send(&r)?;
+        w.conn.set_nonblocking(true).map_err(|e| e.to_string())?;
+        Ok(w)
+    }
+
+    fn send(&mut self, r: &[u8]) -> Result<(), String> {
+        self.conn.set_nonblocking(false).ok();
+        let res = self.conn.write_all(r).map_err(|e| format!("X11 write failed: {}", e));
+        self.conn.set_nonblocking(true).ok();
+        res
+    }
+
+    fn change_property(&mut self, prop: u32, typ: u32, format: u8, data: &[u8]) -> Result<(), String> {
+        let units = data.len() / (format as usize / 8);
+        let len = 6 + (data.len() + pad4(data.len())) / 4;
+        let mut r = vec![18u8, 0];
+        r.extend_from_slice(&(len as u16).to_le_bytes());
+        r.extend_from_slice(&self.window.to_le_bytes());
+        r.extend_from_slice(&prop.to_le_bytes());
+        r.extend_from_slice(&typ.to_le_bytes());
+        r.extend_from_slice(&[format, 0, 0, 0]);
+        r.extend_from_slice(&(units as u32).to_le_bytes());
+        push_padded(&mut r, data);
+        self.send(&r)
+    }
+
+    fn set_string_property(&mut self, prop: u32, typ: u32, s: &[u8]) -> Result<(), String> {
+        self.change_property(prop, typ, 8, s)
+    }
+
+    /// InternAtom (synchronous; only used during setup).
+    fn intern_atom(&mut self, name: &str) -> Result<u32, String> {
+        let len = 2 + (name.len() + pad4(name.len())) / 4;
+        let mut r = vec![16u8, 0];
+        r.extend_from_slice(&(len as u16).to_le_bytes());
+        r.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        r.extend_from_slice(&[0, 0]);
+        push_padded(&mut r, name.as_bytes());
+        self.send(&r)?;
+        self.conn.set_nonblocking(false).ok();
+        loop {
+            let mut ev = [0u8; 32];
+            self.conn.read_exact(&mut ev).map_err(|e| e.to_string())?;
+            match ev[0] {
+                1 => {
+                    let extra = u32le(&ev, 4) as usize * 4;
+                    let mut skip = vec![0u8; extra];
+                    self.conn.read_exact(&mut skip).map_err(|e| e.to_string())?;
+                    return Ok(u32le(&ev, 8));
+                }
+                0 => return Err(format!("X11 error {} during setup", ev[1])),
+                _ => self.rx.extend_from_slice(&ev), // keep early events
+            }
+        }
+    }
+
+    /// Show an RGB image of exactly `width`×`height` pixels.
+    pub fn present(&mut self, rgb: &[u8]) -> Result<(), String> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        if rgb.len() < w * h * 3 {
+            return Err("image size mismatch".into());
+        }
+        self.image.clear();
+        self.image.reserve(w * h * 4);
+        for p in rgb[..w * h * 3].chunks_exact(3) {
+            self.image.extend_from_slice(&[p[2], p[1], p[0], 0]);
+        }
+        let row_bytes = w * 4;
+        let rows_per_req = ((self.max_request_bytes - 24) / row_bytes).max(1);
+        let mut y = 0;
+        let mut batch = Vec::new();
+        while y < h {
+            let rows = rows_per_req.min(h - y);
+            let data = &self.image[y * row_bytes..(y + rows) * row_bytes];
+            let len = 6 + data.len() / 4;
+            batch.clear();
+            batch.extend_from_slice(&[72u8, 2]); // PutImage, ZPixmap
+            batch.extend_from_slice(&(len as u16).to_le_bytes());
+            batch.extend_from_slice(&self.window.to_le_bytes());
+            batch.extend_from_slice(&self.gc.to_le_bytes());
+            batch.extend_from_slice(&(w as u16).to_le_bytes());
+            batch.extend_from_slice(&(rows as u16).to_le_bytes());
+            batch.extend_from_slice(&0i16.to_le_bytes());
+            batch.extend_from_slice(&(y as i16).to_le_bytes());
+            batch.extend_from_slice(&[0, self.depth, 0, 0]);
+            batch.extend_from_slice(data);
+            let b = std::mem::take(&mut batch);
+            self.send(&b)?;
+            batch = b;
+            y += rows;
+        }
+        Ok(())
+    }
+
+    /// Drain pending events without blocking.
+    pub fn poll_events(&mut self) -> Vec<Event> {
+        let mut buf = [0u8; 4096];
+        loop {
+            match self.conn.read(&mut buf) {
+                Ok(0) => {
+                    self.rx.clear();
+                    return vec![Event::Close]; // server went away
+                }
+                Ok(n) => self.rx.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => return vec![Event::Close],
+            }
+        }
+        let mut out = Vec::new();
+        let mut consumed = 0;
+        while self.rx.len() - consumed >= 32 {
+            let ev = &self.rx[consumed..consumed + 32];
+            let code = ev[0] & 0x7f;
+            let mut size = 32;
+            match code {
+                0 => crate::debug!("X11 error code {} (request opcode {})", ev[1], ev[10]),
+                1 => size += u32le(ev, 4) as usize * 4,
+                2 | 3 => out.push(Event::Key { keycode: ev[1], pressed: code == 2 }),
+                4 | 5 => out.push(Event::Button {
+                    x: u16le(ev, 24) as i16 as i32,
+                    y: u16le(ev, 26) as i16 as i32,
+                    button: ev[1],
+                    pressed: code == 4,
+                }),
+                6 => out.push(Event::Motion {
+                    x: u16le(ev, 24) as i16 as i32,
+                    y: u16le(ev, 26) as i16 as i32,
+                    buttons: u16le(ev, 28),
+                }),
+                33 if u32le(ev, 8) == self.wm_protocols && u32le(ev, 12) == self.wm_delete => out.push(Event::Close),
+                _ => {}
+            }
+            if self.rx.len() - consumed < size {
+                break;
+            }
+            consumed += size;
+        }
+        self.rx.drain(..consumed);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn display_parsing() {
+        assert_eq!(super::parse_display(":0"), Some((String::new(), 0)));
+        assert_eq!(super::parse_display(":1.0"), Some((String::new(), 1)));
+        assert_eq!(super::parse_display("localhost:10.0"), Some(("localhost".into(), 10)));
+        assert_eq!(super::parse_display("unix:2"), Some((String::new(), 2)));
+    }
+}

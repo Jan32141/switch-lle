@@ -13,7 +13,9 @@ pub mod crypto;
 pub mod loader;
 pub mod machine;
 pub mod memory;
+pub mod png;
 pub mod soc;
+pub mod window;
 
 #[cfg(test)]
 pub mod testutil;

@@ -39,12 +39,16 @@ EXECUTION:
     --break-a64 <addr>             stop when any CCPLEX core reaches addr
     --stop-on-undef                stop at the first undefined A64 instruction
 
+DISPLAY:
+    --window                       show the emulated screen in a window (X11/XWayland);
+                                   closing it stops the emulator
+
 DEBUG OUTPUT:
     --log <error|warn|info|debug|trace>
     --trace-bpmp  --trace-a64  --trace-mmio
     --trace-from <n>               start tracing after n instructions
     --trace-range <lo>-<hi>        only trace MMIO in [lo, hi)
-    --fb-dump <file.ppm>           write the display framebuffer on exit
+    --fb-dump <file.png|.ppm>      write the display framebuffer on exit (and on Ctrl+C)
     --profile                      print a PC histogram of the BPMP / core 0
     --fb-raw                       dump the portrait scan-out without rotating
     --fb-every <ms>                also save <file>-NNNN.ppm every ms of emulated time
@@ -87,6 +91,7 @@ struct Options {
     fb_every_ms: u64,
     profile: bool,
     fb_raw: bool,
+    window: bool,
     dump_iram: Option<PathBuf>,
     dump_mem: Vec<(u64, usize, PathBuf)>,
     quiet_uart: bool,
@@ -114,6 +119,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         fb_every_ms: 0,
         profile: false,
         fb_raw: false,
+        window: false,
         dump_iram: None,
         dump_mem: vec![],
         quiet_uart: false,
@@ -169,6 +175,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--fb-dump" => o.fb_dump = Some(next(&mut it, &a)?.into()),
             "--profile" => o.profile = true,
             "--fb-raw" => o.fb_raw = true,
+            "--window" => o.window = true,
             "--fb-every" => o.fb_every_ms = parse_num(&next(&mut it, &a)?)?,
             "--dump-mem" => {
                 let v = next(&mut it, &a)?;
@@ -204,6 +211,23 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
 
 /// Write the current scan-out framebuffer as PPM. Returns its size.
 fn dump_framebuffer(m: &switch_lle::machine::Machine, path: &std::path::Path, raw: bool) -> Option<(u32, u32)> {
+    let (w, h, rgb) = screen_rgb(m, raw)?;
+    let img = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ppm")) {
+        let mut img = format!("P6\n{} {}\n255\n", w, h).into_bytes();
+        img.extend_from_slice(&rgb);
+        img
+    } else {
+        switch_lle::png::encode_rgb(w, h, &rgb)
+    };
+    if let Err(e) = std::fs::write(path, img) {
+        eprintln!("     cannot write {}: {}", path.display(), e);
+        return None;
+    }
+    Some((w, h))
+}
+
+/// The picture on the emulated screen as (width, height, RGB).
+fn screen_rgb(m: &switch_lle::machine::Machine, raw: bool) -> Option<(u32, u32, Vec<u8>)> {
     let read = |a, out: &mut [u8]| m.bus.read_bytes(a, out);
     let (w, h, rgb) = m.bus.dev.display[0].composite(read).or_else(|| m.bus.dev.display[1].composite(read))?;
     // The panel is mounted rotated: show portrait scan-out as the landscape
@@ -221,10 +245,7 @@ fn dump_framebuffer(m: &switch_lle::machine::Machine, path: &std::path::Path, ra
         }
         (h, w, out)
     };
-    let mut img = format!("P6\n{} {}\n255\n", w, h).into_bytes();
-    img.extend_from_slice(&rgb);
-    std::fs::write(path, img).ok()?;
-    Some((w, h))
+    Some((w, h, rgb))
 }
 
 /// Run while sampling the BPMP / core 0 PC every 997 instructions; prints
@@ -259,7 +280,16 @@ fn run_with_profile(m: &mut switch_lle::machine::Machine, o: &Options) -> StopRe
 /// Run, saving a numbered framebuffer snapshot every `fb_every_ms` of
 /// emulated time (`<fb-dump stem>-NNNN.ppm`).
 fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> StopReason {
-    let base = o.fb_dump.clone().unwrap_or_else(|| PathBuf::from("fb.ppm"));
+    let mut window = None;
+    if o.window {
+        match switch_lle::window::Window::open("switch-lle", 1280, 720) {
+            Ok(w) => window = Some(w),
+            Err(e) => eprintln!("[warn ] cannot open a window ({}); continuing without one", e),
+        }
+    }
+    let mut last_present = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let base = o.fb_dump.clone().unwrap_or_else(|| PathBuf::from("fb.png"));
+    let ext = base.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "png".into());
     let stem = base.with_extension("");
     let mut next_us = o.fb_every_ms * 1000;
     let mut n = 0;
@@ -267,15 +297,37 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
         let limit = m.total_instructions() + 1_000_000;
         let limit = o.max_instr.map_or(limit, |max| limit.min(max));
         let r = m.run(Some(limit));
-        if m.bus.clock.us() >= next_us {
+        if let Some(win) = window.as_mut() {
+            for ev in win.poll_events() {
+                if ev == switch_lle::window::Event::Close {
+                    return StopReason::Interrupted;
+                }
+            }
+            if last_present.elapsed() >= std::time::Duration::from_millis(33) {
+                last_present = std::time::Instant::now();
+                let frame = match screen_rgb(m, false) {
+                    Some((1280, 720, rgb)) => rgb,
+                    _ => vec![0u8; 1280 * 720 * 3], // no picture yet (or not landscape)
+                };
+                if let Err(e) = win.present(&frame) {
+                    eprintln!("[warn ] window: {}; closing it", e);
+                    window = None;
+                }
+            }
+        }
+        if o.fb_every_ms > 0 && m.bus.clock.us() >= next_us {
             n += 1;
-            let path = PathBuf::from(format!("{}-{:04}.ppm", stem.display(), n));
+            let path = PathBuf::from(format!("{}-{:04}.{}", stem.display(), n, ext));
             let shot = dump_framebuffer(m, &path, o.fb_raw);
             eprintln!(
                 "[snap ] t={} ms bpmp pc {:#010x} -> {}",
                 m.bus.clock.us() / 1000,
                 m.bpmp.pc(),
-                if shot.is_some() { path.display().to_string() } else { "no framebuffer".into() }
+                if shot.is_some() {
+                    std::fs::canonicalize(&path).unwrap_or(path.clone()).display().to_string()
+                } else {
+                    "no framebuffer yet".into()
+                }
             );
             next_us += o.fb_every_ms * 1000;
         }
@@ -285,7 +337,26 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
     }
 }
 
+/// Ctrl+C: ask the machine to stop so the final screenshot still gets
+/// written. A second Ctrl+C exits immediately.
+fn install_sigint_handler() {
+    extern "C" fn on_sigint(_: i32) {
+        use std::sync::atomic::Ordering;
+        if switch_lle::machine::STOP_REQUESTED.swap(true, Ordering::Relaxed) {
+            std::process::exit(130);
+        }
+    }
+    extern "C" {
+        fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    // SAFETY: the handler only touches an atomic and may call exit().
+    unsafe {
+        signal(2, on_sigint);
+    }
+}
+
 fn main() -> ExitCode {
+    install_sigint_handler();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         print!("{}", USAGE);
@@ -336,7 +407,7 @@ fn main() -> ExitCode {
     let reason = match reason {
         Some(r) => r,
         None if o.profile => run_with_profile(&mut m, &o),
-        None if o.fb_every_ms > 0 => run_with_snapshots(&mut m, &o),
+        None if o.fb_every_ms > 0 || o.window => run_with_snapshots(&mut m, &o),
         None => m.run(o.max_instr),
     };
     let elapsed = t0.elapsed();
@@ -389,7 +460,12 @@ fn main() -> ExitCode {
     }
     if let Some(path) = &o.fb_dump {
         match dump_framebuffer(&m, path, o.fb_raw) {
-            Some((w, h)) => eprintln!("     framebuffer {}x{} written to {}", w, h, path.display()),
+            Some((w, h)) => eprintln!(
+                "     framebuffer {}x{} written to {}",
+                w,
+                h,
+                std::fs::canonicalize(path).unwrap_or(path.clone()).display()
+            ),
             None => eprintln!("     no framebuffer configured by the guest"),
         }
     }

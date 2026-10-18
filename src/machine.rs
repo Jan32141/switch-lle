@@ -12,8 +12,13 @@ use crate::cpu::arm7::Arm7;
 use crate::soc::evp;
 use crate::soc::gic;
 
+/// Set (e.g. from a Ctrl+C handler) to make `Machine::run` return.
+pub static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopReason {
+    /// Stopped on request (Ctrl+C).
+    Interrupted,
     InstructionLimit,
     Reboot,
     PowerOff,
@@ -198,6 +203,9 @@ impl Machine {
 
     pub fn run(&mut self, max_instructions: Option<u64>) -> StopReason {
         loop {
+            if STOP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
+                return StopReason::Interrupted;
+            }
             if self.bus.sig.reboot_requested {
                 return StopReason::Reboot;
             }
