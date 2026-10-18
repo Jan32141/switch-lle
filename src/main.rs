@@ -35,6 +35,7 @@ EXECUTION:
     --ticks-per-us <n>             instructions per emulated microsecond (default 408,
                                    the BPMP clock in MHz)
     --slice <n>                    scheduler slice length (default 256)
+    --no-timer-skip                emulate busy-waits on the microsecond timer cycle by cycle
     --dram <MiB>                   DRAM size (default 4096)
     --break-bpmp <addr>            stop when the BPMP reaches addr
     --break-a64 <addr>             stop when any CCPLEX core reaches addr
@@ -96,6 +97,7 @@ struct Options {
     profile: bool,
     fb_raw: bool,
     window: bool,
+    no_timer_skip: bool,
     /// Scripted taps: (x, y, at ms of emulated time, duration ms)
     taps: Vec<(u32, u32, u64, u64)>,
     dump_iram: Option<PathBuf>,
@@ -126,6 +128,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         profile: false,
         fb_raw: false,
         window: false,
+        no_timer_skip: false,
         taps: vec![],
         dump_iram: None,
         dump_mem: vec![],
@@ -183,6 +186,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--profile" => o.profile = true,
             "--fb-raw" => o.fb_raw = true,
             "--window" => o.window = true,
+            "--no-timer-skip" => o.no_timer_skip = true,
             "--tap" => {
                 // x,y@ms[+duration]
                 let v = next(&mut it, &a)?;
@@ -418,6 +422,7 @@ fn main() -> ExitCode {
     m.bpmp.breakpoints = o.break_bpmp.clone();
     m.bus.trace_mmio = o.trace_mmio && !tracing_deferred;
     m.bus.trace_range = o.trace_range;
+    m.bus.skip_timer_polls = !o.no_timer_skip;
     for c in m.cores.iter_mut() {
         c.trace = o.trace_a64 && !tracing_deferred;
         c.breakpoints = o.break_a64.clone();

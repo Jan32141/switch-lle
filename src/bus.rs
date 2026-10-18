@@ -161,6 +161,10 @@ pub struct Bus {
     /// Only trace MMIO inside this physical range (inclusive start, exclusive end).
     pub trace_range: Option<(u64, u64)>,
     pub mmio_accesses: u64,
+    /// Clock tick of the previous TIMERUS read (busy-wait detection).
+    last_timer_read: u64,
+    /// Fast-forward time while software spins on TIMERUS.
+    pub skip_timer_polls: bool,
     unmapped: BTreeMap<u64, u64>,
 }
 
@@ -181,6 +185,8 @@ impl Bus {
             trace_mmio: false,
             trace_range: None,
             mmio_accesses: 0,
+            last_timer_read: 0,
+            skip_timer_polls: true,
             unmapped: BTreeMap::new(),
         }
     }
@@ -250,6 +256,17 @@ impl Bus {
     fn read_slow(&mut self, addr: u64, size: usize, cpu: usize) -> u64 {
         if addr >= TZRAM_BASE && addr + size as u64 <= TZRAM_BASE + TZRAM_SIZE {
             return self.mem.tzram.read((addr - TZRAM_BASE) as usize, size);
+        }
+        if addr == TMR_BASE + timer::TIMERUS_CNTR_1US as u64 && self.skip_timer_polls {
+            // Reading the microsecond counter again within a few
+            // instructions means the CPU is busy-waiting on it: jump to the
+            // next microsecond instead of emulating the whole spin.
+            let now = self.clock.ticks;
+            if now.wrapping_sub(self.last_timer_read) <= 16 {
+                let tpu = self.clock.ticks_per_us;
+                self.clock.ticks = (now / tpu + 1) * tpu;
+            }
+            self.last_timer_read = self.clock.ticks;
         }
         if size == 8 {
             let lo = self.read_slow(addr, 4, cpu);

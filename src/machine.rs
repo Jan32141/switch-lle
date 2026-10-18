@@ -156,17 +156,9 @@ impl Machine {
     }
 
     fn run_bpmp_master(&mut self) -> u64 {
-        let mut n = 0;
-        while n < self.slice && !self.bpmp.halted {
-            let k = self.bpmp.run(&mut self.bus, 1);
-            if k == 0 {
-                break;
-            }
-            n += k;
-            self.bus.clock.ticks += 1;
-            if self.bus.sig.bpmp_halted || self.bus.sig.bpmp_in_reset {
-                self.bpmp.halted = true;
-            }
+        let n = self.bpmp.run_ticking(&mut self.bus, self.slice, true);
+        if self.bus.sig.bpmp_halted || self.bus.sig.bpmp_in_reset {
+            self.bpmp.halted = true;
         }
         n
     }

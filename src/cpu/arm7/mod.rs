@@ -210,9 +210,16 @@ impl Arm7 {
 
     /// Execute up to `n` instructions. Returns the number executed.
     pub fn run(&mut self, bus: &mut Bus, n: u64) -> u64 {
+        self.run_ticking(bus, n, false)
+    }
+
+    /// Like `run`, optionally advancing the global clock by one tick per
+    /// instruction (when the BPMP is the scheduler's time master). Stops
+    /// early when the flow controller halts or resets the BPMP.
+    pub fn run_ticking(&mut self, bus: &mut Bus, n: u64, tick: bool) -> u64 {
         let mut done = 0;
         while done < n {
-            if self.halted {
+            if self.halted || (tick && (bus.sig.bpmp_halted || bus.sig.bpmp_in_reset)) {
                 break;
             }
             if (bus.sig.bpmp_irq || bus.sig.bpmp_fiq) && self.check_interrupts(bus) {
@@ -227,6 +234,9 @@ impl Arm7 {
             }
             self.step(bus);
             done += 1;
+            if tick {
+                bus.clock.ticks += 1;
+            }
         }
         self.instructions += done;
         done

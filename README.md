@@ -90,6 +90,7 @@ vectors.
 | Display controller | Windows A–D, banked registers; enabled windows are composited for `--fb-dump` (rotated to landscape like the panel) |
 | DSI + panel | Host-triggered packets, bus turn-around, DCS reads (panel ID) |
 | VIC | High-level model of the composition boot software uses (1280×720 → 720×1280 rotation); the Falcon microcode is not executed |
+| Touchscreen | STMFTS FTM4CD60D on I2C3: register space, reset, event FIFO, contact events |
 | Everything else | Recorded by a catch-all stub; long polling loops are detected and broken (logged as warnings) so you can see which hardware still needs a model |
 
 ### Not yet emulated
@@ -100,7 +101,7 @@ vectors.
   package1. Needs a Falcon CPU core.
 * **GPU** (GM20B), host1x channels, NVDEC/NVENC, audio (APE/ADSP), HDMI;
   VIC only as a high-level model.
-* Touchscreen (STMFTS) and Joy-Con input.
+* Joy-Con and hardware buttons (power / volume).
 * **SMMU** translation for device DMA, MC carveout enforcement.
 * **AArch32 lower ELs** (32-bit userland processes).
 * SE context save/restore (sleep), deep sleep (SC7), BPMP cache controller
@@ -158,9 +159,9 @@ switch-lle rcm hekate_ctcaer_X.Y.Z.bin --sd sd.img --writable --fb-dump screen.p
 Current state: hekate initialises the hardware, trains DRAM, mounts the SD
 card, loads Minerva and Nyx, and **Nyx's GUI comes up** (about 2 emulated
 seconds after boot) with the real time from the PMIC RTC, the SoC
-temperature and battery state. On a fresh SD card Nyx opens its first-run
-date/time dialog. There is no touchscreen or button input yet, so the GUI
-cannot be operated.
+temperature and battery state, and it can be operated through the emulated
+touchscreen: with `--window` the left mouse button is your finger, and
+`--tap x,y@ms` scripts touches for headless runs.
 
 ## Source layout
 

@@ -1,5 +1,26 @@
 //! Backing storage for RAM-like regions.
 
+/// Load a little-endian value of 1, 2, 4 or 8 bytes without a memcpy call.
+#[inline(always)]
+fn load(b: &[u8], off: usize, size: usize) -> u64 {
+    match size {
+        1 => b[off] as u64,
+        2 => u16::from_le_bytes([b[off], b[off + 1]]) as u64,
+        4 => u32::from_le_bytes(b[off..off + 4].try_into().unwrap()) as u64,
+        _ => u64::from_le_bytes(b[off..off + 8].try_into().unwrap()),
+    }
+}
+
+#[inline(always)]
+fn store(b: &mut [u8], off: usize, size: usize, val: u64) {
+    match size {
+        1 => b[off] = val as u8,
+        2 => b[off..off + 2].copy_from_slice(&(val as u16).to_le_bytes()),
+        4 => b[off..off + 4].copy_from_slice(&(val as u32).to_le_bytes()),
+        _ => b[off..off + 8].copy_from_slice(&val.to_le_bytes()),
+    }
+}
+
 /// Flat RAM (IRAM, IROM, small SRAMs).
 pub struct Ram {
     pub data: Vec<u8>,
@@ -12,14 +33,12 @@ impl Ram {
 
     #[inline]
     pub fn read(&self, off: usize, size: usize) -> u64 {
-        let mut b = [0u8; 8];
-        b[..size].copy_from_slice(&self.data[off..off + size]);
-        u64::from_le_bytes(b)
+        load(&self.data, off, size)
     }
 
     #[inline]
     pub fn write(&mut self, off: usize, size: usize, val: u64) {
-        self.data[off..off + size].copy_from_slice(&val.to_le_bytes()[..size]);
+        store(&mut self.data, off, size, val)
     }
 }
 
@@ -59,11 +78,7 @@ impl SparseRam {
         let co = (off as usize) & (CHUNK_SIZE - 1);
         if co + size <= CHUNK_SIZE {
             match &self.chunks[idx] {
-                Some(c) => {
-                    let mut b = [0u8; 8];
-                    b[..size].copy_from_slice(&c[co..co + size]);
-                    u64::from_le_bytes(b)
-                }
+                Some(c) => load(&c[..], co, size),
                 None => 0,
             }
         } else {
@@ -78,7 +93,7 @@ impl SparseRam {
         let idx = (off >> CHUNK_SHIFT) as usize;
         let co = (off as usize) & (CHUNK_SIZE - 1);
         if co + size <= CHUNK_SIZE {
-            self.chunk_mut(idx)[co..co + size].copy_from_slice(&val.to_le_bytes()[..size]);
+            store(&mut self.chunk_mut(idx)[..], co, size, val);
         } else {
             self.write_bytes(off, &val.to_le_bytes()[..size]);
         }
