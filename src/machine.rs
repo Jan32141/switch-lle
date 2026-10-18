@@ -112,6 +112,13 @@ impl Machine {
                 c.event_register = true;
             }
         }
+        // Losing an exclusive reservation to another core's store wakes WFE.
+        let events = std::mem::take(&mut self.bus.sig.monitor_events);
+        for (i, c) in self.cores.iter_mut().enumerate() {
+            if events & (1 << i) != 0 {
+                c.event_register = true;
+            }
+        }
         let tlbi = self.cores.iter_mut().any(|c| std::mem::take(&mut c.tlbi_request));
         if tlbi {
             for c in self.cores.iter_mut() {

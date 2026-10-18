@@ -252,6 +252,9 @@ impl Bus {
         for (i, r) in self.exclusive.iter_mut().enumerate() {
             if i != cpu && *r == Some(g) {
                 *r = None;
+                if i < 4 {
+                    self.sig.monitor_events |= 1 << i;
+                }
             }
         }
     }

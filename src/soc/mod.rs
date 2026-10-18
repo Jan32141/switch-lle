@@ -75,6 +75,9 @@ pub struct Signals {
     pub bpmp_halted: bool,
     /// Flow controller halt requests for CCPLEX cores (CPUn_EVENTS).
     pub ccplex_halted: [bool; 4],
+    /// A core's exclusive monitor was cleared by another agent's write,
+    /// which generates a wake-up event for WFE (bit n = core n).
+    pub monitor_events: u8,
     /// Full system reboot / power off requested.
     pub reboot_requested: bool,
     pub poweroff_requested: bool,
