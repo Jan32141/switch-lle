@@ -1,0 +1,132 @@
+//! Power Management Controller at 0x7000E400 (RTC block at 0x7000E000 shares
+//! the window and is handled here too).
+//!
+//! Modelled behaviour:
+//! * power partitions: writing PWRGATE_TOGGLE (START | id) flips the
+//!   partition's bit in PWRGATE_STATUS immediately and START reads back 0,
+//! * PMC_CNTRL.MAIN_RST requests a full reboot,
+//! * the 32 kHz RTC counters (seconds / milliseconds, shadowed),
+//! * everything else (scratch registers, IO pad control, DPD) is storage.
+
+use super::{Ctx, Mmio, RegFile};
+
+pub const PMC_CNTRL: u32 = 0x000;
+pub const PWRGATE_TOGGLE: u32 = 0x030;
+pub const PWRGATE_STATUS: u32 = 0x038;
+pub const RST_STATUS: u32 = 0x1b4;
+const CNTRL_MAIN_RST: u32 = 1 << 4;
+const TOGGLE_START: u32 = 1 << 8;
+
+/// Partitions powered on after the BootROM: CRAIL (0) is the CPU rail.
+const DEFAULT_POWERED: u32 = (1 << 0) | (1 << 14) | (1 << 15);
+
+pub struct Pmc {
+    regs: RegFile,
+    pwrgate_status: u32,
+    rtc: RegFile,
+    rtc_shadow_seconds: u32,
+    /// Seconds since epoch at emulator start (RTC base).
+    pub rtc_base_seconds: u64,
+}
+
+impl Pmc {
+    pub fn new() -> Pmc {
+        let mut regs = RegFile::default();
+        regs.set(0x0, 0);
+        Pmc {
+            regs,
+            pwrgate_status: DEFAULT_POWERED,
+            rtc: RegFile::default(),
+            rtc_shadow_seconds: 0,
+            rtc_base_seconds: 0,
+        }
+    }
+
+    /// Accessor for the scratch registers (used by the machine to emulate
+    /// what earlier boot stages leave behind).
+    pub fn set_reg(&mut self, off: u32, v: u32) {
+        self.regs.set(off, v);
+    }
+
+    pub fn reg(&self, off: u32) -> u32 {
+        self.regs.get(off)
+    }
+
+    pub fn partition_powered(&self, id: u32) -> bool {
+        self.pwrgate_status & (1 << id) != 0
+    }
+
+    fn rtc_read(&mut self, off: u32, ctx: &mut Ctx) -> u32 {
+        let us = ctx.clock.us();
+        let secs = self.rtc_base_seconds + us / 1_000_000;
+        match off {
+            0x04 => {
+                // RTC_SHADOW_SECONDS read latches the milliseconds
+                self.rtc_shadow_seconds = secs as u32;
+                secs as u32
+            }
+            0x08 => self.rtc_shadow_seconds, // SECONDS (shadowed copy)
+            0x10 => ((us / 1000) % 1000) as u32, // MILLI_SECONDS
+            0x0c => 0,                           // BUSY
+            _ => self.rtc.get(off),
+        }
+    }
+}
+
+impl Default for Pmc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The device is mapped at RTC_BASE so offsets < 0x400 are RTC.
+pub const PMC_OFFSET: u32 = 0x400;
+
+impl Mmio for Pmc {
+    fn read(&mut self, off: u32, ctx: &mut Ctx) -> u32 {
+        if off < PMC_OFFSET {
+            return self.rtc_read(off, ctx);
+        }
+        self.peek(off)
+    }
+
+    fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
+        if off < PMC_OFFSET {
+            self.rtc.set(off, val);
+            return;
+        }
+        let o = off - PMC_OFFSET;
+        match o {
+            PWRGATE_TOGGLE => {
+                if val & TOGGLE_START != 0 {
+                    let id = val & 0x1f;
+                    self.pwrgate_status ^= 1 << id;
+                    crate::debug!(
+                        "PMC: partition {} powered {}",
+                        id,
+                        if self.pwrgate_status & (1 << id) != 0 { "on" } else { "off" }
+                    );
+                }
+            }
+            PMC_CNTRL => {
+                if val & CNTRL_MAIN_RST != 0 {
+                    crate::info!("PMC: MAIN_RST - system reboot requested");
+                    ctx.sig.reboot_requested = true;
+                }
+                self.regs.set(o, val & !CNTRL_MAIN_RST);
+            }
+            _ => self.regs.set(o, val),
+        }
+    }
+
+    fn peek(&self, off: u32) -> u32 {
+        if off < PMC_OFFSET {
+            return self.rtc.get(off);
+        }
+        match off - PMC_OFFSET {
+            PWRGATE_TOGGLE => 0,
+            PWRGATE_STATUS => self.pwrgate_status,
+            o => self.regs.get(o),
+        }
+    }
+}

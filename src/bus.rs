@@ -1,0 +1,306 @@
+//! The physical address space shared by the BPMP, the four CCPLEX cores and
+//! DMA engines. RAM accesses take a fast path; everything else is routed to
+//! the peripheral models.
+
+use crate::memory::{Ram, SparseRam};
+use crate::soc::gic::{Gic, GicPort, GicRegion};
+use crate::soc::map::*;
+use crate::soc::*;
+use std::collections::BTreeMap;
+
+pub struct Devices {
+    pub car: car::Car,
+    pub pmc: pmc::Pmc,
+    pub flow: flow::Flow,
+    pub timer: timer::Timer,
+    pub uart: [uart::Uart; 5],
+    pub fuse: fuse::Fuse,
+    pub gpio: gpio::Gpio,
+    pub ictlr: ictlr::Ictlr,
+    pub evp: evp::Evp,
+    pub sysreg: sysreg::Sysreg,
+    pub apb_misc: apb_misc::ApbMisc,
+    pub sysctr: sysctr::SysCtr,
+    pub mc: mc::Mc,
+    pub emc: mc::Emc,
+    pub display: [display::Display; 2],
+    pub gic: Gic,
+    pub i2c: [i2c::I2c; 6],
+    pub se: se::SecurityEngine,
+    pub se2: se::SecurityEngine,
+    pub sdmmc: [sdmmc::Sdmmc; 4],
+    /// Catch-all for MMIO that has no model yet.
+    pub unknown: stub::Stub,
+}
+
+const I2C_BASES: [u64; 6] = [I2C1_BASE, I2C2_BASE, I2C3_BASE, I2C4_BASE, I2C5_BASE, I2C6_BASE];
+const SDMMC_BASES: [u64; 4] = [SDMMC1_BASE, SDMMC2_BASE, SDMMC3_BASE, SDMMC4_BASE];
+
+impl Devices {
+    pub fn new(mariko: bool, dram_mb: u32) -> Devices {
+        let mut i2c = [0u8, 1, 2, 3, 4, 5].map(|i| i2c::I2c::new(i + 1));
+        {
+            let (a, b) = i2c.split_at_mut(4);
+            i2c::attach_board_devices(&mut a[0], &mut b[0]);
+        }
+        Devices {
+            car: car::Car::new(),
+            pmc: pmc::Pmc::new(),
+            flow: flow::Flow::new(),
+            timer: timer::Timer::new(),
+            uart: ['A', 'B', 'C', 'D', 'E'].map(uart::Uart::new),
+            fuse: fuse::Fuse::new(),
+            gpio: gpio::Gpio::new(),
+            ictlr: ictlr::Ictlr::new(),
+            evp: evp::Evp::new(),
+            sysreg: sysreg::Sysreg::new(),
+            apb_misc: apb_misc::ApbMisc::new(mariko),
+            sysctr: sysctr::SysCtr::new(),
+            mc: mc::Mc::new(dram_mb),
+            emc: mc::Emc::new(),
+            display: [display::Display::new(), display::Display::new()],
+            gic: Gic::new(),
+            i2c,
+            se: se::SecurityEngine::new("SE"),
+            se2: se::SecurityEngine::new("SE2"),
+            sdmmc: [1u8, 2, 3, 4].map(sdmmc::Sdmmc::new),
+            unknown: stub::Stub::new("unmodelled", 0),
+        }
+    }
+}
+
+/// Call `f` with the device covering `addr` and the offset into it.
+fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> R) -> R {
+    let a = addr;
+    macro_rules! at {
+        ($d:expr, $base:expr) => {
+            return f($d, (a - $base) as u32)
+        };
+    }
+    match a {
+        0x5004_1000..=0x5004_1fff => {
+            let mut p = GicPort { gic: &mut dev.gic, region: GicRegion::Distributor };
+            return f(&mut p, (a - GICD_BASE) as u32);
+        }
+        0x5004_2000..=0x5004_3fff => {
+            let mut p = GicPort { gic: &mut dev.gic, region: GicRegion::CpuInterface };
+            return f(&mut p, (a - GICC_BASE) as u32);
+        }
+        0x5420_0000..=0x5423_ffff => at!(&mut dev.display[0], DISPLAY_A_BASE),
+        0x5424_0000..=0x5427_ffff => at!(&mut dev.display[1], DISPLAY_B_BASE),
+        0x6000_4000..=0x6000_4fff => at!(&mut dev.ictlr, ICTLR_BASE),
+        0x6000_5000..=0x6000_5fff => at!(&mut dev.timer, TMR_BASE),
+        0x6000_6000..=0x6000_6fff => at!(&mut dev.car, CAR_BASE),
+        0x6000_7000..=0x6000_7fff => at!(&mut dev.flow, FLOW_BASE),
+        0x6000_c000..=0x6000_cfff => at!(&mut dev.sysreg, SYSREG_BASE),
+        0x6000_d000..=0x6000_dfff => at!(&mut dev.gpio, GPIO_BASE),
+        0x6000_f000..=0x6000_ffff => at!(&mut dev.evp, EVP_BASE),
+        0x7000_0000..=0x7000_3fff => at!(&mut dev.apb_misc, APB_MISC_BASE),
+        0x7000_6000..=0x7000_64ff => {
+            let off = a - UART_BASE;
+            for (i, base) in UART_OFFSETS.iter().enumerate() {
+                if off >= *base && off < base + 0x40 {
+                    return f(&mut dev.uart[i], (off - base) as u32);
+                }
+            }
+        }
+        0x7000_c000..=0x7000_d1ff => {
+            for (i, base) in I2C_BASES.iter().enumerate() {
+                if a >= *base && a < base + 0x100 {
+                    return f(&mut dev.i2c[i], (a - base) as u32);
+                }
+            }
+        }
+        0x7000_e000..=0x7000_efff => at!(&mut dev.pmc, RTC_BASE),
+        0x7000_f800..=0x7000_fbff => at!(&mut dev.fuse, FUSE_BASE),
+        0x7001_2000..=0x7001_3fff => at!(&mut dev.se, SE_BASE),
+        0x7041_2000..=0x7041_3fff => at!(&mut dev.se2, SE2_BASE),
+        0x7001_9000..=0x7001_9fff => at!(&mut dev.mc, MC_BASE),
+        0x7001_b000..=0x7001_bfff => at!(&mut dev.emc, EMC_BASE),
+        0x700f_0000..=0x700f_0fff => at!(&mut dev.sysctr, SYSCTR0_BASE),
+        _ => {}
+    }
+    f(&mut dev.unknown, a as u32)
+}
+
+fn sdmmc_index(addr: u64) -> Option<(usize, u32)> {
+    if (SDMMC1_BASE..SDMMC4_BASE + 0x200).contains(&addr) {
+        let i = SDMMC_BASES.iter().rposition(|&b| addr >= b)?;
+        return Some((i, (addr - SDMMC_BASES[i]) as u32));
+    }
+    None
+}
+
+pub struct Bus {
+    pub mem: PhysMem,
+    pub dev: Devices,
+    pub clock: Clock,
+    pub sig: Signals,
+    /// Exclusive monitor reservation per requester (granule address).
+    pub exclusive: [Option<u64>; 6],
+    pub trace_mmio: bool,
+    pub mmio_accesses: u64,
+    unmapped: BTreeMap<u64, u64>,
+}
+
+impl Bus {
+    pub fn new(mariko: bool, dram_size: u64) -> Bus {
+        Bus {
+            mem: PhysMem {
+                irom: Ram::new(IROM_SIZE as usize),
+                iram: Ram::new(IRAM_SIZE as usize),
+                dram: SparseRam::new(dram_size),
+                irom_enabled: true,
+            },
+            dev: Devices::new(mariko, (dram_size >> 20) as u32),
+            clock: Clock { ticks: 0, ticks_per_us: 100 },
+            sig: Signals::default(),
+            exclusive: [None; 6],
+            trace_mmio: false,
+            mmio_accesses: 0,
+            unmapped: BTreeMap::new(),
+        }
+    }
+
+    /// Is `addr` normal RAM (cacheable memory, not MMIO)?
+    #[inline]
+    pub fn is_ram(&self, addr: u64) -> bool {
+        (addr >= IRAM_BASE && addr < IRAM_BASE + IRAM_SIZE)
+            || (addr >= DRAM_BASE && addr < DRAM_BASE + self.mem.dram.size())
+    }
+
+    #[inline]
+    pub fn read(&mut self, addr: u64, size: usize, cpu: usize) -> u64 {
+        if addr >= DRAM_BASE {
+            let off = addr - DRAM_BASE;
+            if off + size as u64 <= self.mem.dram.size() {
+                return self.mem.dram.read(off, size);
+            }
+        } else if addr >= IRAM_BASE && addr + size as u64 <= IRAM_BASE + IRAM_SIZE {
+            return self.mem.iram.read((addr - IRAM_BASE) as usize, size);
+        } else if addr >= IROM_BASE && addr + size as u64 <= IROM_BASE + IROM_SIZE {
+            if !self.mem.irom_enabled {
+                return 0;
+            }
+            return self.mem.irom.read((addr - IROM_BASE) as usize, size);
+        }
+        self.read_slow(addr, size, cpu)
+    }
+
+    #[inline]
+    pub fn write(&mut self, addr: u64, size: usize, val: u64, cpu: usize) {
+        self.clear_exclusive_others(addr, cpu);
+        if addr >= DRAM_BASE {
+            let off = addr - DRAM_BASE;
+            if off + size as u64 <= self.mem.dram.size() {
+                return self.mem.dram.write(off, size, val);
+            }
+        } else if addr >= IRAM_BASE && addr + size as u64 <= IRAM_BASE + IRAM_SIZE {
+            return self.mem.iram.write((addr - IRAM_BASE) as usize, size, val);
+        }
+        self.write_slow(addr, size, val, cpu)
+    }
+
+    #[inline]
+    fn clear_exclusive_others(&mut self, addr: u64, cpu: usize) {
+        let g = addr & !63;
+        for (i, r) in self.exclusive.iter_mut().enumerate() {
+            if i != cpu && *r == Some(g) {
+                *r = None;
+            }
+        }
+    }
+
+    fn note_unmapped(&mut self, addr: u64) {
+        let page = addr & !0xfff;
+        let n = self.unmapped.entry(page).or_insert(0);
+        if *n == 0 {
+            crate::warn!("access to unmapped physical address {:#x}", addr);
+        }
+        *n += 1;
+    }
+
+    fn is_mmio(addr: u64) -> bool {
+        (0x5000_0000..0x8000_0000).contains(&addr)
+    }
+
+    fn read_slow(&mut self, addr: u64, size: usize, cpu: usize) -> u64 {
+        if size == 8 {
+            let lo = self.read_slow(addr, 4, cpu);
+            let hi = self.read_slow(addr + 4, 4, cpu);
+            return lo | (hi << 32);
+        }
+        if !Self::is_mmio(addr) {
+            self.note_unmapped(addr);
+            return 0;
+        }
+        self.mmio_accesses += 1;
+        let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu };
+        let v = if let Some((i, off)) = sdmmc_index(addr) {
+            self.dev.sdmmc[i].read_sized(off, size, &mut ctx)
+        } else {
+            let shift = (addr & 3) * 8;
+            let word = route(&mut self.dev, addr & !3, |d, off| d.read(off, &mut ctx));
+            let mask = if size >= 4 { u32::MAX } else { (1u32 << (size * 8)) - 1 };
+            (word >> shift) & mask
+        };
+        if self.trace_mmio {
+            crate::info!("mmio r{} [{:#010x}] -> {:#x} (cpu {})", size * 8, addr, v, cpu);
+        }
+        v as u64
+    }
+
+    fn write_slow(&mut self, addr: u64, size: usize, val: u64, cpu: usize) {
+        if size == 8 {
+            self.write_slow(addr, 4, val & 0xffff_ffff, cpu);
+            self.write_slow(addr + 4, 4, val >> 32, cpu);
+            return;
+        }
+        if !Self::is_mmio(addr) {
+            if !(addr >= IROM_BASE && addr < IROM_BASE + IROM_SIZE) {
+                self.note_unmapped(addr);
+            }
+            return;
+        }
+        self.mmio_accesses += 1;
+        if self.trace_mmio {
+            crate::info!("mmio w{} [{:#010x}] <- {:#x} (cpu {})", size * 8, addr, val, cpu);
+        }
+        let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu };
+        if let Some((i, off)) = sdmmc_index(addr) {
+            self.dev.sdmmc[i].write_sized(off, size, val as u32, &mut ctx);
+            return;
+        }
+        let val = val as u32;
+        if size >= 4 && addr & 3 == 0 {
+            route(&mut self.dev, addr, |d, off| d.write(off, val, &mut ctx));
+        } else {
+            let shift = (addr & 3) * 8;
+            let mask = ((1u64 << (size * 8)) - 1) as u32;
+            route(&mut self.dev, addr & !3, |d, off| {
+                let cur = d.peek(off);
+                let merged = (cur & !(mask << shift)) | ((val & mask) << shift);
+                d.write(off, merged, &mut ctx)
+            });
+        }
+    }
+
+    /// Copy bytes into physical memory (used by loaders).
+    pub fn load(&mut self, addr: u64, data: &[u8]) {
+        if addr >= IROM_BASE && addr + data.len() as u64 <= IROM_BASE + IROM_SIZE {
+            let o = (addr - IROM_BASE) as usize;
+            self.mem.irom.data[o..o + data.len()].copy_from_slice(data);
+        } else if !self.mem.write_bytes(addr, data) {
+            panic!("cannot load {:#x} bytes at {:#x}: not RAM", data.len(), addr);
+        }
+    }
+
+    pub fn read_bytes(&self, addr: u64, out: &mut [u8]) {
+        self.mem.read_bytes(addr, out);
+    }
+
+    /// Pages of MMIO/unmapped space that were touched without a model.
+    pub fn unmapped_report(&self) -> &BTreeMap<u64, u64> {
+        &self.unmapped
+    }
+}

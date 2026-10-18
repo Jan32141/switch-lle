@@ -1,0 +1,894 @@
+//! SDMMC host controllers (SDMMC1 = SD card slot, SDMMC4 = eMMC) and the
+//! attached card models.
+//!
+//! The Tegra controller is a standard SD Host Controller (SDHCI v4) at
+//! offsets 0x000..0x0FF plus NVIDIA vendor registers at 0x100.. used for
+//! pad calibration, DLL calibration and tuning. Commands complete
+//! instantly; data moves through PIO (BUFFER_DATA_PORT), SDMA or ADMA2.
+//!
+//! The card model speaks enough of the SD and eMMC (JEDEC) protocols for
+//! boot firmware and OS drivers: identification, RCA, CSD/CID, EXT_CSD,
+//! SWITCH (bus width / timing / partition selection), block read/write
+//! (single, multiple, CMD23 pre-defined), status, tuning, SD SCR/SSR.
+//! eMMC exposes BOOT0, BOOT1 and the user area as separate partitions.
+
+use super::{Ctx, Mmio};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+
+// --- SDHCI standard registers --------------------------------------------
+const SDMA_ADDR: u32 = 0x00;
+const BLOCK_SIZE: u32 = 0x04;
+const BLOCK_COUNT: u32 = 0x06;
+const ARGUMENT: u32 = 0x08;
+const TRANSFER_MODE: u32 = 0x0c;
+const COMMAND: u32 = 0x0e;
+const RESPONSE: u32 = 0x10;
+const BUFFER_DATA_PORT: u32 = 0x20;
+const HOST_CONTROL: u32 = 0x28;
+const CLOCK_CONTROL: u32 = 0x2c;
+const SOFTWARE_RESET: u32 = 0x2f;
+const NORMAL_INT_STATUS: u32 = 0x30;
+const NORMAL_INT_SIGNAL_EN: u32 = 0x38;
+const HOST_CONTROL2: u32 = 0x3e;
+const CAPABILITIES: u32 = 0x40;
+const ADMA_ADDR: u32 = 0x58;
+const HOST_VERSION: u32 = 0xfe;
+
+// --- vendor registers -------------------------------------------------------
+const VENDOR_DLLCAL_STA: u32 = 0x1bc;
+const VENDOR_TUNING_STATUS0: u32 = 0x1c8;
+const AUTO_CAL_CONFIG: u32 = 0x1e4;
+const AUTO_CAL_STATUS: u32 = 0x1ec;
+
+// Interrupt bits
+const INT_CMD_COMPLETE: u16 = 1 << 0;
+const INT_XFER_COMPLETE: u16 = 1 << 1;
+const INT_BUF_WRITE_READY: u16 = 1 << 4;
+const INT_BUF_READ_READY: u16 = 1 << 5;
+const INT_ERROR: u16 = 1 << 15;
+const ERR_CMD_TIMEOUT: u16 = 1 << 0;
+const ERR_CMD_INDEX: u16 = 1 << 3;
+
+// Transfer mode bits
+const TM_DMA_EN: u16 = 1 << 0;
+const TM_BLK_CNT_EN: u16 = 1 << 1;
+const TM_AUTO_CMD12: u16 = 1 << 2;
+const TM_AUTO_CMD23: u16 = 2 << 2;
+const TM_MULTI: u16 = 1 << 5;
+
+const HOST_CONTROL2_EXEC_TUNING: u16 = 1 << 6;
+const HOST_CONTROL2_SAMPLING_CLK: u16 = 1 << 7;
+
+// ----------------------------------------------------------------------------
+// Block storage
+// ----------------------------------------------------------------------------
+
+/// A backing image. Either fully in memory or a host file (opened read/write
+/// if possible so the guest can modify its eMMC/SD like real hardware).
+pub enum Storage {
+    Memory(Vec<u8>),
+    File { file: File, len: u64 },
+}
+
+impl Storage {
+    pub fn open(path: &std::path::Path, writable: bool) -> std::io::Result<Storage> {
+        let file = std::fs::OpenOptions::new().read(true).write(writable).open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Storage::File { file, len })
+    }
+
+    pub fn len(&self) -> u64 {
+        match self {
+            Storage::Memory(v) => v.len() as u64,
+            Storage::File { len, .. } => *len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn read_at(&mut self, off: u64, buf: &mut [u8]) {
+        buf.fill(0);
+        let len = self.len();
+        if off >= len {
+            return;
+        }
+        let n = ((len - off) as usize).min(buf.len());
+        match self {
+            Storage::Memory(v) => buf[..n].copy_from_slice(&v[off as usize..off as usize + n]),
+            Storage::File { file, .. } => {
+                if file.seek(SeekFrom::Start(off)).is_ok() {
+                    let _ = file.read_exact(&mut buf[..n]);
+                }
+            }
+        }
+    }
+
+    pub fn write_at(&mut self, off: u64, buf: &[u8]) {
+        let len = self.len();
+        if off >= len {
+            return;
+        }
+        let n = ((len - off) as usize).min(buf.len());
+        match self {
+            Storage::Memory(v) => v[off as usize..off as usize + n].copy_from_slice(&buf[..n]),
+            Storage::File { file, .. } => {
+                if file.seek(SeekFrom::Start(off)).is_ok() {
+                    if let Err(e) = file.write_all(&buf[..n]) {
+                        crate::warn!("SDMMC: image write failed: {}", e);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Card model
+// ----------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CardKind {
+    Sd,
+    Emmc,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CardState {
+    Idle,
+    Ready,
+    Ident,
+    Stby,
+    Tran,
+    Data,
+    Rcv,
+}
+
+impl CardState {
+    fn code(self) -> u32 {
+        match self {
+            CardState::Idle => 0,
+            CardState::Ready => 1,
+            CardState::Ident => 2,
+            CardState::Stby => 3,
+            CardState::Tran => 4,
+            CardState::Data => 5,
+            CardState::Rcv => 6,
+        }
+    }
+}
+
+pub struct Card {
+    pub kind: CardKind,
+    /// Partitions: [user, boot0, boot1] (eMMC) or [user] (SD).
+    pub parts: Vec<Storage>,
+    current_part: usize,
+    state: CardState,
+    rca: u16,
+    app_cmd: bool,
+    ext_csd: [u8; 512],
+    block_count_preset: Option<u32>,
+}
+
+/// Responses produced by a command.
+enum Resp {
+    None,
+    R1(u32),
+    R1b(u32),
+    R2([u32; 4]),
+    R3(u32),
+    R6(u32),
+    R7(u32),
+}
+
+/// Data phase requested by a command.
+enum DataPhase {
+    None,
+    Read(Vec<u8>),
+    Write { part: usize, addr: u64, len: usize },
+}
+
+impl Card {
+    pub fn new(kind: CardKind, parts: Vec<Storage>) -> Card {
+        let mut c = Card {
+            kind,
+            parts,
+            current_part: 0,
+            state: CardState::Idle,
+            rca: 0,
+            app_cmd: false,
+            ext_csd: [0; 512],
+            block_count_preset: None,
+        };
+        c.init_ext_csd();
+        c
+    }
+
+    fn user_sectors(&self) -> u64 {
+        self.parts[0].len() / 512
+    }
+
+    fn init_ext_csd(&mut self) {
+        let e = &mut self.ext_csd;
+        let sectors = (self.parts.first().map(|p| p.len()).unwrap_or(0) / 512) as u32;
+        e[212..216].copy_from_slice(&sectors.to_le_bytes()); // SEC_COUNT
+        e[192] = 8; // EXT_CSD_REV: 5.1
+        e[196] = 0x57; // DEVICE_TYPE: HS400/HS200/DDR/HS
+        e[160] = 0x01; // PARTITIONING_SUPPORT
+        let boot_size = self.parts.get(1).map(|p| p.len()).unwrap_or(0x40_0000);
+        e[226] = (boot_size / (128 * 1024)) as u8; // BOOT_SIZE_MULT
+        e[175] = 1; // ERASE_GROUP_DEF
+        e[224] = 0x10; // HC_ERASE_GRP_SIZE
+        e[221] = 0x10; // HC_WP_GRP_SIZE
+        e[179] = 0; // PARTITION_CONFIG
+        e[185] = 1; // HS_TIMING
+        e[183] = 0; // BUS_WIDTH
+        e[504] = 0x01; // S_CMD_SET
+        e[502] = 0x02; // MAX_PACKED_READS
+        e[57] = 0; // CACHE_CTRL (n/a)
+    }
+
+    fn status(&self) -> u32 {
+        // READY_FOR_DATA | CURRENT_STATE | APP_CMD
+        (1 << 8) | (self.state.code() << 9) | if self.app_cmd { 1 << 5 } else { 0 }
+    }
+
+    fn cid(&self) -> [u32; 4] {
+        // Response registers hold CID[127:8] (CRC stripped) shifted right by 8.
+        match self.kind {
+            // Samsung-like eMMC "BJTD4R"
+            CardKind::Emmc => [0x3b0b_3c00, 0x4a54_4434, 0x0001_4244, 0x0015_0100],
+            // Generic SD "SLLE"
+            CardKind::Sd => [0x1234_5678, 0x5445_0100, 0x4c4c_4553, 0x0003_5357],
+        }
+    }
+
+    fn csd(&self) -> [u32; 4] {
+        match self.kind {
+            CardKind::Sd => {
+                // CSD v2.0: C_SIZE = sectors/1024 - 1 in bits [69:48]
+                let c_size = (self.user_sectors() / 1024).saturating_sub(1) as u32 & 0x3f_ffff;
+                // After the 8-bit shift, bit n of CSD is bit n-8 of the response.
+                let mut r = [0u32; 4];
+                r[3] = 0x0040_0e00; // CSD_STRUCTURE = 1, TAAC, NSAC (shifted)
+                r[2] = 0x325b_5900; // TRAN_SPEED, CCC, READ_BL_LEN = 9
+                r[1] = (c_size >> 16) & 0x3f;
+                r[0] = ((c_size & 0xffff) << 16) | 0x7f80;
+                r
+            }
+            // eMMC: CSD_STRUCTURE 3 (version in EXT_CSD), READ_BL_LEN 9,
+            // C_SIZE = 0xFFF (capacity from EXT_CSD SEC_COUNT).
+            CardKind::Emmc => [0x0f5a_83ff, 0xffff_ffff, 0xd02f_ff00, 0x00d0_2700 | 0x00c0_0000],
+        }
+    }
+
+    fn part_offset_ok(&self, part: usize, addr: u64, len: usize) -> bool {
+        self.parts.get(part).map(|p| addr + len as u64 <= p.len()).unwrap_or(false)
+    }
+
+    /// Execute a command. Returns the response, data phase and whether the
+    /// command index is unknown / timed out.
+    fn command(&mut self, idx: u8, arg: u32, blk_size: usize, blk_count: usize) -> Result<(Resp, DataPhase), ()> {
+        let app = std::mem::take(&mut self.app_cmd);
+        if app && self.kind == CardKind::Sd {
+            return self.app_command(idx, arg, blk_size);
+        }
+        let st = self.status();
+        // High capacity SD and sector-mode eMMC: the argument is a block number.
+        let addr = |_: &Card| arg as u64 * 512;
+        let r = match idx {
+            0 => {
+                self.state = CardState::Idle;
+                self.current_part = 0;
+                (Resp::None, DataPhase::None)
+            }
+            1 if self.kind == CardKind::Emmc => {
+                // OCR: power up done, sector addressing, 1.8V + 2.7-3.6V
+                self.state = CardState::Ready;
+                (Resp::R3(0xc0ff_8080), DataPhase::None)
+            }
+            2 => {
+                self.state = CardState::Ident;
+                (Resp::R2(self.cid()), DataPhase::None)
+            }
+            3 => {
+                self.state = CardState::Stby;
+                if self.kind == CardKind::Sd {
+                    self.rca = 0x0001;
+                    (Resp::R6(((self.rca as u32) << 16) | (st & 0x1fff)), DataPhase::None)
+                } else {
+                    self.rca = (arg >> 16) as u16;
+                    (Resp::R1(st), DataPhase::None)
+                }
+            }
+            5 => (Resp::R1b(st), DataPhase::None),
+            6 if self.kind == CardKind::Emmc => {
+                // SWITCH: [25:24] access (3 = write byte), [23:16] index, [15:8] value
+                let access = (arg >> 24) & 3;
+                let index = ((arg >> 16) & 0xff) as usize;
+                let value = ((arg >> 8) & 0xff) as u8;
+                match access {
+                    1 => self.ext_csd[index] |= value,
+                    2 => self.ext_csd[index] &= !value,
+                    3 => self.ext_csd[index] = value,
+                    _ => {}
+                }
+                if index == 179 {
+                    self.current_part = match value & 7 {
+                        1 => 1,
+                        2 => 2,
+                        _ => 0,
+                    };
+                    crate::debug!("eMMC: partition {} selected", ["USER", "BOOT0", "BOOT1"][self.current_part]);
+                }
+                (Resp::R1b(st), DataPhase::None)
+            }
+            6 => {
+                // SD SWITCH_FUNC: 64-byte status, report all functions supported
+                let mut d = vec![0u8; 64];
+                d[0] = 0x01; // max current
+                d[1] = 0x90;
+                for g in 0..6 {
+                    d[2 + 2 * (5 - g)] = 0x80;
+                    d[3 + 2 * (5 - g)] = 0x1f;
+                }
+                d[13] = 0x1f; // group 1 support (SDR12..SDR104/DDR50)
+                // selected function per group in bytes 14..16 (4 bits each)
+                let sel = arg & 0x00ff_ffff;
+                d[16] = (sel & 0xf) as u8 | (((sel >> 4) & 0xf) as u8) << 4;
+                d[15] = ((sel >> 8) & 0xf) as u8 | (((sel >> 12) & 0xf) as u8) << 4;
+                d[14] = ((sel >> 16) & 0xf) as u8 | (((sel >> 20) & 0xf) as u8) << 4;
+                for b in d[14..17].iter_mut() {
+                    // 0xF ("no change") reads back as the current function 0
+                    if *b & 0x0f == 0x0f {
+                        *b &= 0xf0;
+                    }
+                    if *b & 0xf0 == 0xf0 {
+                        *b &= 0x0f;
+                    }
+                }
+                d[17] = 1; // data structure version
+                (Resp::R1(st), DataPhase::Read(d))
+            }
+            7 => {
+                if (arg >> 16) as u16 == self.rca {
+                    self.state = CardState::Tran;
+                } else {
+                    self.state = CardState::Stby;
+                }
+                (Resp::R1b(st), DataPhase::None)
+            }
+            8 if self.kind == CardKind::Sd => (Resp::R7(arg & 0xfff), DataPhase::None),
+            8 => (Resp::R1(st), DataPhase::Read(self.ext_csd.to_vec())),
+            9 => (Resp::R2(self.csd()), DataPhase::None),
+            10 => (Resp::R2(self.cid()), DataPhase::None),
+            11 => (Resp::R1(st), DataPhase::None), // voltage switch
+            12 => {
+                self.state = CardState::Tran;
+                (Resp::R1b(st), DataPhase::None)
+            }
+            13 => (Resp::R1(st), DataPhase::None),
+            15 => {
+                self.state = CardState::Idle;
+                (Resp::None, DataPhase::None)
+            }
+            16 => (Resp::R1(st), DataPhase::None),
+            17 | 18 => {
+                let count = if idx == 17 { 1 } else { self.block_count_preset.take().map(|c| c as usize).unwrap_or(blk_count) };
+                let a = addr(self);
+                let len = count * blk_size.max(1);
+                let part = self.current_part;
+                if !self.part_offset_ok(part, a, len) {
+                    crate::warn!("SDMMC: read beyond end of medium ({:#x} + {:#x})", a, len);
+                    return Ok((Resp::R1(st | (1 << 31)), DataPhase::None));
+                }
+                let mut d = vec![0u8; len];
+                self.parts[part].read_at(a, &mut d);
+                self.state = CardState::Data;
+                (Resp::R1(st), DataPhase::Read(d))
+            }
+            19 | 21 => {
+                // Tuning block (HS200 / SD SDR104). Content does not matter
+                // to the emulated sampler.
+                (Resp::R1(st), DataPhase::Read(vec![0xff; blk_size.max(64)]))
+            }
+            23 => {
+                self.block_count_preset = Some(arg & 0xffff);
+                (Resp::R1(st), DataPhase::None)
+            }
+            24 | 25 => {
+                let count = if idx == 24 { 1 } else { self.block_count_preset.take().map(|c| c as usize).unwrap_or(blk_count) };
+                let a = addr(self);
+                let len = count * blk_size.max(1);
+                self.state = CardState::Rcv;
+                (Resp::R1(st), DataPhase::Write { part: self.current_part, addr: a, len })
+            }
+            32 | 33 | 35 | 36 | 38 => (Resp::R1b(st), DataPhase::None), // erase group (no-op)
+            55 => {
+                self.app_cmd = true;
+                (Resp::R1(st | (1 << 5)), DataPhase::None)
+            }
+            _ => {
+                crate::debug!("SDMMC: unsupported {:?} command CMD{} arg {:#x}", self.kind, idx, arg);
+                return Err(());
+            }
+        };
+        Ok(r)
+    }
+
+    fn app_command(&mut self, idx: u8, arg: u32, _blk_size: usize) -> Result<(Resp, DataPhase), ()> {
+        let st = self.status() | (1 << 5);
+        Ok(match idx {
+            6 => (Resp::R1(st), DataPhase::None), // SET_BUS_WIDTH
+            13 => {
+                let mut d = vec![0u8; 64];
+                d[0] = 0x80; // 4-bit bus
+                d[8] = 0x04; // speed class 10
+                d[10] = 0x90; // AU size
+                (Resp::R1(st), DataPhase::Read(d))
+            }
+            22 => (Resp::R1(st), DataPhase::Read(vec![0, 0, 0, 0])),
+            23 => (Resp::R1(st), DataPhase::None),
+            41 => {
+                self.state = CardState::Ready;
+                // OCR: busy done, CCS (SDHC/SDXC), S18A if requested
+                let s18 = if arg & (1 << 24) != 0 { 1 << 24 } else { 0 };
+                (Resp::R3(0xc0ff_8000 | s18), DataPhase::None)
+            }
+            42 => (Resp::R1(st), DataPhase::None),
+            51 => {
+                // SCR: v3.0, 1+4 bit bus, CMD23 support
+                (Resp::R1(st), DataPhase::Read(vec![0x02, 0x35, 0x80, 0x03, 0, 0, 0, 0]))
+            }
+            _ => return self.command(idx, arg, 512, 1).map_err(|_| ()),
+        })
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Host controller
+// ----------------------------------------------------------------------------
+
+pub struct Sdmmc {
+    pub index: u8,
+    regs: [u8; 0x300],
+    pub card: Option<Card>,
+    norm_int: u16,
+    err_int: u16,
+    /// PIO read buffer and position.
+    pio_read: Vec<u8>,
+    pio_read_pos: usize,
+    /// Pending PIO write: (part, addr, buffer, filled).
+    pio_write: Option<(usize, u64, Vec<u8>, usize)>,
+}
+
+impl Sdmmc {
+    pub fn new(index: u8) -> Sdmmc {
+        let mut s = Sdmmc {
+            index,
+            regs: [0; 0x300],
+            card: None,
+            norm_int: 0,
+            err_int: 0,
+            pio_read: Vec::new(),
+            pio_read_pos: 0,
+            pio_write: None,
+        };
+        s.reset_regs();
+        s
+    }
+
+    fn reset_regs(&mut self) {
+        self.regs[..0x100].fill(0);
+        // CAPABILITIES: 64-bit system bus, ADMA2, SDMA, high speed,
+        // 1.8/3.3V, 8-bit (eMMC); base clock 200 MHz; timeout clock.
+        let caps: u32 = 0x376c_c8b2;
+        let caps_hi: u32 = 0x0000_0077 | (1 << 13); // SDR50/SDR104/DDR50, tuning for SDR50
+        self.regs[CAPABILITIES as usize..CAPABILITIES as usize + 4].copy_from_slice(&caps.to_le_bytes());
+        self.regs[CAPABILITIES as usize + 4..CAPABILITIES as usize + 8].copy_from_slice(&caps_hi.to_le_bytes());
+        // Host controller spec v4.00, vendor version
+        self.regs[HOST_VERSION as usize] = 0x03;
+        self.regs[HOST_VERSION as usize + 1] = 0x05;
+        self.norm_int = 0;
+        self.err_int = 0;
+    }
+
+    pub fn attach(&mut self, card: Card) {
+        self.card = Some(card);
+    }
+
+    fn r8(&self, off: u32) -> u8 {
+        self.regs[off as usize]
+    }
+    fn r16(&self, off: u32) -> u16 {
+        u16::from_le_bytes([self.regs[off as usize], self.regs[off as usize + 1]])
+    }
+    fn r32(&self, off: u32) -> u32 {
+        u32::from_le_bytes(self.regs[off as usize..off as usize + 4].try_into().unwrap())
+    }
+    fn w32(&mut self, off: u32, v: u32) {
+        self.regs[off as usize..off as usize + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn present_state(&self) -> u32 {
+        let mut v = 0u32;
+        if self.card.is_some() {
+            v |= (1 << 16) | (1 << 17) | (1 << 18); // inserted, stable, CD pin
+        }
+        v |= 1 << 19; // not write protected
+        v |= 0xf << 20; // DAT[3:0] high
+        v |= 1 << 24; // CMD line high
+        if !self.pio_read.is_empty() && self.pio_read_pos < self.pio_read.len() {
+            v |= (1 << 11) | (1 << 9); // buffer read enable, read active
+        }
+        if self.pio_write.is_some() {
+            v |= (1 << 10) | (1 << 8); // buffer write enable, write active
+        }
+        v
+    }
+
+    fn set_response(&mut self, r: &Resp) {
+        let words: [u32; 4] = match *r {
+            Resp::None => [0; 4],
+            Resp::R1(v) | Resp::R1b(v) | Resp::R3(v) | Resp::R6(v) | Resp::R7(v) => [v, 0, 0, 0],
+            Resp::R2(w) => w,
+        };
+        for (i, w) in words.iter().enumerate() {
+            self.w32(RESPONSE + 4 * i as u32, *w);
+        }
+    }
+
+    fn blk_size(&self) -> usize {
+        match (self.r16(BLOCK_SIZE) & 0xfff) as usize {
+            0 => 512,
+            n => n,
+        }
+    }
+
+    fn do_command(&mut self, ctx: &mut Ctx) {
+        let cmd = self.r16(COMMAND);
+        let idx = (cmd >> 8) as u8 & 0x3f;
+        let arg = self.r32(ARGUMENT);
+        let tm = self.r16(TRANSFER_MODE);
+        let data_present = cmd & (1 << 5) != 0;
+        let blk_size = self.blk_size();
+        let blk_count = if tm & TM_MULTI != 0 {
+            if tm & TM_BLK_CNT_EN != 0 {
+                self.r16(BLOCK_COUNT) as usize
+            } else {
+                1
+            }
+        } else {
+            1
+        };
+
+        let host_ctrl2 = self.r16(HOST_CONTROL2);
+        let Some(card) = self.card.as_mut() else {
+            self.err_int |= ERR_CMD_TIMEOUT;
+            self.norm_int |= INT_ERROR;
+            return;
+        };
+        crate::trace!("SDMMC{}: CMD{} arg {:#010x} tm {:#x}", self.index, idx, arg, tm);
+        let result = card.command(idx, arg, blk_size, blk_count);
+        let (resp, data) = match result {
+            Ok(r) => r,
+            Err(()) => {
+                self.err_int |= ERR_CMD_TIMEOUT | ERR_CMD_INDEX;
+                self.norm_int |= INT_ERROR;
+                return;
+            }
+        };
+        self.set_response(&resp);
+        self.norm_int |= INT_CMD_COMPLETE;
+
+        // Tuning commands finish the tuning procedure in HOST_CONTROL2.
+        if (idx == 19 || idx == 21) && host_ctrl2 & HOST_CONTROL2_EXEC_TUNING != 0 {
+            let v = (host_ctrl2 & !HOST_CONTROL2_EXEC_TUNING) | HOST_CONTROL2_SAMPLING_CLK;
+            self.regs[HOST_CONTROL2 as usize..HOST_CONTROL2 as usize + 2].copy_from_slice(&v.to_le_bytes());
+            self.norm_int |= INT_BUF_READ_READY;
+            return;
+        }
+
+        if !data_present {
+            return;
+        }
+        let dma = tm & TM_DMA_EN != 0;
+        match data {
+            DataPhase::Read(buf) => {
+                if dma {
+                    self.dma_to_memory(ctx, &buf);
+                    self.finish_data(ctx, tm);
+                } else {
+                    self.pio_read = buf;
+                    self.pio_read_pos = 0;
+                    self.norm_int |= INT_BUF_READ_READY;
+                }
+            }
+            DataPhase::Write { part, addr, len } => {
+                if dma {
+                    let buf = self.dma_from_memory(ctx, len);
+                    if let Some(c) = self.card.as_mut() {
+                        if let Some(p) = c.parts.get_mut(part) {
+                            p.write_at(addr, &buf);
+                        }
+                    }
+                    self.finish_data(ctx, tm);
+                } else {
+                    self.pio_write = Some((part, addr, vec![0; len], 0));
+                    self.norm_int |= INT_BUF_WRITE_READY;
+                }
+            }
+            DataPhase::None => {}
+        }
+    }
+
+    fn finish_data(&mut self, _ctx: &mut Ctx, tm: u16) {
+        self.norm_int |= INT_XFER_COMPLETE;
+        if let Some(c) = self.card.as_mut() {
+            c.state = CardState::Tran;
+        }
+        if tm & (TM_AUTO_CMD12 | TM_AUTO_CMD23) == TM_AUTO_CMD12 {
+            // Auto CMD12 response goes to RESPONSE[3]
+            let st = self.card.as_ref().map(|c| c.status()).unwrap_or(0);
+            self.w32(RESPONSE + 12, st);
+        }
+    }
+
+    /// Host Control 1 bits 4:3 select the DMA engine: 0 SDMA, 2 ADMA2 (32-bit), 3 ADMA2 64-bit.
+    fn dma_mode(&self) -> u8 {
+        (self.r8(HOST_CONTROL) >> 3) & 3
+    }
+
+    fn adma_descriptors(&self, ctx: &mut Ctx) -> Vec<(u64, usize)> {
+        let mut out = Vec::new();
+        let is64 = self.dma_mode() == 3 || self.r16(HOST_CONTROL2) & (1 << 13) != 0;
+        let mut desc = self.r32(ADMA_ADDR) as u64 | ((self.r32(ADMA_ADDR + 4) as u64) << 32);
+        if !is64 {
+            desc &= 0xffff_ffff;
+        }
+        let desc_len = if self.r16(HOST_CONTROL2) & (1 << 12) != 0 && is64 { 16 } else if is64 { 12 } else { 8 };
+        for _ in 0..4096 {
+            let mut d = [0u8; 16];
+            ctx.mem.read_bytes(desc, &mut d[..desc_len]);
+            let attr = u16::from_le_bytes([d[0], d[1]]);
+            let len = u16::from_le_bytes([d[2], d[3]]) as usize;
+            let len = if len == 0 { 65536 } else { len };
+            let addr = if is64 {
+                u64::from_le_bytes(d[4..12].try_into().unwrap())
+            } else {
+                u32::from_le_bytes(d[4..8].try_into().unwrap()) as u64
+            };
+            let valid = attr & 1 != 0;
+            let end = attr & 2 != 0;
+            let act = (attr >> 4) & 3;
+            if !valid {
+                break;
+            }
+            match act {
+                2 => out.push((addr, len)), // TRAN
+                3 => {
+                    // LINK
+                    desc = addr;
+                    if end {
+                        break;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            if end {
+                break;
+            }
+            desc += desc_len as u64;
+        }
+        out
+    }
+
+    fn dma_to_memory(&mut self, ctx: &mut Ctx, data: &[u8]) {
+        if self.dma_mode() >= 2 {
+            let mut off = 0;
+            for (addr, len) in self.adma_descriptors(ctx) {
+                if off >= data.len() {
+                    break;
+                }
+                let n = len.min(data.len() - off);
+                ctx.mem.write_bytes(addr, &data[off..off + n]);
+                off += n;
+            }
+        } else {
+            let addr = self.r32(SDMA_ADDR) as u64;
+            ctx.mem.write_bytes(addr, data);
+            self.w32(SDMA_ADDR, (addr + data.len() as u64) as u32);
+        }
+    }
+
+    fn dma_from_memory(&mut self, ctx: &mut Ctx, len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        if self.dma_mode() >= 2 {
+            let mut off = 0;
+            for (addr, dlen) in self.adma_descriptors(ctx) {
+                if off >= len {
+                    break;
+                }
+                let n = dlen.min(len - off);
+                ctx.mem.read_bytes(addr, &mut buf[off..off + n]);
+                off += n;
+            }
+        } else {
+            let addr = self.r32(SDMA_ADDR) as u64;
+            ctx.mem.read_bytes(addr, &mut buf);
+            self.w32(SDMA_ADDR, (addr + len as u64) as u32);
+        }
+        buf
+    }
+
+    fn pio_read_word(&mut self, ctx: &mut Ctx) -> u32 {
+        let mut w = [0u8; 4];
+        for b in w.iter_mut() {
+            if self.pio_read_pos < self.pio_read.len() {
+                *b = self.pio_read[self.pio_read_pos];
+                self.pio_read_pos += 1;
+            }
+        }
+        if !self.pio_read.is_empty() && self.pio_read_pos >= self.pio_read.len() {
+            self.pio_read.clear();
+            self.pio_read_pos = 0;
+            let tm = self.r16(TRANSFER_MODE);
+            self.finish_data(ctx, tm);
+        }
+        u32::from_le_bytes(w)
+    }
+
+    fn pio_write_word(&mut self, v: u32, ctx: &mut Ctx) {
+        let mut done = false;
+        if let Some((_, _, buf, filled)) = self.pio_write.as_mut() {
+            for b in v.to_le_bytes() {
+                if *filled < buf.len() {
+                    buf[*filled] = b;
+                    *filled += 1;
+                }
+            }
+            done = *filled >= buf.len();
+        }
+        if done {
+            let (part, addr, buf, _) = self.pio_write.take().unwrap();
+            if let Some(c) = self.card.as_mut() {
+                if let Some(p) = c.parts.get_mut(part) {
+                    p.write_at(addr, &buf);
+                }
+            }
+            let tm = self.r16(TRANSFER_MODE);
+            self.finish_data(ctx, tm);
+        }
+    }
+
+    /// Byte-granular register write; returns after applying side effects.
+    fn write_bytes(&mut self, off: u32, data: &[u8], ctx: &mut Ctx) {
+        let end = off + data.len() as u32;
+        let touches = |reg: u32, len: u32| off < reg + len && end > reg;
+        // W1C interrupt status registers
+        if touches(NORMAL_INT_STATUS, 4) {
+            for (i, &b) in data.iter().enumerate() {
+                let o = off + i as u32;
+                match o {
+                    0x30 => self.norm_int &= !(b as u16),
+                    0x31 => self.norm_int &= !((b as u16) << 8),
+                    0x32 => self.err_int &= !(b as u16),
+                    0x33 => self.err_int &= !((b as u16) << 8),
+                    _ => self.regs[o as usize] = b,
+                }
+            }
+            if self.err_int == 0 {
+                self.norm_int &= !INT_ERROR;
+            }
+            return;
+        }
+        if off == BUFFER_DATA_PORT {
+            let mut w = [0u8; 4];
+            w[..data.len()].copy_from_slice(data);
+            self.pio_write_word(u32::from_le_bytes(w), ctx);
+            return;
+        }
+        for (i, &b) in data.iter().enumerate() {
+            let o = (off + i as u32) as usize;
+            if o < self.regs.len() {
+                self.regs[o] = b;
+            }
+        }
+        if touches(SOFTWARE_RESET, 1) {
+            let v = self.r8(SOFTWARE_RESET);
+            if v & 1 != 0 {
+                // full reset keeps the card but clears host state
+                let caps = self.regs[0x40..0x50].to_vec();
+                self.reset_regs();
+                self.regs[0x40..0x50].copy_from_slice(&caps);
+                self.pio_read.clear();
+                self.pio_write = None;
+            }
+            if v & 2 != 0 {
+                self.norm_int &= !INT_CMD_COMPLETE;
+            }
+            if v & 4 != 0 {
+                self.pio_read.clear();
+                self.pio_write = None;
+            }
+            self.regs[SOFTWARE_RESET as usize] = 0;
+        }
+        if touches(CLOCK_CONTROL, 2) {
+            // internal clock stable mirrors enable
+            let v = self.regs[CLOCK_CONTROL as usize];
+            self.regs[CLOCK_CONTROL as usize] = if v & 1 != 0 { v | 2 } else { v & !2 };
+        }
+        if touches(AUTO_CAL_CONFIG, 4) {
+            // START bit (31) self clears
+            self.regs[AUTO_CAL_CONFIG as usize + 3] &= !0x80;
+        }
+        if touches(HOST_CONTROL2, 2) && self.r16(HOST_CONTROL2) & HOST_CONTROL2_EXEC_TUNING != 0 {
+            // Tuning will be completed by the next CMD19/21.
+        }
+        // Writing the upper byte of COMMAND issues the command.
+        if off <= COMMAND + 1 && end > COMMAND + 1 {
+            self.do_command(ctx);
+        }
+    }
+
+    fn read_bytes(&mut self, off: u32, len: usize, ctx: &mut Ctx) -> u32 {
+        if off == BUFFER_DATA_PORT {
+            return self.pio_read_word(ctx);
+        }
+        let mut v = 0u32;
+        for i in 0..len {
+            let o = off + i as u32;
+            let b = match o {
+                0x24..=0x27 => self.present_state().to_le_bytes()[(o - 0x24) as usize],
+                0x30 => self.norm_int as u8,
+                0x31 => (self.norm_int >> 8) as u8,
+                0x32 => self.err_int as u8,
+                0x33 => (self.err_int >> 8) as u8,
+                // DLL calibration / auto-calibration never busy
+                o if (VENDOR_DLLCAL_STA..VENDOR_DLLCAL_STA + 4).contains(&o) => 0,
+                o if (AUTO_CAL_STATUS..AUTO_CAL_STATUS + 4).contains(&o) => 0,
+                o if (VENDOR_TUNING_STATUS0..VENDOR_TUNING_STATUS0 + 4).contains(&o) => 0xff,
+                o if (o as usize) < self.regs.len() => self.regs[o as usize],
+                _ => 0,
+            };
+            v |= (b as u32) << (8 * i);
+        }
+        v
+    }
+
+    pub fn interrupt_line(&self) -> bool {
+        let en = self.r16(NORMAL_INT_SIGNAL_EN);
+        self.norm_int & en != 0 || (self.err_int != 0 && self.r16(NORMAL_INT_SIGNAL_EN + 2) != 0)
+    }
+
+    /// Sized access entry points used by the bus (SDHCI has byte/word registers).
+    pub fn read_sized(&mut self, off: u32, size: usize, ctx: &mut Ctx) -> u32 {
+        self.read_bytes(off, size, ctx)
+    }
+
+    pub fn write_sized(&mut self, off: u32, size: usize, val: u32, ctx: &mut Ctx) {
+        let b = val.to_le_bytes();
+        self.write_bytes(off, &b[..size], ctx);
+    }
+}
+
+impl Mmio for Sdmmc {
+    fn read(&mut self, off: u32, ctx: &mut Ctx) -> u32 {
+        self.read_bytes(off, 4, ctx)
+    }
+
+    fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
+        self.write_bytes(off, &val.to_le_bytes(), ctx);
+    }
+
+    fn peek(&self, off: u32) -> u32 {
+        if (off as usize) + 4 <= self.regs.len() {
+            self.r32(off)
+        } else {
+            0
+        }
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "switch-lle"
+version = "0.1.0"
+edition = "2021"
+description = "Low-level (hardware) emulator for the Nintendo Switch / NVIDIA Tegra X1 (T210) SoC"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "switch_lle"
+path = "src/lib.rs"
+
+[[bin]]
+name = "switch-lle"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+debug = 1
+lto = "thin"
+codegen-units = 1
+
+[profile.test]
+opt-level = 2

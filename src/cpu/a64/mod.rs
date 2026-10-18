@@ -1,0 +1,618 @@
+//! ARMv8-A AArch64 interpreter modelling one Cortex-A57 core of the CCPLEX.
+//!
+//! Implemented architecture:
+//! * EL0..EL3, AArch64 only (AArch32 lower ELs are reported, not run),
+//! * synchronous exceptions, IRQ/FIQ routing via SCR_EL3 / HCR_EL2,
+//! * the VMSAv8-64 stage 1 MMU (4 KiB granule) with a software TLB,
+//! * the generic timer (EL1 physical / virtual, EL2, secure physical),
+//! * the base A64 integer ISA, the load/store ISA incl. exclusives, the
+//!   system instruction space, and the commonly used parts of AdvSIMD/FP
+//!   plus the AES/SHA/PMULL crypto extension.
+
+mod exec_branch;
+mod exec_dp;
+mod exec_ldst;
+mod exec_simd;
+mod exec_system;
+pub mod mmu;
+pub mod sysregs;
+
+use crate::bus::Bus;
+use std::collections::HashMap;
+
+pub use mmu::Tlb;
+
+/// Exception has been raised; abort the current instruction.
+#[derive(Debug, Clone, Copy)]
+pub struct Abort;
+pub type Exec = Result<(), Abort>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExcKind {
+    Sync,
+    Irq,
+    Fiq,
+    SError,
+}
+
+/// Exception classes (ESR_ELx.EC).
+pub mod ec {
+    pub const UNKNOWN: u32 = 0x00;
+    pub const WFX: u32 = 0x01;
+    pub const FP_ACCESS: u32 = 0x07;
+    pub const ILLEGAL_STATE: u32 = 0x0e;
+    pub const SVC64: u32 = 0x15;
+    pub const HVC64: u32 = 0x16;
+    pub const SMC64: u32 = 0x17;
+    pub const SYSREG: u32 = 0x18;
+    pub const IABT_LOWER: u32 = 0x20;
+    pub const IABT_SAME: u32 = 0x21;
+    pub const PC_ALIGN: u32 = 0x22;
+    pub const DABT_LOWER: u32 = 0x24;
+    pub const DABT_SAME: u32 = 0x25;
+    pub const SP_ALIGN: u32 = 0x26;
+    pub const BRK64: u32 = 0x3c;
+}
+
+/// Generic timer channel state (CTL + CVAL).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct TimerChan {
+    pub ctl: u64,
+    pub cval: u64,
+}
+
+impl TimerChan {
+    /// Condition met (ISTATUS) for the given counter value.
+    pub fn istatus(&self, count: u64) -> bool {
+        self.ctl & 1 != 0 && count >= self.cval
+    }
+    /// Interrupt output asserted.
+    pub fn asserted(&self, count: u64) -> bool {
+        self.istatus(count) && self.ctl & 2 == 0
+    }
+}
+
+pub struct Core {
+    pub id: usize,
+    pub x: [u64; 31],
+    pub sp_el: [u64; 4],
+    pub pc: u64,
+    // PSTATE
+    pub n: bool,
+    pub z: bool,
+    pub c: bool,
+    pub v: bool,
+    pub daif: u32, // bits 9:6 like the DAIF register
+    pub el: u8,
+    pub spsel: bool,
+    pub ss: bool,
+    pub il: bool,
+    // SIMD & FP
+    pub vreg: [u128; 32],
+    pub fpcr: u32,
+    pub fpsr: u32,
+    // Banked exception registers indexed by EL (index 0 unused for most).
+    pub elr: [u64; 4],
+    pub spsr: [u64; 4],
+    pub esr: [u64; 4],
+    pub far: [u64; 4],
+    pub vbar: [u64; 4],
+    pub sctlr: [u64; 4],
+    pub tcr: [u64; 4],
+    pub ttbr0: [u64; 4],
+    pub ttbr1_el1: u64,
+    pub mair: [u64; 4],
+    pub tpidr: [u64; 4],
+    pub tpidrro_el0: u64,
+    pub scr_el3: u64,
+    pub hcr_el2: u64,
+    pub cpacr_el1: u64,
+    pub cptr_el2: u64,
+    pub cptr_el3: u64,
+    pub par_el1: u64,
+    pub cntfrq: u64,
+    pub cntkctl_el1: u64,
+    pub cnthctl_el2: u64,
+    pub cntvoff_el2: u64,
+    pub cntp: TimerChan,
+    pub cntv: TimerChan,
+    pub cnthp: TimerChan,
+    pub cntps: TimerChan,
+    /// Remaining system registers that are only stored.
+    pub sysreg_store: HashMap<u32, u64>,
+    pub tlb: Tlb,
+    // Execution state
+    /// Core is powered/held in reset and does not execute.
+    pub halted: bool,
+    /// Waiting in WFI/WFE.
+    pub waiting: bool,
+    pub event_register: bool,
+    pub irq_line: bool,
+    pub fiq_line: bool,
+    pub instructions: u64,
+    pub trace: bool,
+    pub cur_pc: u64,
+    pub cur_instr: u32,
+    pub breakpoints: Vec<u64>,
+    pub hit_breakpoint: bool,
+    pub undef_count: u64,
+    /// Stop the machine on the first undefined instruction (debugging).
+    pub stop_on_undef: bool,
+    pub stopped: bool,
+    /// SEV / broadcast TLBI executed; the machine propagates these.
+    pub sev_request: bool,
+    pub tlbi_request: bool,
+    reported_sysregs: std::collections::HashSet<u32>,
+}
+
+impl Core {
+    pub fn new(id: usize) -> Core {
+        Core {
+            id,
+            x: [0; 31],
+            sp_el: [0; 4],
+            pc: 0,
+            n: false,
+            z: false,
+            c: false,
+            v: false,
+            daif: 0xf << 6,
+            el: 3,
+            spsel: true,
+            ss: false,
+            il: false,
+            vreg: [0; 32],
+            fpcr: 0,
+            fpsr: 0,
+            elr: [0; 4],
+            spsr: [0; 4],
+            esr: [0; 4],
+            far: [0; 4],
+            vbar: [0; 4],
+            sctlr: [0x30d0_0800, 0x30d0_0800, 0x30c5_0830, 0x30c5_0830],
+            tcr: [0; 4],
+            ttbr0: [0; 4],
+            ttbr1_el1: 0,
+            mair: [0; 4],
+            tpidr: [0; 4],
+            tpidrro_el0: 0,
+            scr_el3: 0,
+            hcr_el2: 0,
+            cpacr_el1: 0,
+            cptr_el2: 0,
+            cptr_el3: 0,
+            par_el1: 0,
+            cntfrq: 19_200_000,
+            cntkctl_el1: 0,
+            cnthctl_el2: 3,
+            cntvoff_el2: 0,
+            cntp: TimerChan::default(),
+            cntv: TimerChan::default(),
+            cnthp: TimerChan::default(),
+            cntps: TimerChan::default(),
+            sysreg_store: HashMap::new(),
+            tlb: Tlb::new(),
+            halted: true,
+            waiting: false,
+            event_register: false,
+            irq_line: false,
+            fiq_line: false,
+            instructions: 0,
+            trace: false,
+            cur_pc: 0,
+            cur_instr: 0,
+            breakpoints: Vec::new(),
+            hit_breakpoint: false,
+            undef_count: 0,
+            stop_on_undef: false,
+            stopped: false,
+            sev_request: false,
+            tlbi_request: false,
+            reported_sysregs: Default::default(),
+        }
+    }
+
+    /// Cold reset into EL3 at `pc` (AArch64 reset vector).
+    pub fn reset(&mut self, pc: u64) {
+        let id = self.id;
+        let bp = std::mem::take(&mut self.breakpoints);
+        let trace = self.trace;
+        let sou = self.stop_on_undef;
+        *self = Core::new(id);
+        self.breakpoints = bp;
+        self.trace = trace;
+        self.stop_on_undef = sou;
+        self.pc = pc;
+        self.halted = false;
+    }
+
+    // --- register access ------------------------------------------------
+
+    /// Xn where 31 = XZR.
+    #[inline]
+    pub fn xr(&self, n: u32) -> u64 {
+        if n == 31 {
+            0
+        } else {
+            self.x[n as usize]
+        }
+    }
+
+    #[inline]
+    pub fn set_xr(&mut self, n: u32, v: u64) {
+        if n != 31 {
+            self.x[n as usize] = v;
+        }
+    }
+
+    /// Wn/Xn write according to `sf`.
+    #[inline]
+    pub fn set_reg(&mut self, sf: bool, n: u32, v: u64) {
+        self.set_xr(n, if sf { v } else { v & 0xffff_ffff });
+    }
+
+    #[inline]
+    fn sp_index(&self) -> usize {
+        if self.spsel {
+            self.el as usize
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn sp(&self) -> u64 {
+        self.sp_el[self.sp_index()]
+    }
+
+    #[inline]
+    pub fn set_sp(&mut self, v: u64) {
+        let i = self.sp_index();
+        self.sp_el[i] = v;
+    }
+
+    /// Xn where 31 = SP.
+    #[inline]
+    pub fn xr_sp(&self, n: u32) -> u64 {
+        if n == 31 {
+            self.sp()
+        } else {
+            self.x[n as usize]
+        }
+    }
+
+    #[inline]
+    pub fn set_xr_sp(&mut self, n: u32, v: u64) {
+        if n == 31 {
+            self.set_sp(v)
+        } else {
+            self.x[n as usize] = v
+        }
+    }
+
+    pub fn nzcv(&self) -> u64 {
+        ((self.n as u64) << 31) | ((self.z as u64) << 30) | ((self.c as u64) << 29) | ((self.v as u64) << 28)
+    }
+
+    pub fn set_nzcv(&mut self, v: u64) {
+        self.n = v & (1 << 31) != 0;
+        self.z = v & (1 << 30) != 0;
+        self.c = v & (1 << 29) != 0;
+        self.v = v & (1 << 28) != 0;
+    }
+
+    /// PSTATE packed in SPSR format.
+    pub fn pstate_bits(&self) -> u64 {
+        self.nzcv()
+            | ((self.ss as u64) << 21)
+            | ((self.il as u64) << 20)
+            | self.daif as u64
+            | ((self.el as u64) << 2)
+            | self.spsel as u64
+    }
+
+    pub fn condition(&self, cond: u32) -> bool {
+        let r = match cond >> 1 {
+            0 => self.z,
+            1 => self.c,
+            2 => self.n,
+            3 => self.v,
+            4 => self.c && !self.z,
+            5 => self.n == self.v,
+            6 => self.n == self.v && !self.z,
+            _ => true,
+        };
+        if cond & 1 != 0 && cond != 0xf {
+            !r
+        } else {
+            r
+        }
+    }
+
+    // --- exceptions -------------------------------------------------------
+
+    /// Is EL2 implemented and enabled for the current security state?
+    pub fn el2_enabled(&self) -> bool {
+        self.scr_el3 & 1 != 0 // NS: Cortex-A57 has no secure EL2
+    }
+
+    /// Take an exception to `target` EL.
+    pub fn take_exception(&mut self, target: u8, kind: ExcKind, esr: u64, far: Option<u64>, ret: u64) {
+        let target = target.max(self.el).max(1);
+        let base = self.vbar[target as usize] & !0x7ff;
+        let mut off = if target == self.el {
+            if self.spsel {
+                0x200
+            } else {
+                0x000
+            }
+        } else {
+            0x400
+        };
+        off += match kind {
+            ExcKind::Sync => 0x000,
+            ExcKind::Irq => 0x080,
+            ExcKind::Fiq => 0x100,
+            ExcKind::SError => 0x180,
+        };
+        let t = target as usize;
+        self.spsr[t] = self.pstate_bits();
+        self.elr[t] = ret;
+        if kind == ExcKind::Sync {
+            self.esr[t] = esr;
+            if let Some(f) = far {
+                self.far[t] = f;
+            }
+        }
+        if self.trace || crate::log::enabled(crate::log::Level::Debug) {
+            crate::debug!(
+                "core{}: exception {:?} EL{} -> EL{} esr {:#x} elr {:#x} vector {:#x}",
+                self.id,
+                kind,
+                self.el,
+                target,
+                esr,
+                ret,
+                base + off
+            );
+        }
+        self.el = target;
+        self.spsel = true;
+        self.daif = 0xf << 6;
+        self.ss = false;
+        self.il = false;
+        self.pc = base + off;
+        self.waiting = false;
+    }
+
+    /// Synchronous exception to the default target for the current EL.
+    pub fn sync_exception(&mut self, ec: u32, iss: u32, far: Option<u64>, ret: u64) {
+        let target = self.default_sync_target();
+        let esr = ((ec as u64) << 26) | (1 << 25) | iss as u64;
+        self.take_exception(target, ExcKind::Sync, esr, far, ret);
+    }
+
+    pub fn default_sync_target(&self) -> u8 {
+        if self.el == 0 {
+            if self.el2_enabled() && self.hcr_el2 & (1 << 27) != 0 {
+                2 // HCR_EL2.TGE
+            } else {
+                1
+            }
+        } else {
+            self.el
+        }
+    }
+
+    pub fn undefined(&mut self) -> Abort {
+        self.undef_count += 1;
+        if self.undef_count <= 32 {
+            crate::warn!(
+                "core{}: undefined/unimplemented instruction {:#010x} at {:#x} (EL{})",
+                self.id,
+                self.cur_instr,
+                self.cur_pc,
+                self.el
+            );
+        }
+        if self.stop_on_undef {
+            self.stopped = true;
+        }
+        self.sync_exception(ec::UNKNOWN, 0, None, self.cur_pc);
+        Abort
+    }
+
+    /// Where an IRQ / FIQ would be routed, or None if masked.
+    fn interrupt_target(&self, fiq: bool) -> Option<u8> {
+        let scr_bit = if fiq { 1 << 2 } else { 1 << 1 };
+        let hcr_bit = if fiq { 1 << 3 } else { 1 << 4 };
+        let mask_bit = if fiq { 1 << 6 } else { 1 << 7 };
+        let target = if self.scr_el3 & scr_bit != 0 {
+            3
+        } else if self.el < 2 && self.el2_enabled() && self.hcr_el2 & hcr_bit != 0 {
+            2
+        } else {
+            1
+        };
+        if target < self.el {
+            return None;
+        }
+        // Exceptions to a higher EL are not masked by PSTATE (except at EL3
+        // routing to itself).
+        if target == self.el && self.daif & mask_bit != 0 {
+            return None;
+        }
+        Some(target)
+    }
+
+    fn check_interrupts(&mut self) -> bool {
+        if self.fiq_line {
+            if let Some(t) = self.interrupt_target(true) {
+                self.take_exception(t, ExcKind::Fiq, 0, None, self.pc);
+                return true;
+            }
+        }
+        if self.irq_line {
+            if let Some(t) = self.interrupt_target(false) {
+                self.take_exception(t, ExcKind::Irq, 0, None, self.pc);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether a pending interrupt would wake this core from WFI.
+    pub fn wakeup_pending(&self) -> bool {
+        // WFI wakes on any pending interrupt even if masked by PSTATE.
+        self.irq_line || self.fiq_line
+    }
+
+    pub fn eret(&mut self) -> Exec {
+        if self.el == 0 {
+            return Err(self.undefined());
+        }
+        let t = self.el as usize;
+        let spsr = self.spsr[t];
+        let ret = self.elr[t];
+        if spsr & (1 << 4) != 0 {
+            crate::error!(
+                "core{}: ERET to AArch32 (SPSR {:#x}, ELR {:#x}) is not supported",
+                self.id,
+                spsr,
+                ret
+            );
+            self.stopped = true;
+            return Err(Abort);
+        }
+        let new_el = ((spsr >> 2) & 3) as u8;
+        if new_el > self.el {
+            // Illegal return: stay, set IL
+            self.il = true;
+            self.pc = ret;
+            return Ok(());
+        }
+        self.set_nzcv(spsr);
+        self.daif = (spsr as u32) & (0xf << 6);
+        self.ss = spsr & (1 << 21) != 0;
+        self.il = spsr & (1 << 20) != 0;
+        self.el = new_el;
+        self.spsel = spsr & 1 != 0;
+        self.pc = ret;
+        Ok(())
+    }
+
+    // --- execution ----------------------------------------------------------
+
+    /// Execute up to `n` instructions; returns how many ran.
+    pub fn run(&mut self, bus: &mut Bus, n: u64) -> u64 {
+        let mut done = 0;
+        while done < n && !self.stopped {
+            if self.halted {
+                break;
+            }
+            if self.waiting {
+                if self.wakeup_pending() || self.event_register {
+                    self.waiting = false;
+                    self.event_register = false;
+                } else {
+                    break;
+                }
+            }
+            if (self.irq_line || self.fiq_line) && self.check_interrupts() {
+                continue;
+            }
+            if !self.breakpoints.is_empty() && self.breakpoints.contains(&self.pc) {
+                if !self.hit_breakpoint {
+                    self.hit_breakpoint = true;
+                    break;
+                }
+                self.hit_breakpoint = false;
+            }
+            self.step(bus);
+            done += 1;
+        }
+        self.instructions += done;
+        done
+    }
+
+    pub fn step(&mut self, bus: &mut Bus) {
+        let pc = self.pc;
+        self.cur_pc = pc;
+        if pc & 3 != 0 {
+            self.sync_exception(ec::PC_ALIGN, 0, Some(pc), pc);
+            return;
+        }
+        let Ok(instr) = self.fetch(bus, pc) else { return };
+        self.cur_instr = instr;
+        if self.trace {
+            crate::info!("core{} EL{} {:016x}: {:08x}", self.id, self.el, pc, instr);
+        }
+        self.pc = pc.wrapping_add(4);
+        let _ = self.execute(bus, instr);
+    }
+
+    fn execute(&mut self, bus: &mut Bus, i: u32) -> Exec {
+        let op0 = (i >> 25) & 0xf;
+        match op0 {
+            0b1000 | 0b1001 => self.exec_dp_imm(i),
+            0b1010 | 0b1011 => self.exec_branch_sys(bus, i),
+            0b0100 | 0b0110 | 0b1100 | 0b1110 => self.exec_ldst(bus, i),
+            0b0101 | 0b1101 => self.exec_dp_reg(i),
+            0b0111 | 0b1111 => self.exec_simd_fp(i),
+            _ => Err(self.undefined()),
+        }
+    }
+
+    /// Read a system counter value as seen by this core.
+    pub fn cntpct(bus: &Bus) -> u64 {
+        bus.clock.cntpct()
+    }
+
+    /// Recompute timer interrupt outputs: (phys NS, virt, hyp, secure phys).
+    pub fn timer_outputs(&self, count: u64) -> [bool; 4] {
+        let vcount = count.wrapping_sub(self.cntvoff_el2);
+        [
+            self.cntp.asserted(count),
+            self.cntv.asserted(vcount),
+            self.cnthp.asserted(count),
+            self.cntps.asserted(count),
+        ]
+    }
+
+    /// Earliest counter value at which an enabled, unmasked timer fires.
+    pub fn next_timer_deadline(&self) -> Option<u64> {
+        let mut best: Option<u64> = None;
+        let mut consider = |c: &TimerChan, off: u64| {
+            if c.ctl & 1 != 0 && c.ctl & 2 == 0 {
+                let t = c.cval.wrapping_add(off);
+                best = Some(best.map_or(t, |b| b.min(t)));
+            }
+        };
+        consider(&self.cntp, 0);
+        consider(&self.cntv, self.cntvoff_el2);
+        consider(&self.cnthp, 0);
+        consider(&self.cntps, 0);
+        best
+    }
+}
+
+// --- bit helpers used by the executors -----------------------------------
+
+#[inline]
+pub(crate) fn bits(i: u32, hi: u32, lo: u32) -> u32 {
+    (i >> lo) & ((1u32 << (hi - lo + 1)) - 1)
+}
+
+#[inline]
+pub(crate) fn bit(i: u32, n: u32) -> bool {
+    (i >> n) & 1 != 0
+}
+
+#[inline]
+pub(crate) fn sext(v: u64, width: u32) -> u64 {
+    let s = 64 - width;
+    (((v << s) as i64) >> s) as u64
+}
+
+#[cfg(test)]
+mod tests;

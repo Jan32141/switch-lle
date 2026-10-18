@@ -1,0 +1,19 @@
+//! switch-lle: a low-level emulator for the Nintendo Switch's Tegra X1 SoC.
+//!
+//! The emulator models the hardware – the BPMP (ARM7TDMI) boot processor,
+//! the four Cortex-A57 (AArch64) application cores and the SoC peripherals –
+//! and runs unmodified boot code on it: the BootROM, RCM payloads,
+//! package1/Exosphère/Horizon.
+
+#[macro_use]
+pub mod log;
+pub mod bus;
+pub mod cpu;
+pub mod crypto;
+pub mod loader;
+pub mod machine;
+pub mod memory;
+pub mod soc;
+
+#[cfg(test)]
+pub mod testutil;

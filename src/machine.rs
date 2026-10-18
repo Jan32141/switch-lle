@@ -1,0 +1,256 @@
+//! The whole console: BPMP + 4×Cortex-A57 + SoC, and the scheduler that
+//! interleaves them.
+//!
+//! Processors run round-robin in small time slices. One processor per slice
+//! (the BPMP if it is running, otherwise the first active CCPLEX core) is
+//! the "time master" and advances the global clock per instruction so that
+//! busy-wait loops on TIMERUS / CNTPCT see time move smoothly.
+
+use crate::bus::Bus;
+use crate::cpu::a64::Core;
+use crate::cpu::arm7::Arm7;
+use crate::soc::evp;
+use crate::soc::gic;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopReason {
+    InstructionLimit,
+    Reboot,
+    PowerOff,
+    /// Every processor is halted / waiting with no timer that could wake it.
+    Idle,
+    Breakpoint(String),
+    CoreStopped(usize),
+}
+
+pub struct Machine {
+    pub bus: Bus,
+    pub bpmp: Arm7,
+    pub cores: Vec<Core>,
+    pub slice: u64,
+    pub bpmp_started: bool,
+}
+
+impl Machine {
+    pub fn new(mariko: bool, dram_size: u64) -> Machine {
+        let mut bpmp = Arm7::new();
+        bpmp.halted = true;
+        let mut bus = Bus::new(mariko, dram_size);
+        bus.sig.ccplex_in_reset = [true; 4];
+        Machine { bus, bpmp, cores: (0..4).map(Core::new).collect(), slice: 256, bpmp_started: false }
+    }
+
+    /// Start the BPMP at `pc` in ARM state, SVC mode.
+    pub fn start_bpmp(&mut self, pc: u32) {
+        self.bpmp.reset(pc);
+        self.bpmp.halted = false;
+        self.bpmp_started = true;
+        self.bus.sig.bpmp_in_reset = false;
+        self.bus.sig.bpmp_halted = false;
+    }
+
+    /// Start a CCPLEX core directly (bypassing the BPMP) at EL3.
+    pub fn start_core(&mut self, core: usize, pc: u64) {
+        self.cores[core].reset(pc);
+        self.bus.sig.ccplex_in_reset[core] = false;
+    }
+
+    fn handle_signals(&mut self) {
+        // CCPLEX cores released from reset start at the AArch64 reset vector.
+        for c in 0..4 {
+            if std::mem::take(&mut self.bus.sig.ccplex_reset_released[c]) {
+                let mut pc = self.bus.dev.sysreg.aa64_reset_vector();
+                if pc == 0 {
+                    pc = self.bus.dev.evp.get(evp::CPU_RESET_VECTOR) as u64;
+                }
+                crate::info!("CCPLEX core {} starting at {:#x}", c, pc);
+                self.cores[c].reset(pc);
+            }
+            if self.bus.sig.ccplex_in_reset[c] && !self.cores[c].halted {
+                self.cores[c].halted = true;
+            }
+        }
+        if std::mem::take(&mut self.bus.sig.bpmp_reset_released) {
+            let pc = self.bus.dev.evp.get(evp::COP_RESET_VECTOR);
+            crate::info!("BPMP restarting at {:#x}", pc);
+            self.bpmp.reset(pc);
+            self.bpmp_started = true;
+        }
+        self.bpmp.halted = !self.bpmp_started || self.bus.sig.bpmp_in_reset || self.bus.sig.bpmp_halted;
+
+        // SEV / broadcast TLBI
+        let sev = self.cores.iter_mut().any(|c| std::mem::take(&mut c.sev_request));
+        if sev {
+            for c in self.cores.iter_mut() {
+                c.event_register = true;
+            }
+        }
+        let tlbi = self.cores.iter_mut().any(|c| std::mem::take(&mut c.tlbi_request));
+        if tlbi {
+            for c in self.cores.iter_mut() {
+                c.tlb.flush();
+            }
+        }
+    }
+
+    fn update_interrupts(&mut self) {
+        let count = self.bus.clock.cntpct();
+        for (i, core) in self.cores.iter().enumerate() {
+            let t = core.timer_outputs(count);
+            self.bus.dev.gic.set_ppi(i, gic::PPI_NS_PHYS_TIMER, t[0]);
+            self.bus.dev.gic.set_ppi(i, gic::PPI_VIRT_TIMER, t[1]);
+            self.bus.dev.gic.set_ppi(i, gic::PPI_HYP_TIMER, t[2]);
+            self.bus.dev.gic.set_ppi(i, gic::PPI_SEC_PHYS_TIMER, t[3]);
+        }
+        for (i, core) in self.cores.iter_mut().enumerate() {
+            let (irq, fiq) = self.bus.dev.gic.outputs(i);
+            core.irq_line = irq;
+            core.fiq_line = fiq;
+        }
+        let (irq, fiq) = self.bus.dev.ictlr.cop_outputs();
+        self.bus.sig.bpmp_irq = irq;
+        self.bus.sig.bpmp_fiq = fiq;
+    }
+
+    fn core_runnable(c: &Core) -> bool {
+        !c.halted && !c.stopped && (!c.waiting || c.wakeup_pending() || c.event_register)
+    }
+
+    /// Run one scheduling slice. Returns false if nothing could run.
+    pub fn run_slice(&mut self) -> bool {
+        self.handle_signals();
+        self.update_interrupts();
+        let start = self.bus.clock.ticks;
+        let mut ran_any = false;
+        let mut master_ticks = None;
+
+        if !self.bpmp.halted {
+            let n = self.run_bpmp_master();
+            master_ticks = Some(n);
+            ran_any |= n > 0;
+        }
+        for i in 0..self.cores.len() {
+            if !Self::core_runnable(&self.cores[i]) {
+                continue;
+            }
+            let n = if master_ticks.is_none() {
+                let n = self.run_core_master(i);
+                master_ticks = Some(n);
+                n
+            } else {
+                self.cores[i].run(&mut self.bus, self.slice)
+            };
+            ran_any |= n > 0;
+        }
+        // Keep time moving at one slice per round even if the master stopped early.
+        let target = start + self.slice;
+        if ran_any && self.bus.clock.ticks < target {
+            self.bus.clock.ticks = target;
+        }
+        ran_any
+    }
+
+    fn run_bpmp_master(&mut self) -> u64 {
+        let mut n = 0;
+        while n < self.slice && !self.bpmp.halted {
+            let k = self.bpmp.run(&mut self.bus, 1);
+            if k == 0 {
+                break;
+            }
+            n += k;
+            self.bus.clock.ticks += 1;
+            if self.bus.sig.bpmp_halted || self.bus.sig.bpmp_in_reset {
+                self.bpmp.halted = true;
+            }
+        }
+        n
+    }
+
+    fn run_core_master(&mut self, i: usize) -> u64 {
+        let mut n = 0;
+        while n < self.slice {
+            let k = self.cores[i].run(&mut self.bus, 16.min(self.slice - n));
+            if k == 0 {
+                break;
+            }
+            n += k;
+            self.bus.clock.ticks += k;
+        }
+        n
+    }
+
+    /// When everything waits, jump the clock forward to the next timer event.
+    fn fast_forward(&mut self) -> bool {
+        if !self.bpmp.halted {
+            return false;
+        }
+        let deadline = self
+            .cores
+            .iter()
+            .filter(|c| !c.halted && !c.stopped)
+            .filter_map(|c| c.next_timer_deadline())
+            .min();
+        match deadline {
+            Some(d) => {
+                let wait = self.bus.clock.ticks_until_cnt(d).max(1);
+                self.bus.clock.ticks += wait;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn run(&mut self, max_instructions: Option<u64>) -> StopReason {
+        loop {
+            if self.bus.sig.reboot_requested {
+                return StopReason::Reboot;
+            }
+            if self.bus.sig.poweroff_requested {
+                return StopReason::PowerOff;
+            }
+            if let Some(max) = max_instructions {
+                if self.total_instructions() >= max {
+                    return StopReason::InstructionLimit;
+                }
+            }
+            let ran = self.run_slice();
+            if self.bpmp.hit_breakpoint {
+                return StopReason::Breakpoint(format!("BPMP at {:#x}", self.bpmp.pc()));
+            }
+            for c in &self.cores {
+                if c.hit_breakpoint {
+                    return StopReason::Breakpoint(format!("core{} at {:#x}", c.id, c.pc));
+                }
+                if c.stopped {
+                    return StopReason::CoreStopped(c.id);
+                }
+            }
+            if !ran {
+                self.handle_signals();
+                self.update_interrupts();
+                let any_runnable = !self.bpmp.halted || self.cores.iter().any(Self::core_runnable);
+                if any_runnable {
+                    continue;
+                }
+                if !self.fast_forward() {
+                    return StopReason::Idle;
+                }
+            }
+        }
+    }
+
+    pub fn total_instructions(&self) -> u64 {
+        self.bpmp.instructions + self.cores.iter().map(|c| c.instructions).sum::<u64>()
+    }
+
+    /// All text written to a UART so far.
+    pub fn uart_output(&self, port: usize) -> String {
+        String::from_utf8_lossy(&self.bus.dev.uart[port].output).into_owned()
+    }
+
+    pub fn flush_uarts(&mut self) {
+        for u in self.bus.dev.uart.iter_mut() {
+            u.flush_line();
+        }
+    }
+}

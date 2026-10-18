@@ -1,0 +1,164 @@
+//! Tegra X1 (T210 / "Erista", with notes for T210B01 / "Mariko") peripheral
+//! models.
+//!
+//! Every device here is written from the publicly documented register
+//! interface (NVIDIA Tegra X1 TRM, switchbrew wiki, Linux/U-Boot mainline
+//! Tegra drivers) – no code from any existing emulator or firmware.
+
+pub mod apb_misc;
+pub mod car;
+pub mod display;
+pub mod evp;
+pub mod flow;
+pub mod fuse;
+pub mod gic;
+pub mod gpio;
+pub mod i2c;
+pub mod ictlr;
+pub mod map;
+pub mod mc;
+pub mod pmc;
+pub mod sdmmc;
+pub mod se;
+pub mod stub;
+pub mod sysctr;
+pub mod sysreg;
+pub mod timer;
+pub mod uart;
+
+use crate::memory::{Ram, SparseRam};
+
+/// Emulated time base. One "tick" is one instruction slot of the scheduler.
+#[derive(Clone, Debug)]
+pub struct Clock {
+    pub ticks: u64,
+    pub ticks_per_us: u64,
+}
+
+impl Clock {
+    pub fn us(&self) -> u64 {
+        self.ticks / self.ticks_per_us
+    }
+
+    /// ARM generic timer counter (CNTPCT): 19.2 MHz oscillator on the Switch.
+    pub fn cntpct(&self) -> u64 {
+        // ticks * 19.2 / ticks_per_us, done in integers
+        (self.ticks as u128 * 192 / (self.ticks_per_us as u128 * 10)) as u64
+    }
+
+    /// Number of ticks until CNTPCT reaches `target` (for WFI fast-forward).
+    pub fn ticks_until_cnt(&self, target: u64) -> u64 {
+        let target_ticks = (target as u128 * self.ticks_per_us as u128 * 10).div_ceil(192) as u64;
+        target_ticks.saturating_sub(self.ticks)
+    }
+}
+
+/// Requests from devices to the machine (CPU power/reset control, shutdown).
+#[derive(Default, Debug)]
+pub struct Signals {
+    /// Per-CCPLEX-core "held in reset" flag (from CAR).
+    pub ccplex_in_reset: [bool; 4],
+    /// Set by CAR when a core's reset was just released; the machine
+    /// consumes it and starts the core at the AArch64 reset vector.
+    pub ccplex_reset_released: [bool; 4],
+    /// BPMP (COP) held in reset by CAR.
+    pub bpmp_in_reset: bool,
+    pub bpmp_reset_released: bool,
+    /// BPMP halted by the flow controller (until an event / reset).
+    pub bpmp_halted: bool,
+    /// Flow controller halt requests for CCPLEX cores (CPUn_EVENTS).
+    pub ccplex_halted: [bool; 4],
+    /// Full system reboot / power off requested.
+    pub reboot_requested: bool,
+    pub poweroff_requested: bool,
+    /// Pending IRQ lines for the BPMP coming out of the legacy ICTLR.
+    pub bpmp_irq: bool,
+    pub bpmp_fiq: bool,
+}
+
+/// RAM-backed physical memory regions (everything that is not MMIO).
+pub struct PhysMem {
+    pub irom: Ram,
+    pub iram: Ram,
+    pub dram: SparseRam,
+    /// When the BootROM disables IROM access (SB_PIROM_START) reads return 0.
+    pub irom_enabled: bool,
+}
+
+impl PhysMem {
+    /// Copy from RAM into `out`. Returns false if the range is not RAM.
+    pub fn read_bytes(&self, addr: u64, out: &mut [u8]) -> bool {
+        let len = out.len() as u64;
+        if addr >= map::IRAM_BASE && addr + len <= map::IRAM_BASE + map::IRAM_SIZE {
+            let o = (addr - map::IRAM_BASE) as usize;
+            out.copy_from_slice(&self.iram.data[o..o + out.len()]);
+            true
+        } else if addr >= map::DRAM_BASE && addr + len <= map::DRAM_BASE + self.dram.size() {
+            self.dram.read_bytes(addr - map::DRAM_BASE, out);
+            true
+        } else if addr >= map::IROM_BASE && addr + len <= map::IROM_BASE + map::IROM_SIZE {
+            let o = (addr - map::IROM_BASE) as usize;
+            out.copy_from_slice(&self.irom.data[o..o + out.len()]);
+            true
+        } else {
+            crate::warn!("DMA read from non-RAM address {:#x} (+{:#x})", addr, len);
+            out.fill(0);
+            false
+        }
+    }
+
+    pub fn write_bytes(&mut self, addr: u64, data: &[u8]) -> bool {
+        let len = data.len() as u64;
+        if addr >= map::IRAM_BASE && addr + len <= map::IRAM_BASE + map::IRAM_SIZE {
+            let o = (addr - map::IRAM_BASE) as usize;
+            self.iram.data[o..o + data.len()].copy_from_slice(data);
+            true
+        } else if addr >= map::DRAM_BASE && addr + len <= map::DRAM_BASE + self.dram.size() {
+            self.dram.write_bytes(addr - map::DRAM_BASE, data);
+            true
+        } else {
+            crate::warn!("DMA write to non-RAM address {:#x} (+{:#x})", addr, len);
+            false
+        }
+    }
+}
+
+/// Everything a device may touch besides its own registers.
+pub struct Ctx<'a> {
+    pub mem: &'a mut PhysMem,
+    pub clock: &'a Clock,
+    pub sig: &'a mut Signals,
+    /// Which processor issued the access: 0..3 = CCPLEX cores, 4 = BPMP,
+    /// 5 = a DMA engine.
+    pub cpu: usize,
+}
+
+pub const REQ_BPMP: usize = 4;
+pub const REQ_DMA: usize = 5;
+
+/// Word-oriented MMIO device. Sub-word accesses are synthesised by the bus
+/// (reads extract, writes merge with `peek`).
+pub trait Mmio {
+    fn read(&mut self, off: u32, ctx: &mut Ctx) -> u32;
+    fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx);
+    /// Side-effect free read used for read-modify-write of narrow stores.
+    fn peek(&self, _off: u32) -> u32 {
+        0
+    }
+}
+
+/// Simple sparse register storage used by many devices.
+#[derive(Default, Clone)]
+pub struct RegFile {
+    regs: std::collections::HashMap<u32, u32>,
+}
+
+impl RegFile {
+    pub fn get(&self, off: u32) -> u32 {
+        self.regs.get(&(off & !3)).copied().unwrap_or(0)
+    }
+
+    pub fn set(&mut self, off: u32, v: u32) {
+        self.regs.insert(off & !3, v);
+    }
+}

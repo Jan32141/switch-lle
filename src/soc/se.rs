@@ -1,0 +1,587 @@
+//! Security Engine (SE) at 0x70012000 (and SE2 at 0x70412000 on T210B01).
+//!
+//! Implements the operations boot firmware relies on, with data moved by
+//! the engine's linked-list DMA:
+//! * AES-128/192/256 in ECB/CBC/CTR (and CBC-MAC into the hash registers,
+//!   the building block of CMAC), driven by the generic CRYPTO_CONFIG
+//!   datapath fields rather than by a fixed set of modes,
+//! * decrypting directly into a key slot (key derivation, "KEYTABLE" dst),
+//! * SHA-1/224/256 with multi-part continuation through HASH_RESULT,
+//! * RSA modular exponentiation (up to 2048-bit) from two RSA key slots,
+//! * the RNG (deterministic, seeded).
+//!
+//! Register layout (offsets from the SE base):
+//!   0x008 OPERATION (1 = START)       0x010 INT_STATUS (bit 4 OP_DONE, w1c)
+//!   0x014 CONFIG: [31:24] ENC_MODE [23:16] DEC_MODE [15:12] ENC_ALG
+//!                 [11:8] DEC_ALG [4:2] DST
+//!   0x018 IN_LL_ADDR  0x024 OUT_LL_ADDR   0x030.. HASH_RESULT[16]
+//!   0x200 SHA_CONFIG (bit 0 HW_INIT_HASH) 0x204 SHA_MSG_LENGTH[4]
+//!   0x214 SHA_MSG_LEFT[4]
+//!   0x304 CRYPTO_CONFIG: [27:24] KEY_INDEX [18:11] CTR_CNTN [8] CORE_SEL
+//!         [7] IV_SELECT [6:5] VCTRAM_SEL [4:3] INPUT_SEL [2:1] XOR_POS [0] HASH
+//!   0x308 CRYPTO_LINEAR_CTR[4]  0x318 CRYPTO_LAST_BLOCK
+//!   0x31C CRYPTO_KEYTABLE_ADDR ([7:4] slot, [3:0] word: 0-7 key,
+//!         8-11 original IV, 12-15 updated IV)  0x320 CRYPTO_KEYTABLE_DATA
+//!   0x330 CRYPTO_KEYTABLE_DST ([11:8] slot, [1:0] quad)
+//!   0x400 RSA_CONFIG ([24] slot) 0x404 RSA_KEY_SIZE 0x408 RSA_EXP_SIZE
+//!   0x420 RSA_KEYTABLE_ADDR ([7] slot, [6] 1 = modulus, [5:0] word)
+//!   0x424 RSA_KEYTABLE_DATA     0x428.. RSA_OUTPUT[64]
+//!   0x800 STATUS (0 = idle)     0x804 ERR_STATUS
+
+use super::{Ctx, Mmio, RegFile};
+use crate::crypto::aes::Aes;
+use crate::crypto::bignum;
+use crate::crypto::sha::{Sha, ShaKind};
+
+const OPERATION: u32 = 0x008;
+const INT_STATUS: u32 = 0x010;
+const CONFIG: u32 = 0x014;
+const IN_LL_ADDR: u32 = 0x018;
+const OUT_LL_ADDR: u32 = 0x024;
+const HASH_RESULT: u32 = 0x030;
+const SHA_CONFIG: u32 = 0x200;
+const SHA_MSG_LENGTH: u32 = 0x204;
+const SHA_MSG_LEFT: u32 = 0x214;
+const CRYPTO_CONFIG: u32 = 0x304;
+const CRYPTO_LINEAR_CTR: u32 = 0x308;
+const CRYPTO_LAST_BLOCK: u32 = 0x318;
+const CRYPTO_KEYTABLE_ADDR: u32 = 0x31c;
+const CRYPTO_KEYTABLE_DATA: u32 = 0x320;
+const CRYPTO_KEYTABLE_DST: u32 = 0x330;
+const RSA_CONFIG: u32 = 0x400;
+const RSA_KEY_SIZE: u32 = 0x404;
+const RSA_EXP_SIZE: u32 = 0x408;
+const RSA_KEYTABLE_ADDR: u32 = 0x420;
+const RSA_KEYTABLE_DATA: u32 = 0x424;
+const RSA_OUTPUT: u32 = 0x428;
+const STATUS: u32 = 0x800;
+const ERR_STATUS: u32 = 0x804;
+
+const INT_OP_DONE: u32 = 1 << 4;
+
+const ALG_NOP: u32 = 0;
+const ALG_AES: u32 = 1;
+const ALG_RNG: u32 = 2;
+const ALG_SHA: u32 = 3;
+const ALG_RSA: u32 = 4;
+
+const DST_MEMORY: u32 = 0;
+const DST_HASHREG: u32 = 1;
+const DST_KEYTAB: u32 = 2;
+const DST_RSAREG: u32 = 4;
+
+const INPUT_MEMORY: u32 = 0;
+const INPUT_RANDOM: u32 = 1;
+const INPUT_AESOUT: u32 = 2;
+const INPUT_LINEAR_CTR: u32 = 3;
+const XOR_TOP: u32 = 2;
+const XOR_BOTTOM: u32 = 3;
+const VCTRAM_AESOUT: u32 = 2;
+const VCTRAM_PREVAHB: u32 = 3;
+
+#[derive(Clone, Copy)]
+pub struct KeySlot {
+    /// 16 words: 0-7 key, 8-11 original IV, 12-15 updated IV.
+    pub words: [u32; 16],
+}
+
+impl KeySlot {
+    fn bytes(&self, first_word: usize, n_words: usize) -> Vec<u8> {
+        self.words[first_word..first_word + n_words].iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn set_bytes(&mut self, first_word: usize, data: &[u8]) {
+        for (i, c) in data.chunks(4).enumerate() {
+            self.words[first_word + i] = u32::from_le_bytes(c.try_into().unwrap());
+        }
+    }
+}
+
+pub struct SecurityEngine {
+    pub name: &'static str,
+    regs: RegFile,
+    pub keyslots: [KeySlot; 16],
+    /// RSA key slots: [slot][0 = exponent, 1 = modulus][word]
+    pub rsa_keys: [[[u32; 64]; 2]; 2],
+    hash_result: [u32; 16],
+    rsa_output: [u32; 64],
+    int_status: u32,
+    rng_state: u64,
+    pub ops: u64,
+}
+
+impl SecurityEngine {
+    pub fn new(name: &'static str) -> SecurityEngine {
+        SecurityEngine {
+            name,
+            regs: RegFile::default(),
+            keyslots: [KeySlot { words: [0; 16] }; 16],
+            rsa_keys: [[[0; 64]; 2]; 2],
+            hash_result: [0; 16],
+            rsa_output: [0; 64],
+            int_status: 0,
+            rng_state: 0x5eed_1234_abcd_ef01,
+            ops: 0,
+        }
+    }
+
+    /// Install a raw AES key into a slot (as earlier boot stages would).
+    pub fn set_aes_key(&mut self, slot: usize, key: &[u8]) {
+        self.keyslots[slot].words[..8].fill(0);
+        self.keyslots[slot].set_bytes(0, key);
+    }
+
+    pub fn aes_key(&self, slot: usize, len: usize) -> Vec<u8> {
+        self.keyslots[slot].bytes(0, len / 4)
+    }
+
+    fn next_random(&mut self) -> u8 {
+        // xorshift64*
+        let mut x = self.rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8
+    }
+
+    /// Gather the buffer described by an SE linked list.
+    fn read_ll(ctx: &mut Ctx, ll_addr: u32) -> Vec<(u32, u32)> {
+        if ll_addr == 0 {
+            return Vec::new();
+        }
+        let mut hdr = [0u8; 4];
+        ctx.mem.read_bytes(ll_addr as u64, &mut hdr);
+        let n = u32::from_le_bytes(hdr) as usize + 1;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n.min(64) {
+            let mut e = [0u8; 8];
+            ctx.mem.read_bytes(ll_addr as u64 + 4 + 8 * i as u64, &mut e);
+            out.push((u32::from_le_bytes(e[0..4].try_into().unwrap()), u32::from_le_bytes(e[4..8].try_into().unwrap())));
+        }
+        out
+    }
+
+    fn gather_input(&self, ctx: &mut Ctx) -> Vec<u8> {
+        let mut data = Vec::new();
+        for (addr, size) in Self::read_ll(ctx, self.regs.get(IN_LL_ADDR)) {
+            let start = data.len();
+            data.resize(start + size as usize, 0);
+            ctx.mem.read_bytes(addr as u64, &mut data[start..]);
+        }
+        data
+    }
+
+    fn scatter_output(&self, ctx: &mut Ctx, data: &[u8]) {
+        let mut off = 0usize;
+        for (addr, size) in Self::read_ll(ctx, self.regs.get(OUT_LL_ADDR)) {
+            if off >= data.len() {
+                break;
+            }
+            let n = (size as usize).min(data.len() - off);
+            ctx.mem.write_bytes(addr as u64, &data[off..off + n]);
+            off += n;
+        }
+    }
+
+    fn start(&mut self, ctx: &mut Ctx) {
+        self.ops += 1;
+        let config = self.regs.get(CONFIG);
+        let enc_alg = (config >> 12) & 0xf;
+        let dec_alg = (config >> 8) & 0xf;
+        let dst = (config >> 2) & 7;
+        match (enc_alg, dec_alg) {
+            (ALG_AES, _) | (ALG_NOP, ALG_AES) => self.op_aes(ctx, enc_alg == ALG_AES, config, dst),
+            (ALG_SHA, _) => self.op_sha(ctx, config),
+            (ALG_RSA, _) => self.op_rsa(ctx, dst),
+            (ALG_RNG, _) => self.op_rng(ctx, dst),
+            _ => crate::warn!("{}: unsupported CONFIG {:#010x}", self.name, config),
+        }
+        self.int_status |= INT_OP_DONE;
+    }
+
+    fn op_aes(&mut self, ctx: &mut Ctx, encrypt_alg: bool, config: u32, dst: u32) {
+        let crypto = self.regs.get(CRYPTO_CONFIG);
+        let slot = ((crypto >> 24) & 0xf) as usize;
+        let mode = if encrypt_alg { config >> 24 } else { (config >> 16) & 0xff };
+        let key_words = match mode {
+            0 => 4,
+            1 => 6,
+            _ => 8,
+        };
+        let key = self.keyslots[slot].bytes(0, key_words);
+        let aes = Aes::new(&key);
+        let core_encrypt = crypto & (1 << 8) != 0;
+        let iv_updated = crypto & (1 << 7) != 0;
+        let vctram_sel = (crypto >> 5) & 3;
+        let input_sel = (crypto >> 3) & 3;
+        let xor_pos = (crypto >> 1) & 3;
+        let ctr_step = ((crypto >> 11) & 0xff).max(1) as u128;
+        let blocks = self.regs.get(CRYPTO_LAST_BLOCK) as usize + 1;
+
+        let input = if input_sel == INPUT_MEMORY || input_sel == INPUT_LINEAR_CTR {
+            self.gather_input(ctx)
+        } else {
+            Vec::new()
+        };
+        let mut vctram: [u8; 16] =
+            self.keyslots[slot].bytes(if iv_updated { 12 } else { 8 }, 4).try_into().unwrap();
+        let mut ctr = [0u8; 16];
+        for i in 0..4 {
+            ctr[4 * i..4 * i + 4].copy_from_slice(&self.regs.get(CRYPTO_LINEAR_CTR + 4 * i as u32).to_le_bytes());
+        }
+        let mut prev_out = [0u8; 16];
+        let mut out = Vec::with_capacity(blocks * 16);
+        for b in 0..blocks {
+            let mut mem_block = [0u8; 16];
+            let s = b * 16;
+            if s < input.len() {
+                let n = (input.len() - s).min(16);
+                mem_block[..n].copy_from_slice(&input[s..s + n]);
+            }
+            let mut blk = match input_sel {
+                INPUT_LINEAR_CTR => ctr,
+                INPUT_AESOUT => prev_out,
+                INPUT_RANDOM => std::array::from_fn(|_| self.next_random()),
+                _ => mem_block,
+            };
+            if xor_pos == XOR_TOP {
+                for i in 0..16 {
+                    blk[i] ^= vctram[i];
+                }
+            }
+            if core_encrypt {
+                aes.encrypt_block(&mut blk);
+            } else {
+                aes.decrypt_block(&mut blk);
+            }
+            if xor_pos == XOR_BOTTOM {
+                let x = if input_sel == INPUT_LINEAR_CTR { mem_block } else { vctram };
+                for i in 0..16 {
+                    blk[i] ^= x[i];
+                }
+            }
+            match vctram_sel {
+                VCTRAM_AESOUT => vctram = blk,
+                VCTRAM_PREVAHB => vctram = mem_block,
+                _ => {}
+            }
+            if input_sel == INPUT_LINEAR_CTR {
+                ctr = (u128::from_be_bytes(ctr).wrapping_add(ctr_step)).to_be_bytes();
+            }
+            prev_out = blk;
+            out.extend_from_slice(&blk);
+        }
+        // Chaining value and counter are left in the hardware for the next op.
+        self.keyslots[slot].set_bytes(12, &vctram);
+        for i in 0..4 {
+            self.regs.set(CRYPTO_LINEAR_CTR + 4 * i as u32, u32::from_le_bytes(ctr[4 * i..4 * i + 4].try_into().unwrap()));
+        }
+        match dst {
+            DST_MEMORY => self.scatter_output(ctx, &out),
+            DST_HASHREG => {
+                let last = &out[out.len() - 16..];
+                for i in 0..4 {
+                    self.hash_result[i] = u32::from_le_bytes(last[4 * i..4 * i + 4].try_into().unwrap());
+                }
+            }
+            DST_KEYTAB => {
+                let d = self.regs.get(CRYPTO_KEYTABLE_DST);
+                let dslot = ((d >> 8) & 0xf) as usize;
+                let quad = (d & 3) as usize;
+                self.keyslots[dslot].set_bytes(quad * 4, &out[..16]);
+                crate::debug!("{}: derived key into slot {} quad {}", self.name, dslot, quad);
+            }
+            _ => crate::warn!("{}: AES with unsupported destination {}", self.name, dst),
+        }
+        crate::trace!(
+            "{}: AES {} slot {} blocks {} crypto {:#x}",
+            self.name,
+            if core_encrypt { "enc" } else { "dec" },
+            slot,
+            blocks,
+            crypto
+        );
+    }
+
+    fn op_sha(&mut self, ctx: &mut Ctx, config: u32) {
+        let kind = match config >> 24 {
+            0 => ShaKind::Sha1,
+            4 => ShaKind::Sha224,
+            5 => ShaKind::Sha256,
+            m => {
+                crate::warn!("{}: SHA mode {} (SHA-384/512) not implemented", self.name, m);
+                return;
+            }
+        };
+        let data = self.gather_input(ctx);
+        let total_bits = self.regs.get(SHA_MSG_LENGTH) as u64 | ((self.regs.get(SHA_MSG_LENGTH + 4) as u64) << 32);
+        let left_bits = self.regs.get(SHA_MSG_LEFT) as u64 | ((self.regs.get(SHA_MSG_LEFT + 4) as u64) << 32);
+        let init = self.regs.get(SHA_CONFIG) & 1 != 0;
+        let mut h = if init {
+            Sha::new(kind)
+        } else {
+            let mut st = [0u32; 8];
+            st.copy_from_slice(&self.hash_result[..8]);
+            // Bytes already hashed = total - left (both in bits).
+            let done = total_bits.saturating_sub(left_bits) / 8;
+            Sha::with_state(kind, st, done)
+        };
+        let chunk_bits = data.len() as u64 * 8;
+        if left_bits <= chunk_bits {
+            let digest_len = total_bits / 8;
+            h.update(&data[..(left_bits / 8) as usize]);
+            let digest = h.finish_with_len(Some(digest_len));
+            self.hash_result = [0; 16];
+            for (i, c) in digest.chunks(4).enumerate() {
+                let mut w = [0u8; 4];
+                w[..c.len()].copy_from_slice(c);
+                self.hash_result[i] = u32::from_be_bytes(w);
+            }
+        } else {
+            h.update(&data);
+            self.hash_result[..8].copy_from_slice(&h.state);
+            let left = left_bits - chunk_bits;
+            self.regs.set(SHA_MSG_LEFT, left as u32);
+            self.regs.set(SHA_MSG_LEFT + 4, (left >> 32) as u32);
+        }
+    }
+
+    fn op_rsa(&mut self, ctx: &mut Ctx, dst: u32) {
+        let slot = ((self.regs.get(RSA_CONFIG) >> 24) & 1) as usize;
+        let mod_words = ((self.regs.get(RSA_KEY_SIZE) as usize & 3) + 1) * 16;
+        let exp_words = (self.regs.get(RSA_EXP_SIZE) as usize).clamp(1, 64);
+        let input = self.gather_input(ctx);
+        let mut limbs = bignum::from_le_bytes(&input[..input.len().min(mod_words * 4)]);
+        limbs.resize(mod_words, 0);
+        let exp = &self.rsa_keys[slot][0][..exp_words];
+        let modulus = &self.rsa_keys[slot][1][..mod_words];
+        let mut r = bignum::modpow(&limbs, exp, modulus);
+        r.resize(64, 0);
+        crate::debug!("{}: RSA-{} exp-mod with slot {}", self.name, mod_words * 32, slot);
+        match dst {
+            DST_RSAREG => self.rsa_output.copy_from_slice(&r[..64]),
+            _ => {
+                let bytes = bignum::to_le_bytes(&r, mod_words * 4);
+                self.scatter_output(ctx, &bytes);
+            }
+        }
+    }
+
+    fn op_rng(&mut self, ctx: &mut Ctx, dst: u32) {
+        let blocks = self.regs.get(CRYPTO_LAST_BLOCK) as usize + 1;
+        let data: Vec<u8> = (0..blocks * 16).map(|_| self.next_random()).collect();
+        match dst {
+            DST_MEMORY => self.scatter_output(ctx, &data),
+            DST_KEYTAB => {
+                let d = self.regs.get(CRYPTO_KEYTABLE_DST);
+                let dslot = ((d >> 8) & 0xf) as usize;
+                self.keyslots[dslot].set_bytes((d & 3) as usize * 4, &data[..16]);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Mmio for SecurityEngine {
+    fn read(&mut self, off: u32, _ctx: &mut Ctx) -> u32 {
+        self.peek(off)
+    }
+
+    fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
+        match off {
+            OPERATION => {
+                if matches!(val, 1 | 2 | 4) {
+                    self.start(ctx);
+                } else if val == 3 {
+                    crate::warn!("{}: context save not implemented", self.name);
+                    self.int_status |= INT_OP_DONE;
+                }
+            }
+            INT_STATUS => self.int_status &= !val,
+            HASH_RESULT..=0x06c => self.hash_result[((off - HASH_RESULT) / 4) as usize] = val,
+            CRYPTO_KEYTABLE_DATA => {
+                let a = self.regs.get(CRYPTO_KEYTABLE_ADDR);
+                self.keyslots[((a >> 4) & 0xf) as usize].words[(a & 0xf) as usize] = val;
+            }
+            RSA_KEYTABLE_DATA => {
+                let a = self.regs.get(RSA_KEYTABLE_ADDR);
+                let slot = ((a >> 7) & 1) as usize;
+                let which = ((a >> 6) & 1) as usize;
+                self.rsa_keys[slot][which][(a & 0x3f) as usize] = val;
+                // The address auto-increments on the real hardware.
+                self.regs.set(RSA_KEYTABLE_ADDR, (a & !0x3f) | ((a + 1) & 0x3f));
+            }
+            _ => self.regs.set(off, val),
+        }
+    }
+
+    fn peek(&self, off: u32) -> u32 {
+        match off {
+            INT_STATUS => self.int_status,
+            HASH_RESULT..=0x06c => self.hash_result[((off - HASH_RESULT) / 4) as usize],
+            CRYPTO_KEYTABLE_DATA => {
+                let a = self.regs.get(CRYPTO_KEYTABLE_ADDR);
+                self.keyslots[((a >> 4) & 0xf) as usize].words[(a & 0xf) as usize]
+            }
+            RSA_OUTPUT..=0x524 => self.rsa_output[((off - RSA_OUTPUT) / 4) as usize],
+            STATUS | ERR_STATUS => 0,
+            _ => self.regs.get(off),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{Ram, SparseRam};
+    use crate::soc::{Clock, PhysMem, Signals};
+
+    struct Env {
+        mem: PhysMem,
+        clock: Clock,
+        sig: Signals,
+    }
+
+    impl Env {
+        fn new() -> Env {
+            Env {
+                mem: PhysMem {
+                    irom: Ram::new(0x100),
+                    iram: Ram::new(0x40000),
+                    dram: SparseRam::new(0x100000),
+                    irom_enabled: true,
+                },
+                clock: Clock { ticks: 0, ticks_per_us: 1 },
+                sig: Signals::default(),
+            }
+        }
+        fn ctx(&mut self) -> Ctx<'_> {
+            Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu: 4 }
+        }
+    }
+
+    const IN_LL: u64 = 0x4000_0000;
+    const OUT_LL: u64 = 0x4000_0100;
+    const IN_BUF: u64 = 0x4000_1000;
+    const OUT_BUF: u64 = 0x4000_2000;
+
+    fn setup_ll(env: &mut Env, se: &mut SecurityEngine, in_len: u32, out_len: u32) {
+        let mut ll = vec![];
+        ll.extend_from_slice(&0u32.to_le_bytes());
+        ll.extend_from_slice(&(IN_BUF as u32).to_le_bytes());
+        ll.extend_from_slice(&in_len.to_le_bytes());
+        env.mem.write_bytes(IN_LL, &ll);
+        let mut ll = vec![];
+        ll.extend_from_slice(&0u32.to_le_bytes());
+        ll.extend_from_slice(&(OUT_BUF as u32).to_le_bytes());
+        ll.extend_from_slice(&out_len.to_le_bytes());
+        env.mem.write_bytes(OUT_LL, &ll);
+        let mut c = env.ctx();
+        se.write(IN_LL_ADDR, IN_LL as u32, &mut c);
+        se.write(OUT_LL_ADDR, OUT_LL as u32, &mut c);
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn sha256_via_registers() {
+        let mut env = Env::new();
+        let mut se = SecurityEngine::new("SE");
+        env.mem.write_bytes(IN_BUF, b"abc");
+        setup_ll(&mut env, &mut se, 3, 0);
+        let mut c = env.ctx();
+        se.write(CONFIG, (5 << 24) | (ALG_SHA << 12) | (DST_HASHREG << 2), &mut c);
+        se.write(SHA_CONFIG, 1, &mut c);
+        se.write(SHA_MSG_LENGTH, 24, &mut c);
+        se.write(SHA_MSG_LEFT, 24, &mut c);
+        se.write(OPERATION, 1, &mut c);
+        assert_eq!(se.read(INT_STATUS, &mut c) & INT_OP_DONE, INT_OP_DONE);
+        let mut digest = vec![];
+        for i in 0..8 {
+            digest.extend_from_slice(&se.read(HASH_RESULT + 4 * i, &mut c).to_be_bytes());
+        }
+        assert_eq!(digest, hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    }
+
+    #[test]
+    fn aes_ecb_cbc_ctr() {
+        // NIST SP 800-38A F.1.1 / F.2.1 / F.5.1 (AES-128)
+        let key = hex("2b7e151628aed2a6abf7158809cf4f3c");
+        let pt = hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51");
+        let mut env = Env::new();
+        let mut se = SecurityEngine::new("SE");
+        // load key into slot 3 through the key table registers
+        {
+            let mut c = env.ctx();
+            for i in 0..4 {
+                se.write(CRYPTO_KEYTABLE_ADDR, (3 << 4) | i, &mut c);
+                se.write(CRYPTO_KEYTABLE_DATA, u32::from_le_bytes(key[4 * i as usize..4 * i as usize + 4].try_into().unwrap()), &mut c);
+            }
+        }
+        env.mem.write_bytes(IN_BUF, &pt);
+        setup_ll(&mut env, &mut se, 32, 32);
+        let run = |se: &mut SecurityEngine, env: &mut Env, config: u32, crypto: u32| -> Vec<u8> {
+            let mut c = env.ctx();
+            se.write(CONFIG, config, &mut c);
+            se.write(CRYPTO_CONFIG, crypto, &mut c);
+            se.write(CRYPTO_LAST_BLOCK, 1, &mut c);
+            se.write(OPERATION, 1, &mut c);
+            let mut out = vec![0u8; 32];
+            env.mem.read_bytes(OUT_BUF, &mut out);
+            out
+        };
+        let ecb = run(&mut se, &mut env, ALG_AES << 12, (3 << 24) | 0x100);
+        assert_eq!(ecb, hex("3ad77bb40d7a3660a89ecaf32466ef97f5d3d58503b9699de785895a96fdbaaf"));
+
+        // CBC encrypt, IV 000102..0f
+        let iv = hex("000102030405060708090a0b0c0d0e0f");
+        {
+            let mut c = env.ctx();
+            for i in 0..4u32 {
+                se.write(CRYPTO_KEYTABLE_ADDR, (3 << 4) | 8 | i, &mut c);
+                se.write(CRYPTO_KEYTABLE_DATA, u32::from_le_bytes(iv[4 * i as usize..4 * i as usize + 4].try_into().unwrap()), &mut c);
+            }
+        }
+        let cbc = run(&mut se, &mut env, ALG_AES << 12, (3 << 24) | 0x144);
+        assert_eq!(cbc, hex("7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2"));
+        // CBC decrypt back
+        env.mem.write_bytes(IN_BUF, &cbc);
+        let dec = run(&mut se, &mut env, (ALG_AES << 8) | 0, (3 << 24) | 0x66);
+        assert_eq!(dec, pt);
+
+        // CTR, counter f0f1..ff
+        env.mem.write_bytes(IN_BUF, &pt);
+        let ctr = hex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff");
+        {
+            let mut c = env.ctx();
+            for i in 0..4u32 {
+                se.write(CRYPTO_LINEAR_CTR + 4 * i, u32::from_le_bytes(ctr[4 * i as usize..4 * i as usize + 4].try_into().unwrap()), &mut c);
+            }
+        }
+        let out = run(&mut se, &mut env, ALG_AES << 12, (3 << 24) | 0x91e);
+        assert_eq!(out, hex("874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff"));
+    }
+
+    #[test]
+    fn rsa_small() {
+        let mut env = Env::new();
+        let mut se = SecurityEngine::new("SE");
+        // modulus 3233 (61*53), e = 17, m = 65 -> c = 2790
+        se.rsa_keys[0][1][0] = 3233;
+        se.rsa_keys[0][0][0] = 17;
+        let mut msg = vec![0u8; 256];
+        msg[0] = 65;
+        env.mem.write_bytes(IN_BUF, &msg);
+        setup_ll(&mut env, &mut se, 256, 0);
+        let mut c = env.ctx();
+        se.write(RSA_CONFIG, 0, &mut c);
+        se.write(RSA_KEY_SIZE, 3, &mut c);
+        se.write(RSA_EXP_SIZE, 1, &mut c);
+        se.write(CONFIG, (ALG_RSA << 12) | (DST_RSAREG << 2), &mut c);
+        se.write(OPERATION, 1, &mut c);
+        assert_eq!(se.read(RSA_OUTPUT, &mut c), 2790);
+    }
+}

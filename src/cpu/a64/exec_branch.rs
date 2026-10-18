@@ -1,0 +1,134 @@
+//! Branches, exception generation and the system instruction space.
+
+use super::*;
+
+impl Core {
+    pub(super) fn exec_branch_sys(&mut self, bus: &mut Bus, i: u32) -> Exec {
+        if i & 0xff00_0010 == 0x5400_0000 {
+            // B.cond
+            if self.condition(bits(i, 3, 0)) {
+                let off = sext((bits(i, 23, 5) as u64) << 2, 21);
+                self.pc = self.cur_pc.wrapping_add(off);
+            }
+            return Ok(());
+        }
+        if i & 0x7c00_0000 == 0x1400_0000 {
+            // B / BL
+            let off = sext((bits(i, 25, 0) as u64) << 2, 28);
+            if bit(i, 31) {
+                self.x[30] = self.cur_pc.wrapping_add(4);
+            }
+            self.pc = self.cur_pc.wrapping_add(off);
+            return Ok(());
+        }
+        if i & 0x7e00_0000 == 0x3400_0000 {
+            // CBZ / CBNZ
+            let sf = bit(i, 31);
+            let v = self.xr(bits(i, 4, 0));
+            let v = if sf { v } else { v & 0xffff_ffff };
+            if (v == 0) != bit(i, 24) {
+                self.pc = self.cur_pc.wrapping_add(sext((bits(i, 23, 5) as u64) << 2, 21));
+            }
+            return Ok(());
+        }
+        if i & 0x7e00_0000 == 0x3600_0000 {
+            // TBZ / TBNZ
+            let b = (bits(i, 31, 31) << 5) | bits(i, 23, 19);
+            let set = (self.xr(bits(i, 4, 0)) >> b) & 1 != 0;
+            if set == bit(i, 24) {
+                self.pc = self.cur_pc.wrapping_add(sext((bits(i, 18, 5) as u64) << 2, 16));
+            }
+            return Ok(());
+        }
+        if i & 0xfe00_0000 == 0xd600_0000 {
+            return self.branch_reg(i);
+        }
+        if i & 0xff00_0000 == 0xd400_0000 {
+            return self.exception_gen(i);
+        }
+        if i & 0xffc0_0000 == 0xd500_0000 {
+            return self.exec_system(bus, i);
+        }
+        Err(self.undefined())
+    }
+
+    fn branch_reg(&mut self, i: u32) -> Exec {
+        let opc = bits(i, 24, 21);
+        let op2 = bits(i, 20, 16);
+        let op3 = bits(i, 15, 10);
+        let rn = bits(i, 9, 5);
+        let op4 = bits(i, 4, 0);
+        if op2 != 0x1f {
+            return Err(self.undefined());
+        }
+        match (opc, op3, op4) {
+            (0, 0, 0) => self.pc = self.xr(rn),
+            (1, 0, 0) => {
+                let t = self.xr(rn);
+                self.x[30] = self.cur_pc.wrapping_add(4);
+                self.pc = t;
+            }
+            (2, 0, 0) => self.pc = self.xr(rn),
+            (4, 0, 0x1f) if rn == 0x1f => return self.eret(),
+            (5, 0, 0x1f) if rn == 0x1f => return Err(self.undefined()), // DRPS
+            _ => return Err(self.undefined()),
+        }
+        Ok(())
+    }
+
+    fn exception_gen(&mut self, i: u32) -> Exec {
+        let opc = bits(i, 23, 21);
+        let ll = bits(i, 1, 0);
+        let imm = bits(i, 20, 5);
+        let next = self.cur_pc.wrapping_add(4);
+        match (opc, ll) {
+            (0, 1) => {
+                // SVC
+                let target = if self.el == 0 { self.default_sync_target() } else { self.el };
+                let esr = ((ec::SVC64 as u64) << 26) | (1 << 25) | imm as u64;
+                self.take_exception(target, ExcKind::Sync, esr, None, next);
+            }
+            (0, 2) => {
+                // HVC
+                if self.el == 0 || self.scr_el3 & (1 << 8) == 0 || (self.el == 1 && !self.el2_enabled()) {
+                    return Err(self.undefined());
+                }
+                let target = if self.el == 3 { 3 } else { 2 };
+                let esr = ((ec::HVC64 as u64) << 26) | (1 << 25) | imm as u64;
+                self.take_exception(target, ExcKind::Sync, esr, None, next);
+            }
+            (0, 3) => {
+                // SMC
+                if self.el == 0 {
+                    return Err(self.undefined());
+                }
+                if self.el == 1 && self.el2_enabled() && self.hcr_el2 & (1 << 19) != 0 {
+                    // HCR_EL2.TSC: trap to EL2, return to the SMC itself
+                    let esr = ((ec::SMC64 as u64) << 26) | (1 << 25) | imm as u64;
+                    self.take_exception(2, ExcKind::Sync, esr, None, self.cur_pc);
+                    return Err(Abort);
+                }
+                if self.scr_el3 & (1 << 7) != 0 {
+                    return Err(self.undefined()); // SCR_EL3.SMD
+                }
+                let esr = ((ec::SMC64 as u64) << 26) | (1 << 25) | imm as u64;
+                self.take_exception(3, ExcKind::Sync, esr, None, next);
+            }
+            (1, 0) => {
+                // BRK
+                let target = self.default_sync_target();
+                let esr = ((ec::BRK64 as u64) << 26) | (1 << 25) | imm as u64;
+                crate::debug!("core{}: BRK #{:#x} at {:#x}", self.id, imm, self.cur_pc);
+                self.take_exception(target, ExcKind::Sync, esr, None, self.cur_pc);
+            }
+            (2, 0) => {
+                // HLT: semihosting-style halt; stop this core.
+                crate::info!("core{}: HLT #{:#x} at {:#x}", self.id, imm, self.cur_pc);
+                self.stopped = true;
+                self.pc = self.cur_pc;
+            }
+            _ => return Err(self.undefined()),
+        }
+        Err(Abort)
+    }
+}

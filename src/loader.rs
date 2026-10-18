@@ -1,0 +1,144 @@
+//! Boot setups: what state the machine is in before the first instruction.
+//!
+//! * `BootMode::BootRom` – cold boot exactly like hardware: the BPMP starts
+//!   at the BootROM reset vector (0x00100000). Needs a user-supplied BootROM
+//!   dump; the BootROM then reads fuses/straps and boots from eMMC BOOT0.
+//! * `BootMode::Rcm` – the state the BootROM's USB recovery mode leaves the
+//!   console in after receiving a payload: payload copied to 0x40010000 and
+//!   BPMP jumping to it in ARM state. This is how fusée / hekate / other
+//!   community payloads are normally launched.
+//! * `BootMode::Aarch64` – skip the BPMP: put an image in memory and start
+//!   CCPLEX core 0 at EL3 (useful for bring-up of Secure Monitor / kernel
+//!   code and for tests).
+
+use crate::machine::Machine;
+use crate::soc::map;
+use crate::soc::sdmmc::{Card, CardKind, Storage};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone)]
+pub enum BootMode {
+    BootRom(PathBuf),
+    Rcm(PathBuf),
+    Aarch64 { image: PathBuf, addr: u64, entry: u64 },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Config {
+    pub mariko: bool,
+    pub dram_size: u64,
+    pub ticks_per_us: u64,
+    pub fuses: Option<PathBuf>,
+    pub boot0: Option<PathBuf>,
+    pub boot1: Option<PathBuf>,
+    pub rawnand: Option<PathBuf>,
+    pub sd: Option<PathBuf>,
+    pub writable_storage: bool,
+    /// Extra blobs: (path, physical address)
+    pub loads: Vec<(PathBuf, u64)>,
+    /// Pre-installed SE AES key slots: (slot, key bytes)
+    pub keyslots: Vec<(usize, Vec<u8>)>,
+    /// Extra BootROM image for RCM mode (so payloads can read IROM).
+    pub bootrom_for_rcm: Option<PathBuf>,
+}
+
+fn read(path: &PathBuf) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| format!("{}: {}", path.display(), e))
+}
+
+fn storage(path: &PathBuf, writable: bool) -> Result<Storage, String> {
+    Storage::open(path, writable).map_err(|e| format!("{}: {}", path.display(), e))
+}
+
+/// Build a machine for `mode` according to `cfg`.
+pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
+    let dram = if cfg.dram_size == 0 { 4 << 30 } else { cfg.dram_size };
+    let mut m = Machine::new(cfg.mariko, dram);
+    if cfg.ticks_per_us != 0 {
+        m.bus.clock.ticks_per_us = cfg.ticks_per_us;
+    }
+    m.bus.dev.pmc.rtc_base_seconds =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+
+    if let Some(f) = &cfg.fuses {
+        let data = read(f)?;
+        m.bus.dev.fuse.load_cache_dump(&data);
+        crate::info!("loaded fuse cache dump ({} bytes)", data.len());
+    }
+
+    // eMMC on SDMMC4: [user, boot0, boot1]
+    if cfg.boot0.is_some() || cfg.boot1.is_some() || cfg.rawnand.is_some() {
+        let mk = |p: &Option<PathBuf>, default_len: usize| -> Result<Storage, String> {
+            match p {
+                Some(p) => storage(p, cfg.writable_storage),
+                None => Ok(Storage::Memory(vec![0; default_len])),
+            }
+        };
+        let user = mk(&cfg.rawnand, 64 << 20)?;
+        let boot0 = mk(&cfg.boot0, 4 << 20)?;
+        let boot1 = mk(&cfg.boot1, 4 << 20)?;
+        m.bus.dev.sdmmc[3].attach(Card::new(CardKind::Emmc, vec![user, boot0, boot1]));
+    } else {
+        // A blank eMMC so drivers can still initialise the controller.
+        m.bus.dev.sdmmc[3].attach(Card::new(
+            CardKind::Emmc,
+            vec![Storage::Memory(vec![0; 16 << 20]), Storage::Memory(vec![0; 4 << 20]), Storage::Memory(vec![0; 4 << 20])],
+        ));
+    }
+    if let Some(sd) = &cfg.sd {
+        m.bus.dev.sdmmc[0].attach(Card::new(CardKind::Sd, vec![storage(sd, cfg.writable_storage)?]));
+        // SD card detect (GPIO Z1) is active low.
+        let z = crate::soc::gpio::port_index("Z");
+        m.bus.dev.gpio.set_input(z, 1, false);
+    }
+
+    for (slot, key) in &cfg.keyslots {
+        m.bus.dev.se.set_aes_key(*slot, key);
+    }
+    for (path, addr) in &cfg.loads {
+        let data = read(path)?;
+        m.bus.load(*addr, &data);
+        crate::info!("loaded {} ({:#x} bytes) at {:#x}", path.display(), data.len(), addr);
+    }
+
+    match mode {
+        BootMode::BootRom(path) => {
+            let rom = read(path)?;
+            if rom.len() > map::IROM_SIZE as usize {
+                return Err(format!("BootROM image is {:#x} bytes, IROM is only {:#x}", rom.len(), map::IROM_SIZE));
+            }
+            m.bus.load(map::IROM_BASE, &rom);
+            m.start_bpmp(map::IROM_BASE as u32);
+            crate::info!("cold boot from BootROM ({} bytes)", rom.len());
+        }
+        BootMode::Rcm(path) => {
+            let payload = read(path)?;
+            let max = (map::IRAM_BASE + map::IRAM_SIZE - map::RCM_PAYLOAD_ADDR) as usize;
+            if payload.len() > max {
+                return Err(format!("RCM payload is {:#x} bytes; at most {:#x} fit in IRAM", payload.len(), max));
+            }
+            if let Some(rom) = &cfg.bootrom_for_rcm {
+                let rom = read(rom)?;
+                m.bus.load(map::IROM_BASE, &rom);
+            }
+            m.bus.load(map::RCM_PAYLOAD_ADDR, &payload);
+            // The BootROM has already initialised the SE with the SBK (slot
+            // 14) from the fuses, unless a key was given explicitly.
+            if !cfg.keyslots.iter().any(|(s, _)| *s == 14) {
+                let sbk = m.bus.dev.fuse.sbk();
+                m.bus.dev.se.set_aes_key(14, &sbk);
+            }
+            m.start_bpmp(map::RCM_PAYLOAD_ADDR as u32);
+            // The RCM stack used by the BootROM lives just below the payload.
+            m.bpmp.r[13] = 0x4000_f000;
+            crate::info!("RCM payload ({} bytes) at {:#x}", payload.len(), map::RCM_PAYLOAD_ADDR);
+        }
+        BootMode::Aarch64 { image, addr, entry } => {
+            let data = read(image)?;
+            m.bus.load(*addr, &data);
+            m.start_core(0, *entry);
+            crate::info!("AArch64 image ({} bytes) at {:#x}, entry {:#x}", data.len(), addr, entry);
+        }
+    }
+    Ok(m)
+}

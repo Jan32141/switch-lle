@@ -1,0 +1,83 @@
+//! Generic "remember what was written" device for blocks that are not
+//! modelled yet (MC/EMC details, host1x, pinmux, ...).
+//!
+//! Firmware frequently spins on a status bit of such blocks. Since we have no
+//! idea which bit it waits for, a stub that is read many times in a row from
+//! the same offset without any intervening write starts returning the
+//! inverted value once ("poll breaker"), which satisfies both
+//! "wait-until-set" and "wait-until-clear" loops. This is logged so the real
+//! behaviour can be implemented later.
+
+use super::{Ctx, Mmio, RegFile};
+use std::collections::HashSet;
+
+const POLL_LIMIT: u32 = 4096;
+
+pub struct Stub {
+    pub name: &'static str,
+    pub base: u64,
+    regs: RegFile,
+    last_read: u32,
+    repeat: u32,
+    touched_pages: HashSet<u32>,
+    pub poll_breaker: bool,
+}
+
+impl Stub {
+    pub fn new(name: &'static str, base: u64) -> Stub {
+        Stub {
+            name,
+            base,
+            regs: RegFile::default(),
+            last_read: u32::MAX,
+            repeat: 0,
+            touched_pages: HashSet::new(),
+            poll_breaker: true,
+        }
+    }
+
+    pub fn preset(&mut self, off: u32, v: u32) {
+        self.regs.set(off, v);
+    }
+
+    fn note(&mut self, off: u32) {
+        if self.touched_pages.insert(off >> 12) {
+            crate::debug!("stub {}: first access at {:#x}", self.name, self.base + off as u64);
+        }
+    }
+}
+
+impl Mmio for Stub {
+    fn read(&mut self, off: u32, _ctx: &mut Ctx) -> u32 {
+        self.note(off);
+        let v = self.regs.get(off);
+        if off == self.last_read {
+            self.repeat += 1;
+            if self.poll_breaker && self.repeat == POLL_LIMIT {
+                crate::warn!(
+                    "stub {}: register {:#x} polled {} times (value {:#x}); returning inverted value",
+                    self.name,
+                    self.base + off as u64,
+                    POLL_LIMIT,
+                    v
+                );
+                self.repeat = 0;
+                return !v;
+            }
+        } else {
+            self.last_read = off;
+            self.repeat = 0;
+        }
+        v
+    }
+
+    fn write(&mut self, off: u32, val: u32, _ctx: &mut Ctx) {
+        self.note(off);
+        self.last_read = u32::MAX;
+        self.regs.set(off, val);
+    }
+
+    fn peek(&self, off: u32) -> u32 {
+        self.regs.get(off)
+    }
+}

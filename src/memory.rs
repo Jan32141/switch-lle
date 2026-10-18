@@ -1,0 +1,127 @@
+//! Backing storage for RAM-like regions.
+
+/// Flat RAM (IRAM, IROM, small SRAMs).
+pub struct Ram {
+    pub data: Vec<u8>,
+}
+
+impl Ram {
+    pub fn new(size: usize) -> Ram {
+        Ram { data: vec![0; size] }
+    }
+
+    #[inline]
+    pub fn read(&self, off: usize, size: usize) -> u64 {
+        let mut b = [0u8; 8];
+        b[..size].copy_from_slice(&self.data[off..off + size]);
+        u64::from_le_bytes(b)
+    }
+
+    #[inline]
+    pub fn write(&mut self, off: usize, size: usize, val: u64) {
+        self.data[off..off + size].copy_from_slice(&val.to_le_bytes()[..size]);
+    }
+}
+
+const CHUNK_SHIFT: u32 = 16;
+const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
+
+/// Lazily allocated RAM for DRAM: a 4 GiB console only costs host memory for
+/// the 64 KiB chunks that are actually touched.
+pub struct SparseRam {
+    size: u64,
+    chunks: Vec<Option<Box<[u8; CHUNK_SIZE]>>>,
+}
+
+impl SparseRam {
+    pub fn new(size: u64) -> SparseRam {
+        let n = size.div_ceil(CHUNK_SIZE as u64) as usize;
+        let mut chunks = Vec::with_capacity(n);
+        chunks.resize_with(n, || None);
+        SparseRam { size, chunks }
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    #[inline]
+    fn chunk_mut(&mut self, idx: usize) -> &mut [u8; CHUNK_SIZE] {
+        self.chunks[idx].get_or_insert_with(|| {
+            // Box::new([0; N]) would build the array on the stack first.
+            vec![0u8; CHUNK_SIZE].into_boxed_slice().try_into().unwrap()
+        })
+    }
+
+    #[inline]
+    pub fn read(&self, off: u64, size: usize) -> u64 {
+        let idx = (off >> CHUNK_SHIFT) as usize;
+        let co = (off as usize) & (CHUNK_SIZE - 1);
+        if co + size <= CHUNK_SIZE {
+            match &self.chunks[idx] {
+                Some(c) => {
+                    let mut b = [0u8; 8];
+                    b[..size].copy_from_slice(&c[co..co + size]);
+                    u64::from_le_bytes(b)
+                }
+                None => 0,
+            }
+        } else {
+            let mut b = [0u8; 8];
+            self.read_bytes(off, &mut b[..size]);
+            u64::from_le_bytes(b)
+        }
+    }
+
+    #[inline]
+    pub fn write(&mut self, off: u64, size: usize, val: u64) {
+        let idx = (off >> CHUNK_SHIFT) as usize;
+        let co = (off as usize) & (CHUNK_SIZE - 1);
+        if co + size <= CHUNK_SIZE {
+            self.chunk_mut(idx)[co..co + size].copy_from_slice(&val.to_le_bytes()[..size]);
+        } else {
+            self.write_bytes(off, &val.to_le_bytes()[..size]);
+        }
+    }
+
+    pub fn read_bytes(&self, mut off: u64, out: &mut [u8]) {
+        let mut done = 0;
+        while done < out.len() {
+            let idx = (off >> CHUNK_SHIFT) as usize;
+            let co = (off as usize) & (CHUNK_SIZE - 1);
+            let n = (CHUNK_SIZE - co).min(out.len() - done);
+            match &self.chunks[idx] {
+                Some(c) => out[done..done + n].copy_from_slice(&c[co..co + n]),
+                None => out[done..done + n].fill(0),
+            }
+            done += n;
+            off += n as u64;
+        }
+    }
+
+    pub fn write_bytes(&mut self, mut off: u64, data: &[u8]) {
+        let mut done = 0;
+        while done < data.len() {
+            let idx = (off >> CHUNK_SHIFT) as usize;
+            let co = (off as usize) & (CHUNK_SIZE - 1);
+            let n = (CHUNK_SIZE - co).min(data.len() - done);
+            self.chunk_mut(idx)[co..co + n].copy_from_slice(&data[done..done + n]);
+            done += n;
+            off += n as u64;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_crossing() {
+        let mut r = SparseRam::new(1 << 20);
+        r.write(CHUNK_SIZE as u64 - 2, 4, 0xaabbccdd);
+        assert_eq!(r.read(CHUNK_SIZE as u64 - 2, 4), 0xaabbccdd);
+        assert_eq!(r.read(CHUNK_SIZE as u64, 1), 0xbb);
+        assert_eq!(r.read(500_000, 8), 0);
+    }
+}
