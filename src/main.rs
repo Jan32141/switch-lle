@@ -22,6 +22,8 @@ STORAGE / CONSOLE DATA (all are your own dumps):
     --writable                     let the guest write to the images
     --fuses <file>                 fuse cache dump (0x7000F900.., 0x300 bytes)
     --keyslot <n>=<hex>            preload an SE AES key slot
+    --fuse <off>=<val>             set one fuse cache word (offset from 0x7000F800)
+    --straps <val>                 APB_MISC_PP_STRAPPING_OPT_A (boot strap pins)
     --rcm-bootrom <file>           also map a BootROM in RCM mode
     --load <file>@<addr>           place a blob in physical memory
     --mariko                       emulate T210B01 instead of T210
@@ -158,6 +160,12 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--fuses" => cfg.fuses = Some(next(&mut it, &a)?.into()),
             "--rcm-bootrom" => cfg.bootrom_for_rcm = Some(next(&mut it, &a)?.into()),
             "--mariko" => cfg.mariko = true,
+            "--fuse" => {
+                let v = next(&mut it, &a)?;
+                let (o, x) = v.split_once('=').ok_or("--fuse expects <off>=<val>")?;
+                cfg.fuse_overrides.push((parse_num(o)? as u32, parse_num(x)? as u32));
+            }
+            "--straps" => cfg.straps = Some(parse_num(&next(&mut it, &a)?)? as u32),
             "--keyslot" => {
                 let v = next(&mut it, &a)?;
                 let (n, k) = v.split_once('=').ok_or("--keyslot expects <n>=<hex>")?;

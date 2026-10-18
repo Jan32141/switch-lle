@@ -38,6 +38,10 @@ pub struct Config {
     pub loads: Vec<(PathBuf, u64)>,
     /// Pre-installed SE AES key slots: (slot, key bytes)
     pub keyslots: Vec<(usize, Vec<u8>)>,
+    /// Fuse cache words to override (offset from 0x7000F800, value).
+    pub fuse_overrides: Vec<(u32, u32)>,
+    /// APB_MISC_PP_STRAPPING_OPT_A (boot select / recovery straps).
+    pub straps: Option<u32>,
     /// Extra BootROM image for RCM mode (so payloads can read IROM).
     pub bootrom_for_rcm: Option<PathBuf>,
 }
@@ -62,6 +66,12 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
         let data = read(f)?;
         m.bus.dev.fuse.load_cache_dump(&data);
         crate::info!("loaded fuse cache dump ({} bytes)", data.len());
+    }
+    for &(off, v) in &cfg.fuse_overrides {
+        m.bus.dev.fuse.set_cache(off, v);
+    }
+    if let Some(v) = cfg.straps {
+        m.bus.dev.apb_misc.set(crate::soc::apb_misc::PP_STRAPPING_OPT_A, v);
     }
 
     // eMMC on SDMMC4: [user, boot0, boot1]
