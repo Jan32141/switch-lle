@@ -21,7 +21,10 @@ STORAGE / CONSOLE DATA (all are your own dumps):
     --nand <dir>                   build the eMMC user area from a folder instead of a
                                    rawnand dump: standard partition table, partitions
                                    from files named like them (PRODINFO, SYSTEM, ...),
-                                   'package2' goes into the BCPKG2 partitions
+                                   'package2' goes into the BCPKG2 partitions;
+                                   SAFE/SYSTEM/USER may be folders (FAT32 + BIS
+                                   encryption with --keys) or are made empty
+    --firmware <dir>               system update .nca files for the virtual SYSTEM
     --sd <file>                    raw SD card image
     --writable                     let the guest write to the images
     --fuses <file>                 fuse cache dump (0x7000F900.., 0x300 bytes)
@@ -62,6 +65,7 @@ DISPLAY:
 DEBUG OUTPUT:
     --log <error|warn|info|debug|trace>
     --trace-bpmp  --trace-a64  --trace-mmio
+    --trace-svc                    log Horizon system calls (SVC from EL0)
     --trace-from <n>               start tracing after n instructions
     --trace-range <lo>-<hi>        only trace MMIO in [lo, hi)
     --fb-dump <file.png|.ppm>      write the display framebuffer on exit (and on Ctrl+C)
@@ -110,6 +114,7 @@ struct Options {
     window: bool,
     no_timer_skip: bool,
     no_jit: bool,
+    trace_svc: bool,
     mmio_latency: u64,
     jit_verify: bool,
     /// Scripted taps: (x, y, at ms of emulated time, duration ms)
@@ -144,6 +149,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         window: false,
         no_timer_skip: false,
         no_jit: false,
+        trace_svc: false,
         mmio_latency: switch_lle::bus::DEFAULT_MMIO_LATENCY,
         jit_verify: false,
         taps: vec![],
@@ -173,6 +179,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
                 cfg.fuse_overrides.push((parse_num(o)? as u32, parse_num(x)? as u32));
             }
             "--nand" => cfg.nand = Some(next(&mut it, &a)?.into()),
+            "--firmware" => cfg.firmware = Some(next(&mut it, &a)?.into()),
             "--keys" => cfg.keys = Some(next(&mut it, &a)?.into()),
             "--straps" => cfg.straps = Some(parse_num(&next(&mut it, &a)?)? as u32),
             "--keyslot" => {
@@ -213,6 +220,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--window" => o.window = true,
             "--no-timer-skip" => o.no_timer_skip = true,
             "--no-jit" => o.no_jit = true,
+            "--trace-svc" => o.trace_svc = true,
             "--mmio-latency" => o.mmio_latency = parse_num(&next(&mut it, &a)?)?,
             "--jit-verify" => o.jit_verify = true,
             "--tap" => {
@@ -514,6 +522,7 @@ fn main() -> ExitCode {
         c.trace = o.trace_a64 && !tracing_deferred;
         c.breakpoints = o.break_a64.clone();
         c.stop_on_undef = o.stop_on_undef;
+        c.trace_svc = o.trace_svc;
     }
     for u in m.bus.dev.uart.iter_mut() {
         u.echo = !o.quiet_uart;

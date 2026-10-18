@@ -44,7 +44,7 @@ impl Core {
             return self.branch_reg(i);
         }
         if i & 0xff00_0000 == 0xd400_0000 {
-            return self.exception_gen(i);
+            return self.exception_gen(bus, i);
         }
         if i & 0xffc0_0000 == 0xd500_0000 {
             return self.exec_system(bus, i);
@@ -76,7 +76,7 @@ impl Core {
         Ok(())
     }
 
-    fn exception_gen(&mut self, i: u32) -> Exec {
+    fn exception_gen(&mut self, bus: &mut Bus, i: u32) -> Exec {
         let opc = bits(i, 23, 21);
         let ll = bits(i, 1, 0);
         let imm = bits(i, 20, 5);
@@ -84,6 +84,29 @@ impl Core {
         match (opc, ll) {
             (0, 1) => {
                 // SVC
+                if self.trace_svc && self.el == 0 {
+                    let asid = self.ttbr0[1] >> 48;
+                    let mut extra = String::new();
+                    if imm == 0x27 {
+                        // OutputDebugString(ptr, len)
+                        let n = (self.x[1] as usize).min(512);
+                        let b = self.read_el0_bytes(bus, self.x[0], n);
+                        extra = format!(" \"{}\"", String::from_utf8_lossy(&b).trim_end());
+                    }
+                    crate::info!(
+                        "SVC core{} asid {:#x} pc {:#x} svc {:#04x} x0={:#x} x1={:#x} x2={:#x} x3={:#x}{}",
+                        self.id,
+                        asid,
+                        self.cur_pc,
+                        imm,
+                        self.x[0],
+                        self.x[1],
+                        self.x[2],
+                        self.x[3],
+                        extra
+                    );
+                    self.pending_svc = Some((imm, self.cur_pc));
+                }
                 let target = if self.el == 0 { self.default_sync_target() } else { self.el };
                 let esr = ((ec::SVC64 as u64) << 26) | (1 << 25) | imm as u64;
                 self.take_exception(target, ExcKind::Sync, esr, None, next);
@@ -101,6 +124,18 @@ impl Core {
                 // SMC
                 if self.el == 0 {
                     return Err(self.undefined());
+                }
+                if self.trace_svc && self.el == 1 {
+                    crate::info!(
+                        "SMC core{} EL1 pc {:#x} #{} x0={:#x} x1={:#x} x2={:#x} x3={:#x}",
+                        self.id,
+                        self.cur_pc,
+                        imm,
+                        self.x[0],
+                        self.x[1],
+                        self.x[2],
+                        self.x[3]
+                    );
                 }
                 if self.el == 1 && self.el2_enabled() && self.hcr_el2 & (1 << 19) != 0 {
                     // HCR_EL2.TSC: trap to EL2, return to the SMC itself

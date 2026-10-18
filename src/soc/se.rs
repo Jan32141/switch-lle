@@ -42,6 +42,8 @@ const CRYPTO_KEYTABLE_ACCESS: u32 = 0x284;
 const RSA_SECURITY_PERKEY: u32 = 0x408;
 const RSA_KEYTABLE_ACCESS: u32 = 0x410;
 const OPERATION: u32 = 0x008;
+/// INT_ENABLE: which INT_STATUS bits raise the SE interrupt line.
+const INT_ENABLE: u32 = 0x00c;
 const INT_STATUS: u32 = 0x010;
 const CONFIG: u32 = 0x014;
 const IN_LL_ADDR: u32 = 0x018;
@@ -142,6 +144,11 @@ impl SecurityEngine {
             rng_state: 0x5eed_1234_abcd_ef01,
             ops: 0,
         }
+    }
+
+    /// Level of the SE interrupt output (Tegra IRQ 58).
+    pub fn interrupt_line(&self) -> bool {
+        self.int_status & self.regs.get(INT_ENABLE) != 0
     }
 
     /// Install a raw AES key into a slot (as earlier boot stages would).

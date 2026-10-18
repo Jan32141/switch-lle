@@ -68,17 +68,20 @@ const HOST_CONTROL2_SAMPLING_CLK: u16 = 1 << 7;
 
 /// A backing image. Either fully in memory or a host file (opened read/write
 /// if possible so the guest can modify its eMMC/SD like real hardware).
+/// Granularity of `Storage::Sparse`.
+pub const SPARSE_CHUNK: usize = 0x4000;
+
 pub enum Storage {
     Memory(Vec<u8>),
     File {
         file: File,
         len: u64,
     },
-    /// A large, mostly empty image: only sectors that were filled in or
+    /// A large, mostly empty image: only chunks that were filled in or
     /// written exist (in memory); everything else reads as zero.
     Sparse {
         len: u64,
-        sectors: std::collections::HashMap<u64, Box<[u8; 512]>>,
+        chunks: std::collections::HashMap<u64, Box<[u8; SPARSE_CHUNK]>>,
     },
 }
 
@@ -99,7 +102,7 @@ impl Storage {
 
     /// An all-zero sparse image of `len` bytes.
     pub fn sparse(len: u64) -> Storage {
-        Storage::Sparse { len, sectors: Default::default() }
+        Storage::Sparse { len, chunks: Default::default() }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -120,14 +123,14 @@ impl Storage {
                     let _ = file.read_exact(&mut buf[..n]);
                 }
             }
-            Storage::Sparse { sectors, .. } => {
+            Storage::Sparse { chunks, .. } => {
                 let mut done = 0;
                 while done < n {
                     let pos = off + done as u64;
-                    let in_sec = (pos % 512) as usize;
-                    let k = (512 - in_sec).min(n - done);
-                    if let Some(sec) = sectors.get(&(pos / 512)) {
-                        buf[done..done + k].copy_from_slice(&sec[in_sec..in_sec + k]);
+                    let in_chunk = (pos % SPARSE_CHUNK as u64) as usize;
+                    let k = (SPARSE_CHUNK - in_chunk).min(n - done);
+                    if let Some(c) = chunks.get(&(pos / SPARSE_CHUNK as u64)) {
+                        buf[done..done + k].copy_from_slice(&c[in_chunk..in_chunk + k]);
                     }
                     done += k;
                 }
@@ -150,14 +153,16 @@ impl Storage {
                     }
                 }
             }
-            Storage::Sparse { sectors, .. } => {
+            Storage::Sparse { chunks, .. } => {
                 let mut done = 0;
                 while done < n {
                     let pos = off + done as u64;
-                    let in_sec = (pos % 512) as usize;
-                    let k = (512 - in_sec).min(n - done);
-                    let sec = sectors.entry(pos / 512).or_insert_with(|| Box::new([0; 512]));
-                    sec[in_sec..in_sec + k].copy_from_slice(&buf[done..done + k]);
+                    let in_chunk = (pos % SPARSE_CHUNK as u64) as usize;
+                    let k = (SPARSE_CHUNK - in_chunk).min(n - done);
+                    let c = chunks
+                        .entry(pos / SPARSE_CHUNK as u64)
+                        .or_insert_with(|| vec![0u8; SPARSE_CHUNK].into_boxed_slice().try_into().unwrap());
+                    c[in_chunk..in_chunk + k].copy_from_slice(&buf[done..done + k]);
                     done += k;
                 }
             }

@@ -7,9 +7,21 @@
 //! or left blank. A file named `package2` (from the firmware's
 //! BootImagePackage) is placed into the BCPKG2 partitions at offset 0x4000,
 //! where the boot chain reads it; the boot config before it stays zero.
+//!
+//! The FAT partitions (SAFE, SYSTEM, USER) can also be given as folders: a
+//! FAT32 volume is generated from the folder and encrypted with the
+//! console's BIS key, like Horizon expects. Without a folder or image they
+//! get an empty FAT32 volume (when BIS keys are known). SYSTEM can be
+//! populated from a firmware folder (the .nca files of a system update):
+//! each content goes to Contents/registered/<hash>/<id>.nca/00, where
+//! Horizon's content manager looks for built-in system content.
 //! Writes by the guest are kept in memory only.
 
+use crate::crypto::sha::sha256;
+use crate::crypto::xts::Xts;
+use crate::fat::{self, Node};
 use crate::soc::sdmmc::Storage;
+use std::collections::HashMap;
 use std::path::Path;
 
 const SECTOR: u64 = 512;
@@ -89,8 +101,66 @@ fn find_file(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
     [name.to_string(), format!("{}.bin", name)].iter().map(|n| dir.join(n)).find(|p| p.is_file())
 }
 
-/// Build the virtual user area from `dir`.
-pub fn build(dir: &Path) -> Result<Storage, String> {
+/// BIS key names for the encrypted FAT partitions.
+const BIS_KEYS: [(&str, &str); 3] = [("SAFE", "bis_key_01"), ("SYSTEM", "bis_key_02"), ("USER", "bis_key_03")];
+
+/// BIS encryption sector size.
+const BIS_SECTOR: u64 = 0x4000;
+
+/// Directory tree of SYSTEM content for a firmware folder of .nca files.
+pub fn firmware_contents(fw: &Path) -> Result<Vec<Node>, String> {
+    let mut by_hash: std::collections::BTreeMap<String, Vec<Node>> = Default::default();
+    let mut names: Vec<_> = std::fs::read_dir(fw)
+        .map_err(|e| format!("{}: {}", fw.display(), e))?
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    for name in names {
+        let Some(id_hex) = name.strip_suffix(".cnmt.nca").or_else(|| name.strip_suffix(".nca")) else {
+            continue;
+        };
+        if id_hex.len() != 32 {
+            continue;
+        }
+        let Ok(id) = (0..16).map(|i| u8::from_str_radix(&id_hex[2 * i..2 * i + 2], 16)).collect::<Result<Vec<u8>, _>>()
+        else {
+            continue;
+        };
+        // ncm's SHA-256 hierarchical layout for 16 KiB-cluster FAT:
+        // "%08X" of the first byte of SHA-256(content id).
+        let dir = format!("{:08X}", sha256(&id)[0]);
+        let file = Node::host_file("00", fw.join(&name))?;
+        by_hash.entry(dir).or_default().push(Node::dir(&format!("{}.nca", id_hex.to_lowercase()), vec![file]));
+    }
+    if by_hash.is_empty() {
+        return Err(format!("{}: no .nca files", fw.display()));
+    }
+    let registered: Vec<Node> = by_hash.into_iter().map(|(d, files)| Node::dir(&d, files)).collect();
+    Ok(vec![
+        Node::dir("Contents", vec![Node::dir("placehld", vec![]), Node::dir("registered", registered)]),
+        Node::dir("save", vec![]),
+    ])
+}
+
+/// Write a FAT32 volume for partition (`off`, `size`), BIS-encrypted.
+fn write_fat(s: &mut Storage, off: u64, size: u64, contents: &[Node], key: &[u8]) -> Result<u64, String> {
+    let xts = Xts::new(key);
+    let mut bytes = 0u64;
+    fat::build(size, contents, &mut |pos, block| {
+        let mut b = block.to_vec();
+        xts.encrypt_sector(pos / BIS_SECTOR, &mut b);
+        s.write_at(off + pos, &b);
+        bytes += b.len() as u64;
+        Ok(())
+    })?;
+    Ok(bytes)
+}
+
+/// Build the virtual user area from `dir`. `keys` (a parsed key file)
+/// provides the BIS keys for generated FAT partitions; `firmware` is a
+/// folder of system update .nca files for SYSTEM.
+pub fn build(dir: &Path, keys: Option<&HashMap<String, Vec<u8>>>, firmware: Option<&Path>) -> Result<Storage, String> {
     let len = total_size();
     let mut s = Storage::sparse(len);
     let sectors = len / SECTOR;
@@ -112,6 +182,33 @@ pub fn build(dir: &Path) -> Result<Storage, String> {
 
     let mut loaded = Vec::new();
     for (name, off, size) in LAYOUT {
+        let bis = BIS_KEYS.iter().find(|(n, _)| *n == name).and_then(|(_, k)| keys?.get(*k)).filter(|k| k.len() == 32);
+        if let Some(key) = bis {
+            // SAFE (64 MiB) is too small for the FAT32 builder; only a
+            // folder or image is used for it.
+            let generate = name != "SAFE" || dir.join(name).is_dir();
+            if generate && find_file(dir, name).is_none() {
+                let folder = dir.join(name);
+                let mut contents = if folder.is_dir() {
+                    match Node::from_host_dir(name, &folder)? {
+                        Node::Dir { children, .. } => children,
+                        _ => unreachable!(),
+                    }
+                } else {
+                    Vec::new()
+                };
+                let mut what = if folder.is_dir() { format!("{} (folder)", name) } else { format!("{} (empty)", name) };
+                if name == "SYSTEM" {
+                    if let Some(fw) = firmware {
+                        contents.extend(firmware_contents(fw)?);
+                        what = format!("SYSTEM (firmware from {})", fw.display());
+                    }
+                }
+                let bytes = write_fat(&mut s, off, size, &contents, key)?;
+                loaded.push(format!("{} {} MiB", what, bytes >> 20));
+                continue;
+            }
+        }
         if let Some(p) = find_file(dir, name) {
             let data = std::fs::read(&p).map_err(|e| format!("{}: {}", p.display(), e))?;
             if data.len() as u64 > size {
@@ -160,7 +257,7 @@ mod tests {
         let dir = std::env::temp_dir().join("switch-lle-nand-test");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("package2"), vec![0xAB; 1000]).unwrap();
-        let mut s = build(&dir).unwrap();
+        let mut s = build(&dir, None, None).unwrap();
         let mut h = [0u8; 512];
         s.read_at(SECTOR, &mut h);
         assert_eq!(&h[0..8], b"EFI PART");

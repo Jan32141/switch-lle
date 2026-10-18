@@ -47,6 +47,8 @@ pub struct Config {
     pub keys: Option<PathBuf>,
     /// Folder to build a virtual eMMC user area from (see `nand`).
     pub nand: Option<PathBuf>,
+    /// Folder of system update .nca files for the virtual SYSTEM partition.
+    pub firmware: Option<PathBuf>,
     /// Extra BootROM image for RCM mode (so payloads can read IROM).
     pub bootrom_for_rcm: Option<PathBuf>,
 }
@@ -88,7 +90,15 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
             }
         };
         let user = match &cfg.nand {
-            Some(dir) => crate::nand::build(dir)?,
+            Some(dir) => {
+                let keys = match &cfg.keys {
+                    Some(p) => Some(parse_key_file(
+                        &std::fs::read_to_string(p).map_err(|e| format!("{}: {}", p.display(), e))?,
+                    )),
+                    None => None,
+                };
+                crate::nand::build(dir, keys.as_ref(), cfg.firmware.as_deref())?
+            }
             None => mk(&cfg.rawnand, 64 << 20)?,
         };
         let boot0 = mk(&cfg.boot0, 4 << 20)?;

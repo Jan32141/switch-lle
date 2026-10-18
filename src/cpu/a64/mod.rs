@@ -133,6 +133,10 @@ pub struct Core {
     pub fiq_line: bool,
     pub instructions: u64,
     pub trace: bool,
+    /// Log supervisor calls made from EL0 (Horizon system calls).
+    pub trace_svc: bool,
+    /// SVC awaiting its return to EL0 (for the trace): (number, pc).
+    pub pending_svc: Option<(u32, u64)>,
     pub cur_pc: u64,
     pub cur_instr: u32,
     pub breakpoints: Vec<u64>,
@@ -202,6 +206,8 @@ impl Core {
             fiq_line: false,
             instructions: 0,
             trace: false,
+            trace_svc: false,
+            pending_svc: None,
             cur_pc: 0,
             cur_instr: 0,
             breakpoints: Vec::new(),
@@ -221,9 +227,11 @@ impl Core {
         let bp = std::mem::take(&mut self.breakpoints);
         let trace = self.trace;
         let sou = self.stop_on_undef;
+        let trace_svc = self.trace_svc;
         *self = Core::new(id);
         self.breakpoints = bp;
         self.trace = trace;
+        self.trace_svc = trace_svc;
         self.stop_on_undef = sou;
         self.pc = pc;
         self.halted = false;
@@ -483,6 +491,20 @@ impl Core {
             return Err(Abort);
         }
         let new_el = ((spsr >> 2) & 3) as u8;
+        if new_el == 0 {
+            if let Some((svc, pc)) = self.pending_svc.take() {
+                crate::info!(
+                    "SVC ret core{} asid {:#x} pc {:#x} svc {:#04x} -> x0={:#x} x1={:#x} x2={:#x}",
+                    self.id,
+                    self.ttbr0[1] >> 48,
+                    pc,
+                    svc,
+                    self.x[0],
+                    self.x[1],
+                    self.x[2]
+                );
+            }
+        }
         if new_el > self.el {
             // Illegal return: stay, set IL
             self.il = true;
@@ -497,6 +519,18 @@ impl Core {
         self.spsel = spsr & 1 != 0;
         self.pc = ret;
         Ok(())
+    }
+
+    /// Read guest memory through the EL0 translation (best effort, for logs).
+    pub fn read_el0_bytes(&mut self, bus: &mut Bus, va: u64, len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len as u64 {
+            match self.translate_raw(bus, va + i, mmu::Access::Read, 0) {
+                Ok(pa) => out.push(bus.read(pa, 1, self.id) as u8),
+                Err(_) => break,
+            }
+        }
+        out
     }
 
     // --- execution ----------------------------------------------------------

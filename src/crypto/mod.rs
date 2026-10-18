@@ -4,3 +4,4 @@
 pub mod aes;
 pub mod bignum;
 pub mod sha;
+pub mod xts;

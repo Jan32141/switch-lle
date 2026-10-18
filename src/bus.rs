@@ -148,6 +148,9 @@ fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> 
     f(&mut dev.unknown, a as u32)
 }
 
+/// Tegra interrupt number of the Security Engine.
+const SE_IRQ: usize = 58;
+
 /// Tegra interrupt numbers of SDMMC1..4.
 const SDMMC_IRQS: [usize; 4] = [14, 15, 19, 31];
 
@@ -368,6 +371,10 @@ impl Bus {
         }
         if size >= 4 && addr & 3 == 0 {
             route(&mut self.dev, addr, |d, off| d.write(off, val, &mut ctx));
+            if (SE_BASE..SE_BASE + 0x2000).contains(&addr) {
+                let level = self.dev.se.interrupt_line();
+                self.dev.gic.set_spi(SE_IRQ, level);
+            }
             // A finished TSEC run leaves its derived keys in the SE.
             if self.dev.tsec.pending_keys {
                 self.dev.tsec.pending_keys = false;
