@@ -453,6 +453,7 @@ mod tests {
                     irom: Ram::new(0x100),
                     iram: Ram::new(0x40000),
                     dram: SparseRam::new(0x100000),
+                    tzram: Ram::new(0x100),
                     irom_enabled: true,
                 },
                 clock: Clock { ticks: 0, ticks_per_us: 1 },

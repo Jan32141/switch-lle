@@ -24,6 +24,8 @@ pub struct Devices {
     pub mc: mc::Mc,
     pub emc: mc::Emc,
     pub display: [display::Display; 2],
+    pub dsi: [dsi::Dsi; 2],
+    pub bpmp_cache: bpmp_cache::BpmpCache,
     pub gic: Gic,
     pub i2c: [i2c::I2c; 6],
     pub se: se::SecurityEngine,
@@ -59,6 +61,8 @@ impl Devices {
             mc: mc::Mc::new(dram_mb),
             emc: mc::Emc::new(),
             display: [display::Display::new(), display::Display::new()],
+            dsi: Default::default(),
+            bpmp_cache: Default::default(),
             gic: Gic::new(),
             i2c,
             se: se::SecurityEngine::new("SE"),
@@ -86,6 +90,9 @@ fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> 
             let mut p = GicPort { gic: &mut dev.gic, region: GicRegion::CpuInterface };
             return f(&mut p, (a - GICC_BASE) as u32);
         }
+        0x5004_0000..=0x5004_0fff => at!(&mut dev.bpmp_cache, BPMP_CACHE_BASE),
+        0x5430_0000..=0x5433_ffff => at!(&mut dev.dsi[0], 0x5430_0000),
+        0x5440_0000..=0x5443_ffff => at!(&mut dev.dsi[1], 0x5440_0000),
         0x5420_0000..=0x5423_ffff => at!(&mut dev.display[0], DISPLAY_A_BASE),
         0x5424_0000..=0x5427_ffff => at!(&mut dev.display[1], DISPLAY_B_BASE),
         0x6000_4000..=0x6000_4fff => at!(&mut dev.ictlr, ICTLR_BASE),
@@ -150,6 +157,7 @@ impl Bus {
                 irom: Ram::new(IROM_SIZE as usize),
                 iram: Ram::new(IRAM_SIZE as usize),
                 dram: SparseRam::new(dram_size),
+                tzram: Ram::new(TZRAM_SIZE as usize),
                 irom_enabled: true,
             },
             dev: Devices::new(mariko, (dram_size >> 20) as u32),
@@ -225,6 +233,9 @@ impl Bus {
     }
 
     fn read_slow(&mut self, addr: u64, size: usize, cpu: usize) -> u64 {
+        if addr >= TZRAM_BASE && addr + size as u64 <= TZRAM_BASE + TZRAM_SIZE {
+            return self.mem.tzram.read((addr - TZRAM_BASE) as usize, size);
+        }
         if size == 8 {
             let lo = self.read_slow(addr, 4, cpu);
             let hi = self.read_slow(addr + 4, 4, cpu);
@@ -251,6 +262,9 @@ impl Bus {
     }
 
     fn write_slow(&mut self, addr: u64, size: usize, val: u64, cpu: usize) {
+        if addr >= TZRAM_BASE && addr + size as u64 <= TZRAM_BASE + TZRAM_SIZE {
+            return self.mem.tzram.write((addr - TZRAM_BASE) as usize, size, val);
+        }
         if size == 8 {
             self.write_slow(addr, 4, val & 0xffff_ffff, cpu);
             self.write_slow(addr + 4, 4, val >> 32, cpu);

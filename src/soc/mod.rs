@@ -6,8 +6,10 @@
 //! Tegra drivers) – no code from any existing emulator or firmware.
 
 pub mod apb_misc;
+pub mod bpmp_cache;
 pub mod car;
 pub mod display;
+pub mod dsi;
 pub mod evp;
 pub mod flow;
 pub mod fuse;
@@ -81,6 +83,7 @@ pub struct PhysMem {
     pub irom: Ram,
     pub iram: Ram,
     pub dram: SparseRam,
+    pub tzram: Ram,
     /// When the BootROM disables IROM access (SB_PIROM_START) reads return 0.
     pub irom_enabled: bool,
 }
@@ -100,6 +103,10 @@ impl PhysMem {
             let o = (addr - map::IROM_BASE) as usize;
             out.copy_from_slice(&self.irom.data[o..o + out.len()]);
             true
+        } else if addr >= map::TZRAM_BASE && addr + len <= map::TZRAM_BASE + map::TZRAM_SIZE {
+            let o = (addr - map::TZRAM_BASE) as usize;
+            out.copy_from_slice(&self.tzram.data[o..o + out.len()]);
+            true
         } else {
             crate::warn!("DMA read from non-RAM address {:#x} (+{:#x})", addr, len);
             out.fill(0);
@@ -115,6 +122,10 @@ impl PhysMem {
             true
         } else if addr >= map::DRAM_BASE && addr + len <= map::DRAM_BASE + self.dram.size() {
             self.dram.write_bytes(addr - map::DRAM_BASE, data);
+            true
+        } else if addr >= map::TZRAM_BASE && addr + len <= map::TZRAM_BASE + map::TZRAM_SIZE {
+            let o = (addr - map::TZRAM_BASE) as usize;
+            self.tzram.data[o..o + data.len()].copy_from_slice(data);
             true
         } else {
             crate::warn!("DMA write to non-RAM address {:#x} (+{:#x})", addr, len);

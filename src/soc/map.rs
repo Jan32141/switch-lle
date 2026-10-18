@@ -5,6 +5,9 @@ pub const IROM_SIZE: u64 = 0x0001_8000; // 96 KiB BootROM
 pub const IRAM_BASE: u64 = 0x4000_0000;
 pub const IRAM_SIZE: u64 = 0x0004_0000; // IRAM A..D, 256 KiB
 pub const DRAM_BASE: u64 = 0x8000_0000;
+/// TrustZone secure SRAM (64 KiB), used by the Secure Monitor.
+pub const TZRAM_BASE: u64 = 0x7c01_0000;
+pub const TZRAM_SIZE: u64 = 0x0001_0000;
 
 /// Where the BootROM's RCM handler places a received payload and jumps to.
 pub const RCM_PAYLOAD_ADDR: u64 = 0x4001_0000;

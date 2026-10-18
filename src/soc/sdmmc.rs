@@ -558,7 +558,12 @@ impl Sdmmc {
         let blk_size = self.blk_size();
         let blk_count = if tm & TM_MULTI != 0 {
             if tm & TM_BLK_CNT_EN != 0 {
-                self.r16(BLOCK_COUNT) as usize
+                let c16 = self.r16(BLOCK_COUNT) as usize;
+                if self.host_v4() && c16 == 0 {
+                    self.r32(SDMA_ADDR) as usize // 32-bit block count
+                } else {
+                    c16
+                }
             } else {
                 1
             }
@@ -643,6 +648,36 @@ impl Sdmmc {
         (self.r8(HOST_CONTROL) >> 3) & 3
     }
 
+    /// SDHCI v4: with Host Version 4 Enable set, SDMA uses the ADMA System
+    /// Address register and register 0x00 becomes a 32-bit block count.
+    fn host_v4(&self) -> bool {
+        self.r16(HOST_CONTROL2) & (1 << 12) != 0
+    }
+
+    fn sdma_addr(&self) -> u64 {
+        if self.host_v4() {
+            let lo = self.r32(ADMA_ADDR) as u64;
+            if self.r16(HOST_CONTROL2) & (1 << 13) != 0 {
+                lo | ((self.r32(ADMA_ADDR + 4) as u64) << 32)
+            } else {
+                lo
+            }
+        } else {
+            self.r32(SDMA_ADDR) as u64
+        }
+    }
+
+    fn set_sdma_addr(&mut self, a: u64) {
+        if self.host_v4() {
+            self.w32(ADMA_ADDR, a as u32);
+            if self.r16(HOST_CONTROL2) & (1 << 13) != 0 {
+                self.w32(ADMA_ADDR + 4, (a >> 32) as u32);
+            }
+        } else {
+            self.w32(SDMA_ADDR, a as u32);
+        }
+    }
+
     fn adma_descriptors(&self, ctx: &mut Ctx) -> Vec<(u64, usize)> {
         let mut out = Vec::new();
         let is64 = self.dma_mode() == 3 || self.r16(HOST_CONTROL2) & (1 << 13) != 0;
@@ -706,9 +741,9 @@ impl Sdmmc {
                 off += n;
             }
         } else {
-            let addr = self.r32(SDMA_ADDR) as u64;
+            let addr = self.sdma_addr();
             ctx.mem.write_bytes(addr, data);
-            self.w32(SDMA_ADDR, (addr + data.len() as u64) as u32);
+            self.set_sdma_addr(addr + data.len() as u64);
         }
     }
 
@@ -725,9 +760,9 @@ impl Sdmmc {
                 off += n;
             }
         } else {
-            let addr = self.r32(SDMA_ADDR) as u64;
+            let addr = self.sdma_addr();
             ctx.mem.read_bytes(addr, &mut buf);
-            self.w32(SDMA_ADDR, (addr + len as u64) as u32);
+            self.set_sdma_addr(addr + len as u64);
         }
         buf
     }
@@ -1009,6 +1044,15 @@ mod tests {
         cmd(&mut bus, 17, 7, 0x3a, TM_READ_FLAG | TM_DMA_EN as u32);
         bus.read_bytes(0x8000_4000, &mut buf);
         assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 0xa5a5_0001);
+
+        // SDHCI v4 mode: SDMA takes its address from the ADMA address register.
+        w16(&mut bus, HOST_CONTROL2, 1 << 12);
+        w32(&mut bus, ADMA_ADDR, 0x8000_5000);
+        cmd(&mut bus, 17, 3, 0x3a, TM_READ_FLAG | TM_DMA_EN as u32);
+        bus.read_bytes(0x8000_5000, &mut buf);
+        assert_eq!(buf, expected_boot0(3, 512));
+        assert_eq!(r32(&mut bus, ADMA_ADDR), 0x8000_5200, "address advances past the transfer");
+        w16(&mut bus, HOST_CONTROL2, 0);
 
         // Unknown command reports a timeout error.
         w32(&mut bus, 0x30, 0xffff_ffff);
