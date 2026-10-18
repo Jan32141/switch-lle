@@ -27,6 +27,7 @@ pub mod stub;
 pub mod sysctr;
 pub mod sysreg;
 pub mod timer;
+pub mod touch;
 pub mod uart;
 pub mod vic;
 

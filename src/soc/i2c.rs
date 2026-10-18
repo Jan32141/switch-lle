@@ -191,13 +191,13 @@ impl I2c {
                         w[..c.len()].copy_from_slice(c);
                         self.rx.push_back(u32::from_le_bytes(w));
                     }
-                    status |= (len as u32 & 0xfff) << 4;
+                    status |= ((len as u32 - 1) & 0xfff) << 4; // TRANSFER_BYTENUM: last byte index
                 }
                 Some(dev) => {
                     let buf: Vec<u8> = words[3..].iter().flat_map(|w| w.to_le_bytes()).take(len).collect();
                     crate::trace!("I2C{}: packet write {:#04x} ({}) <- {:02x?}", self.index, addr, dev.name(), buf);
                     dev.write(&buf, ctx);
-                    status |= (len as u32 & 0xfff) << 4;
+                    status |= ((len as u32 - 1) & 0xfff) << 4; // TRANSFER_BYTENUM: last byte index
                 }
             }
             self.pkt_status = status;

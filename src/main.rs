@@ -6,6 +6,7 @@ use switch_lle::loader::{self, BootMode, Config};
 use switch_lle::log::{self, Level};
 use switch_lle::machine::StopReason;
 use switch_lle::soc::display;
+use switch_lle::soc::touch::TouchState;
 
 const USAGE: &str = "\
 switch-lle - low-level Nintendo Switch (Tegra X1) emulator
@@ -41,7 +42,10 @@ EXECUTION:
 
 DISPLAY:
     --window                       show the emulated screen in a window (X11/XWayland);
-                                   closing it stops the emulator
+                                   the left mouse button is your finger on the
+                                   touchscreen; closing the window stops the emulator
+    --tap <x>,<y>@<ms>[+<dur>]     touch the screen at (x, y) (1280x720 landscape) at
+                                   <ms> of emulated time for <dur> ms (default 100)
 
 DEBUG OUTPUT:
     --log <error|warn|info|debug|trace>
@@ -92,6 +96,8 @@ struct Options {
     profile: bool,
     fb_raw: bool,
     window: bool,
+    /// Scripted taps: (x, y, at ms of emulated time, duration ms)
+    taps: Vec<(u32, u32, u64, u64)>,
     dump_iram: Option<PathBuf>,
     dump_mem: Vec<(u64, usize, PathBuf)>,
     quiet_uart: bool,
@@ -120,6 +126,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         profile: false,
         fb_raw: false,
         window: false,
+        taps: vec![],
         dump_iram: None,
         dump_mem: vec![],
         quiet_uart: false,
@@ -176,6 +183,15 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--profile" => o.profile = true,
             "--fb-raw" => o.fb_raw = true,
             "--window" => o.window = true,
+            "--tap" => {
+                // x,y@ms[+duration]
+                let v = next(&mut it, &a)?;
+                let bad = || format!("--tap expects x,y@ms[+duration], got '{}'", v);
+                let (pos, when) = v.split_once('@').ok_or_else(bad)?;
+                let (x, y) = pos.split_once(',').ok_or_else(bad)?;
+                let (at, dur) = when.split_once('+').unwrap_or((when, "100"));
+                o.taps.push((parse_num(x)? as u32, parse_num(y)? as u32, parse_num(at)?, parse_num(dur)?));
+            }
             "--fb-every" => o.fb_every_ms = parse_num(&next(&mut it, &a)?)?,
             "--dump-mem" => {
                 let v = next(&mut it, &a)?;
@@ -297,10 +313,30 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
         let limit = m.total_instructions() + 1_000_000;
         let limit = o.max_instr.map_or(limit, |max| limit.min(max));
         let r = m.run(Some(limit));
+        // Scripted taps
+        let now_ms = m.bus.clock.us() / 1000;
+        for &(x, y, at, dur) in &o.taps {
+            if now_ms >= at && now_ms < at + dur {
+                *m.bus.dev.touch.borrow_mut() = TouchState { down: true, x, y };
+            } else if now_ms >= at + dur && now_ms < at + dur + 50 && m.bus.dev.touch.borrow().down {
+                m.bus.dev.touch.borrow_mut().down = false;
+            }
+        }
         if let Some(win) = window.as_mut() {
+            use switch_lle::window::Event;
             for ev in win.poll_events() {
-                if ev == switch_lle::window::Event::Close {
-                    return StopReason::Interrupted;
+                match ev {
+                    Event::Close => return StopReason::Interrupted,
+                    // Left mouse button = finger on the touchscreen.
+                    Event::Button { x, y, button: 1, pressed } => {
+                        *m.bus.dev.touch.borrow_mut() =
+                            TouchState { down: pressed, x: x.clamp(0, 1279) as u32, y: y.clamp(0, 719) as u32 };
+                    }
+                    Event::Motion { x, y, buttons } if buttons & 0x100 != 0 => {
+                        *m.bus.dev.touch.borrow_mut() =
+                            TouchState { down: true, x: x.clamp(0, 1279) as u32, y: y.clamp(0, 719) as u32 };
+                    }
+                    _ => {}
                 }
             }
             if last_present.elapsed() >= std::time::Duration::from_millis(33) {
@@ -407,7 +443,7 @@ fn main() -> ExitCode {
     let reason = match reason {
         Some(r) => r,
         None if o.profile => run_with_profile(&mut m, &o),
-        None if o.fb_every_ms > 0 || o.window => run_with_snapshots(&mut m, &o),
+        None if o.fb_every_ms > 0 || o.window || !o.taps.is_empty() => run_with_snapshots(&mut m, &o),
         None => m.run(o.max_instr),
     };
     let elapsed = t0.elapsed();

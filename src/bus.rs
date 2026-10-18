@@ -28,6 +28,8 @@ pub struct Devices {
     pub dsi: [dsi::Dsi; 2],
     pub bpmp_cache: bpmp_cache::BpmpCache,
     pub vic: vic::Vic,
+    /// Finger on the touchscreen (driven by the front end).
+    pub touch: touch::SharedTouch,
     pub gic: Gic,
     pub i2c: [i2c::I2c; 6],
     pub se: se::SecurityEngine,
@@ -47,6 +49,8 @@ impl Devices {
             let (a, b) = i2c.split_at_mut(4);
             i2c::attach_board_devices(&mut a[0], &mut b[0]);
         }
+        let touch: touch::SharedTouch = Default::default();
+        i2c[2].attach(touch::STMFTS_ADDR, Box::new(touch::Stmfts::new(touch.clone())));
         Devices {
             car: car::Car::new(),
             pmc: pmc::Pmc::new(),
@@ -67,6 +71,7 @@ impl Devices {
             dsi: Default::default(),
             bpmp_cache: Default::default(),
             vic: Default::default(),
+            touch,
             gic: Gic::new(),
             i2c,
             se: se::SecurityEngine::new("SE"),
