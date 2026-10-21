@@ -2,6 +2,11 @@
 //! interface at 0x50042000. Per-CPU banking of SGIs/PPIs and of the whole
 //! CPU interface follows the GICv2 architecture specification.
 //!
+//! Security Extensions: group 0 interrupts are secure (the secure monitor
+//! takes them as FIQs) and invisible to non-secure accesses, which see the
+//! non-secure views of GICD_CTLR, GICC_CTLR, priorities and the PMR. The bus
+//! records each core's security state in `ns` before its accesses.
+//!
 //! Interrupt ids: 0..15 SGI, 16..31 PPI (26 hyp timer, 27 virtual timer,
 //! 29 secure phys timer, 30 non-secure phys timer), 32.. SPIs
 //! (SPI n = Tegra interrupt line n).
@@ -40,6 +45,8 @@ pub struct Gic {
     bpr: [u32; NUM_CPUS],
     /// Stack of (irq, priority) currently active per CPU.
     active_stack: [Vec<(u32, u8)>; NUM_CPUS],
+    /// Whether each CPU's current accesses are non-secure.
+    pub ns: [bool; NUM_CPUS],
 }
 
 pub enum GicRegion {
@@ -57,6 +64,7 @@ impl Gic {
             pmr: [0; NUM_CPUS],
             bpr: [0; NUM_CPUS],
             active_stack: Default::default(),
+            ns: [false; NUM_CPUS],
         }
     }
 
@@ -110,6 +118,9 @@ impl Gic {
             if !s.enabled || s.active || !Self::is_pending(s) {
                 continue;
             }
+            if self.dist_ctlr & (1 << s.group1 as u32) == 0 {
+                continue;
+            }
             if id >= 32 && s.targets & (1 << cpu) == 0 {
                 continue;
             }
@@ -127,7 +138,11 @@ impl Gic {
             return (false, false);
         }
         match self.highest_pending(cpu) {
-            Some((_, prio, group1)) if prio < self.pmr[cpu] && prio < self.running_priority(cpu) => {
+            Some((_, prio, group1))
+                if prio < self.pmr[cpu]
+                    && prio < self.running_priority(cpu)
+                    && ctlr & (1 << group1 as u32) != 0 =>
+            {
                 let fiq_en = ctlr & (1 << 3) != 0;
                 if !group1 && fiq_en {
                     (false, true)
@@ -139,8 +154,13 @@ impl Gic {
         }
     }
 
-    fn acknowledge(&mut self, cpu: usize) -> u32 {
+    fn acknowledge(&mut self, cpu: usize, alias: bool) -> u32 {
         match self.highest_pending(cpu) {
+            // A non-secure read (or the secure alias register) acknowledges
+            // only group 1; a secure GICC_IAR read reports group 1 as 1022
+            // unless AckCtl is set.
+            Some((_, _, false)) if self.ns[cpu] || alias => SPURIOUS,
+            Some((_, _, true)) if !self.ns[cpu] && !alias && self.cpu_ctlr[cpu] & (1 << 2) == 0 => 1022,
             Some((id, prio, _)) if prio < self.pmr[cpu] && prio < self.running_priority(cpu) => {
                 let s = self.st(cpu, id as usize);
                 s.pending = false;
@@ -170,6 +190,8 @@ impl Gic {
 
     fn send_sgi(&mut self, src: usize, val: u32) {
         let id = (val & 0xf) as usize;
+        // Non-secure writes (and secure ones with NSATT) raise only group 1 SGIs.
+        let group1 = self.ns[src] || val & (1 << 15) != 0;
         let filter = (val >> 24) & 3;
         let list = (val >> 16) & 0xff;
         for cpu in 0..NUM_CPUS {
@@ -179,7 +201,7 @@ impl Gic {
                 2 => cpu == src,
                 _ => false,
             };
-            if hit {
+            if hit && self.banked[cpu][id].group1 == group1 {
                 let s = &mut self.banked[cpu][id];
                 s.pending = true;
                 s.sgi_source = src as u8;
@@ -189,10 +211,15 @@ impl Gic {
 
     // --- bit-array register helpers -------------------------------------
 
+    /// Group 0 interrupts are not accessible to non-secure accesses.
+    fn hidden(&self, cpu: usize, id: usize) -> bool {
+        self.ns[cpu] && !self.st_ref(cpu, id).group1
+    }
+
     fn read_bits(&self, cpu: usize, base_id: usize, f: impl Fn(&IrqState) -> bool) -> u32 {
         (0..32).fold(0, |acc, b| {
             let id = base_id + b;
-            if id < NUM_IRQS && f(self.st_ref(cpu, id)) {
+            if id < NUM_IRQS && !self.hidden(cpu, id) && f(self.st_ref(cpu, id)) {
                 acc | (1 << b)
             } else {
                 acc
@@ -203,7 +230,7 @@ impl Gic {
     fn write_bits(&mut self, cpu: usize, base_id: usize, val: u32, f: impl Fn(&mut IrqState, bool)) {
         for b in 0..32 {
             let id = base_id + b;
-            if id < NUM_IRQS {
+            if id < NUM_IRQS && !self.hidden(cpu, id) {
                 f(self.st(cpu, id), val & (1 << b) != 0);
             }
         }
@@ -212,9 +239,11 @@ impl Gic {
     pub fn dist_read(&mut self, cpu: usize, off: u32) -> u32 {
         let o = off as usize;
         match o {
+            0x000 if self.ns[cpu] => (self.dist_ctlr >> 1) & 1,
             0x000 => self.dist_ctlr,
             0x004 => ((NUM_IRQS / 32 - 1) as u32) | (((NUM_CPUS - 1) as u32) << 5),
             0x008 => 0x0200_043b, // ARM GIC-400
+            0x080..=0x0fc if self.ns[cpu] => 0,
             0x080..=0x0fc => self.read_bits(cpu, (o - 0x080) * 8, |s| s.group1),
             0x100..=0x17c => self.read_bits(cpu, (o - 0x100) * 8, |s| s.enabled),
             0x180..=0x1fc => self.read_bits(cpu, (o - 0x180) * 8, |s| s.enabled),
@@ -224,8 +253,10 @@ impl Gic {
             0x380..=0x3fc => self.read_bits(cpu, (o - 0x380) * 8, |s| s.active),
             0x400..=0x7f8 => (0..4).fold(0, |acc, i| {
                 let id = o - 0x400 + i;
-                if id < NUM_IRQS {
-                    acc | ((self.st_ref(cpu, id).priority as u32) << (8 * i))
+                if id < NUM_IRQS && !self.hidden(cpu, id) {
+                    let p = self.st_ref(cpu, id).priority;
+                    let p = if self.ns[cpu] { p << 1 } else { p };
+                    acc | ((p as u32) << (8 * i))
                 } else {
                     acc
                 }
@@ -257,7 +288,9 @@ impl Gic {
     pub fn dist_write(&mut self, cpu: usize, off: u32, val: u32) {
         let o = off as usize;
         match o {
+            0x000 if self.ns[cpu] => self.dist_ctlr = (self.dist_ctlr & 1) | ((val & 1) << 1),
             0x000 => self.dist_ctlr = val & 3,
+            0x080..=0x0fc if self.ns[cpu] => {}
             0x080..=0x0fc => self.write_bits(cpu, (o - 0x080) * 8, val, |s, b| s.group1 = b),
             0x100..=0x17c => self.write_bits(cpu, (o - 0x100) * 8, val, |s, b| s.enabled |= b),
             0x180..=0x1fc => self.write_bits(cpu, (o - 0x180) * 8, val, |s, b| s.enabled &= !b),
@@ -268,15 +301,17 @@ impl Gic {
             0x400..=0x7f8 => {
                 for i in 0..4 {
                     let id = o - 0x400 + i;
-                    if id < NUM_IRQS {
-                        self.st(cpu, id).priority = (val >> (8 * i)) as u8;
+                    if id < NUM_IRQS && !self.hidden(cpu, id) {
+                        let p = (val >> (8 * i)) as u8;
+                        // Non-secure priorities occupy the lower half.
+                        self.st(cpu, id).priority = if self.ns[cpu] { 0x80 | (p >> 1) } else { p };
                     }
                 }
             }
             0x800..=0xbf8 => {
                 for i in 0..4 {
                     let id = o - 0x800 + i;
-                    if (32..NUM_IRQS).contains(&id) {
+                    if (32..NUM_IRQS).contains(&id) && !self.hidden(cpu, id) {
                         self.st(cpu, id).targets = (val >> (8 * i)) as u8;
                     }
                 }
@@ -284,7 +319,7 @@ impl Gic {
             0xc00..=0xcfc => {
                 for i in 0..16 {
                     let id = (o - 0xc00) * 4 + i;
-                    if (16..NUM_IRQS).contains(&id) {
+                    if (16..NUM_IRQS).contains(&id) && !self.hidden(cpu, id) {
                         self.st(cpu, id).edge = (val >> (2 * i)) & 2 != 0;
                     }
                 }
@@ -296,10 +331,13 @@ impl Gic {
 
     pub fn cpu_read(&mut self, cpu: usize, off: u32) -> u32 {
         match off {
+            0x00 if self.ns[cpu] => (self.cpu_ctlr[cpu] >> 1) & 1,
             0x00 => self.cpu_ctlr[cpu],
+            0x04 if self.ns[cpu] => if self.pmr[cpu] & 0x80 != 0 { ((self.pmr[cpu] as u32) << 1) & 0xff } else { 0 },
             0x04 => self.pmr[cpu] as u32,
             0x08 => self.bpr[cpu],
-            0x0c | 0x20 => self.acknowledge(cpu),
+            0x0c => self.acknowledge(cpu, false),
+            0x20 => self.acknowledge(cpu, true),
             0x14 => self.running_priority(cpu) as u32,
             0x18 | 0x28 => self.highest_pending(cpu).map(|(id, _, _)| id).unwrap_or(SPURIOUS),
             0xfc => 0x0202_043b,
@@ -309,7 +347,14 @@ impl Gic {
 
     pub fn cpu_write(&mut self, cpu: usize, off: u32, val: u32) {
         match off {
+            0x00 if self.ns[cpu] => self.cpu_ctlr[cpu] = (self.cpu_ctlr[cpu] & !2) | ((val & 1) << 1),
             0x00 => self.cpu_ctlr[cpu] = val,
+            0x04 if self.ns[cpu] => {
+                // Non-secure writes can only set a mask in the lower half.
+                if self.pmr[cpu] & 0x80 != 0 {
+                    self.pmr[cpu] = 0x80 | ((val as u8) >> 1);
+                }
+            }
             0x04 => self.pmr[cpu] = val as u8,
             0x08 => self.bpr[cpu] = val & 7,
             0x10 | 0x24 | 0x1000 => self.end_of_interrupt(cpu, val),

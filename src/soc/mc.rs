@@ -16,6 +16,8 @@ pub const MC_SMMU_TLB_FLUSH: u32 = 0x030;
 pub const MC_SMMU_PTC_FLUSH: u32 = 0x034;
 /// MC_SMMU_SDMMC1A_ASID .. SDMMC4A_ASID: [31] translation enable, [6:0] ASID.
 pub const MC_SMMU_SDMMC_ASID: [u32; 4] = [0xa94, 0xa98, 0xa9c, 0xaa0];
+/// MC_SMMU_SE_ASID: the Security Engine's DMA client.
+pub const MC_SMMU_SE_ASID: u32 = 0xabc;
 
 const SMMU_ASIDS: usize = 128;
 /// PTB_DATA / PDE / PTE attribute bits: [31] readable, [30] writable,

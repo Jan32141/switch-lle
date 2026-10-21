@@ -220,6 +220,26 @@ impl Bus {
         }
     }
 
+    /// SMMU page directory for DMA by the device whose registers are at
+    /// `addr` (None = untranslated physical addresses).
+    fn dma_page_dir(&self, addr: u64) -> Option<u64> {
+        if let Some((i, _)) = sdmmc_index(addr) {
+            self.dev.mc.smmu_client_pd(mc::MC_SMMU_SDMMC_ASID[i])
+        } else if (SE_BASE..SE_BASE + 0x2000).contains(&addr) {
+            self.dev.mc.smmu_client_pd(mc::MC_SMMU_SE_ASID)
+        } else {
+            None
+        }
+    }
+
+    /// Record whether a CCPLEX core's following accesses are non-secure.
+    #[inline]
+    pub fn set_cpu_ns(&mut self, cpu: usize, ns: bool) {
+        if let Some(v) = self.dev.gic.ns.get_mut(cpu) {
+            *v = ns;
+        }
+    }
+
     /// Is `addr` normal RAM (cacheable memory, not MMIO)?
     #[inline]
     pub fn is_ram(&self, addr: u64) -> bool {
@@ -314,7 +334,7 @@ impl Bus {
         if cpu == REQ_BPMP {
             self.clock.ticks += self.mmio_latency;
         }
-        let iommu = sdmmc_index(addr).and_then(|(i, _)| self.dev.mc.smmu_client_pd(mc::MC_SMMU_SDMMC_ASID[i]));
+        let iommu = self.dma_page_dir(addr);
         let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu, iommu };
         let v = if let Some((i, off)) = sdmmc_index(addr) {
             let v = self.dev.sdmmc[i].read_sized(off, size, &mut ctx);
@@ -354,7 +374,7 @@ impl Bus {
         if self.trace_mmio && self.trace_range.is_none_or(|(lo, hi)| (lo..hi).contains(&addr)) {
             crate::info!("mmio w{} [{:#010x}] <- {:#x} (cpu {})", size * 8, addr, val, cpu);
         }
-        let iommu = sdmmc_index(addr).and_then(|(i, _)| self.dev.mc.smmu_client_pd(mc::MC_SMMU_SDMMC_ASID[i]));
+        let iommu = self.dma_page_dir(addr);
         let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu, iommu };
         if let Some((i, off)) = sdmmc_index(addr) {
             self.dev.sdmmc[i].write_sized(off, size, val as u32, &mut ctx);

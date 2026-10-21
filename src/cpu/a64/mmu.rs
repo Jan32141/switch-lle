@@ -312,6 +312,7 @@ impl Core {
             }
             return Ok(v);
         }
+        bus.set_cpu_ns(self.id, self.is_ns());
         Ok(bus.read(pa, size, self.id))
     }
 
@@ -328,6 +329,7 @@ impl Core {
             return Ok(());
         }
         let pa = self.translate(bus, va, Access::Write)?;
+        bus.set_cpu_ns(self.id, self.is_ns());
         bus.write(pa, size, val, self.id);
         Ok(())
     }

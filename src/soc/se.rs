@@ -28,7 +28,7 @@
 //!   0x424 RSA_KEYTABLE_DATA     0x428.. RSA_OUTPUT[64]
 //!   0x800 STATUS (0 = idle)     0x804 ERR_STATUS
 
-use super::{Ctx, Mmio, RegFile};
+use super::{map, Ctx, Mmio, RegFile};
 use crate::crypto::aes::Aes;
 use crate::crypto::bignum;
 use crate::crypto::sha::{Sha, ShaKind};
@@ -171,18 +171,45 @@ impl SecurityEngine {
         (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8
     }
 
+    /// Whether `addr` is in secure on-chip memory, which the secure
+    /// monitor hands to the engine by physical address.
+    fn is_secure_mem(addr: u32) -> bool {
+        let a = addr as u64;
+        (map::IRAM_BASE..map::IRAM_BASE + map::IRAM_SIZE).contains(&a)
+            || (map::TZRAM_BASE..map::TZRAM_BASE + map::TZRAM_SIZE).contains(&a)
+    }
+
+    /// Engine memory read: linked lists and buffers are device addresses
+    /// (through the SMMU when the SE client is translated, as for the
+    /// buffers spl maps), except for secure memory.
+    fn dma_read(ctx: &mut Ctx, addr: u32, out: &mut [u8]) {
+        if Self::is_secure_mem(addr) {
+            ctx.mem.read_bytes(addr as u64, out);
+        } else {
+            ctx.dma_read(addr as u64, out);
+        }
+    }
+
+    fn dma_write(ctx: &mut Ctx, addr: u32, data: &[u8]) {
+        if Self::is_secure_mem(addr) {
+            ctx.mem.write_bytes(addr as u64, data);
+        } else {
+            ctx.dma_write(addr as u64, data);
+        }
+    }
+
     /// Gather the buffer described by an SE linked list.
     fn read_ll(ctx: &mut Ctx, ll_addr: u32) -> Vec<(u32, u32)> {
         if ll_addr == 0 {
             return Vec::new();
         }
         let mut hdr = [0u8; 4];
-        ctx.mem.read_bytes(ll_addr as u64, &mut hdr);
+        Self::dma_read(ctx, ll_addr, &mut hdr);
         let n = u32::from_le_bytes(hdr) as usize + 1;
         let mut out = Vec::with_capacity(n);
         for i in 0..n.min(64) {
             let mut e = [0u8; 8];
-            ctx.mem.read_bytes(ll_addr as u64 + 4 + 8 * i as u64, &mut e);
+            Self::dma_read(ctx, ll_addr + 4 + 8 * i as u32, &mut e);
             out.push((
                 u32::from_le_bytes(e[0..4].try_into().unwrap()),
                 u32::from_le_bytes(e[4..8].try_into().unwrap()),
@@ -196,7 +223,7 @@ impl SecurityEngine {
         for (addr, size) in Self::read_ll(ctx, self.regs.get(IN_LL_ADDR)) {
             let start = data.len();
             data.resize(start + size as usize, 0);
-            ctx.mem.read_bytes(addr as u64, &mut data[start..]);
+            Self::dma_read(ctx, addr, &mut data[start..]);
         }
         data
     }
@@ -208,7 +235,7 @@ impl SecurityEngine {
                 break;
             }
             let n = (size as usize).min(data.len() - off);
-            ctx.mem.write_bytes(addr as u64, &data[off..off + n]);
+            Self::dma_write(ctx, addr, &data[off..off + n]);
             off += n;
         }
     }

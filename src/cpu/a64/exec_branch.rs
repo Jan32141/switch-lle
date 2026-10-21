@@ -41,7 +41,7 @@ impl Core {
             return Ok(());
         }
         if i & 0xfe00_0000 == 0xd600_0000 {
-            return self.branch_reg(i);
+            return self.branch_reg(bus, i);
         }
         if i & 0xff00_0000 == 0xd400_0000 {
             return self.exception_gen(bus, i);
@@ -52,7 +52,7 @@ impl Core {
         Err(self.undefined())
     }
 
-    fn branch_reg(&mut self, i: u32) -> Exec {
+    fn branch_reg(&mut self, bus: &mut Bus, i: u32) -> Exec {
         let opc = bits(i, 24, 21);
         let op2 = bits(i, 20, 16);
         let op3 = bits(i, 15, 10);
@@ -69,7 +69,7 @@ impl Core {
                 self.pc = t;
             }
             (2, 0, 0) => self.pc = self.xr(rn),
-            (4, 0, 0) if rn == 0x1f => return self.eret(),
+            (4, 0, 0) if rn == 0x1f => return self.eret(bus),
             (5, 0, 0) if rn == 0x1f => return Err(self.undefined()), // DRPS
             _ => return Err(self.undefined()),
         }
@@ -92,6 +92,18 @@ impl Core {
                         let n = (self.x[1] as usize).min(512);
                         let b = self.read_el0_bytes(bus, self.x[0], n);
                         extra = format!(" \"{}\"", String::from_utf8_lossy(&b).trim_end());
+                    } else if imm == 0x1f || imm == 0x71 {
+                        // ConnectToNamedPort(_, name) / ManageNamedPort(_, name, ..)
+                        let b = self.read_el0_bytes(bus, self.x[1], 12);
+                        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+                        extra = format!(" \"{}\"", String::from_utf8_lossy(&b[..end]));
+                    } else if imm == 0x21 || imm == 0x43 {
+                        // IPC: the message header and CMIF magic/command in TLS.
+                        let b = self.read_el0_bytes(bus, self.tpidrro_el0, 0x30);
+                        extra = String::from(" tls");
+                        for w in b.chunks_exact(4) {
+                            extra += &format!(" {:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+                        }
                     }
                     crate::info!(
                         "SVC core{} asid {:#x} pc {:#x} svc {:#04x} x0={:#x} x1={:#x} x2={:#x} x3={:#x}{}",
@@ -105,7 +117,11 @@ impl Core {
                         self.x[3],
                         extra
                     );
-                    self.pending_svc = Some((imm, self.cur_pc));
+                    let pend = (asid, imm, self.cur_pc);
+                    if self.pending_svc.len() >= 256 {
+                        self.pending_svc.remove(0);
+                    }
+                    self.pending_svc.push(pend);
                 }
                 let target = if self.el == 0 { self.default_sync_target() } else { self.el };
                 let esr = ((ec::SVC64 as u64) << 26) | (1 << 25) | imm as u64;

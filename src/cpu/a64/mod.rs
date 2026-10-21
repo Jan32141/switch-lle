@@ -136,7 +136,8 @@ pub struct Core {
     /// Log supervisor calls made from EL0 (Horizon system calls).
     pub trace_svc: bool,
     /// SVC awaiting its return to EL0 (for the trace): (number, pc).
-    pub pending_svc: Option<(u32, u64)>,
+    /// SVCs awaiting their return, for `--trace-svc`: (ASID, number, PC).
+    pub pending_svc: Vec<(u64, u32, u64)>,
     /// SMC from EL1 awaiting its return (for the trace): (function id, pc).
     pub pending_smc: Option<(u64, u64)>,
     pub cur_pc: u64,
@@ -209,7 +210,7 @@ impl Core {
             instructions: 0,
             trace: false,
             trace_svc: false,
-            pending_svc: None,
+            pending_svc: Vec::new(),
             pending_smc: None,
             cur_pc: 0,
             cur_instr: 0,
@@ -345,6 +346,12 @@ impl Core {
 
     // --- exceptions -------------------------------------------------------
 
+    /// Whether the core is in the non-secure state (EL3 is always secure).
+    #[inline]
+    pub fn is_ns(&self) -> bool {
+        self.el != 3 && self.scr_el3 & 1 != 0
+    }
+
     /// Is EL2 implemented and enabled for the current security state?
     pub fn el2_enabled(&self) -> bool {
         self.scr_el3 & 1 != 0 // NS: Cortex-A57 has no secure EL2
@@ -402,6 +409,17 @@ impl Core {
     /// Synchronous exception to the default target for the current EL.
     pub fn sync_exception(&mut self, ec: u32, iss: u32, far: Option<u64>, ret: u64) {
         let target = self.default_sync_target();
+        if self.trace_svc && self.el == 0 && ec != 0x15 {
+            crate::info!(
+                "EL0 exception core{} asid {:#x} pc {:#x} ec {:#x} iss {:#x} far {:#x}",
+                self.id,
+                self.ttbr0[1] >> 48,
+                ret,
+                ec,
+                iss,
+                far.unwrap_or(0)
+            );
+        }
         let esr = ((ec as u64) << 26) | (1 << 25) | iss as u64;
         self.take_exception(target, ExcKind::Sync, esr, far, ret);
     }
@@ -481,7 +499,7 @@ impl Core {
         self.irq_line || self.fiq_line
     }
 
-    pub fn eret(&mut self) -> Exec {
+    pub fn eret(&mut self, bus: &mut Bus) -> Exec {
         if self.el == 0 {
             return Err(self.undefined());
         }
@@ -506,17 +524,30 @@ impl Core {
                 );
             }
         }
-        if new_el == 0 {
-            if let Some((svc, pc)) = self.pending_svc.take() {
+        if new_el == 0 && !self.pending_svc.is_empty() {
+            // Match the return to the SVC by address space and return address.
+            let asid = self.ttbr0[1] >> 48;
+            if let Some(k) = self.pending_svc.iter().position(|&(a, _, pc)| a == asid && pc.wrapping_add(4) == ret) {
+                let (_, svc, pc) = self.pending_svc.remove(k);
+                let mut extra = String::new();
+                if svc == 0x21 || svc == 0x43 {
+                    // The IPC reply in TLS (CMIF magic and result).
+                    let b = self.read_el0_bytes(bus, self.tpidrro_el0, 0x30);
+                    extra = String::from(" tls");
+                    for w in b.chunks_exact(4) {
+                        extra += &format!(" {:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+                    }
+                }
                 crate::info!(
-                    "SVC ret core{} asid {:#x} pc {:#x} svc {:#04x} -> x0={:#x} x1={:#x} x2={:#x}",
+                    "SVC ret core{} asid {:#x} pc {:#x} svc {:#04x} -> x0={:#x} x1={:#x} x2={:#x}{}",
                     self.id,
-                    self.ttbr0[1] >> 48,
+                    asid,
                     pc,
                     svc,
                     self.x[0],
                     self.x[1],
-                    self.x[2]
+                    self.x[2],
+                    extra
                 );
             }
         }

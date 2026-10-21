@@ -50,9 +50,35 @@ pub fn total_size() -> u64 {
     off + size + 0x4400
 }
 
-/// "Microsoft basic data" partition type, as Nintendo uses for all.
-const TYPE_BASIC_DATA: [u8; 16] =
-    [0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7];
+/// Partition type GUIDs (in GPT byte order), one per `LAYOUT` entry. The
+/// system's FS finds partitions by these, not by name.
+const TYPE_GUIDS: [&str; 11] = [
+    "98109E25-64E2-4C95-8A77-414916F5BCEB", // PRODINFO
+    "F3056AEC-5449-494C-9F2C-5FDCB75B6E6E", // PRODINFOF
+    "5365DE36-911B-4BB4-8FF9-AA1EBCD73990", // BCPKG2-1-Normal-Main
+    "8455717B-BD2B-4162-8454-91695218FC38", // BCPKG2-2-Normal-Sub
+    "8ED6C9A6-9C48-490B-BBEB-001D17A4C0F7", // BCPKG2-3-SafeMode-Main
+    "5E99751C-56C9-47CC-AA30-B65039888917", // BCPKG2-4-SafeMode-Sub
+    "C447D9A2-24B7-468A-98C8-595CD077165A", // BCPKG2-5-Repair-Main
+    "9586E1A1-3AA2-4C90-91B3-2F4A5195B4D2", // BCPKG2-6-Repair-Sub
+    "A44F9F6B-4ED3-441F-A34A-56AAA136BC6A", // SAFE
+    "2B777F63-E842-47AF-94C4-25A7F18B2280", // SYSTEM
+    "ACB0CDF0-4F72-432D-AA0D-5388C733B224", // USER
+];
+
+/// Parse a GUID string into its mixed-endian on-disk form.
+fn parse_guid(s: &str) -> [u8; 16] {
+    let hex: Vec<u8> = s
+        .split('-')
+        .flat_map(|g| (0..g.len()).step_by(2).map(move |i| u8::from_str_radix(&g[i..i + 2], 16).unwrap()))
+        .collect();
+    let mut g = [0u8; 16];
+    g[0..4].copy_from_slice(&[hex[3], hex[2], hex[1], hex[0]]);
+    g[4..6].copy_from_slice(&[hex[5], hex[4]]);
+    g[6..8].copy_from_slice(&[hex[7], hex[6]]);
+    g[8..16].copy_from_slice(&hex[8..16]);
+    g
+}
 
 fn guid(n: u32) -> [u8; 16] {
     // Deterministic, unique per partition.
@@ -67,7 +93,7 @@ fn gpt_entries() -> Vec<u8> {
     let mut e = vec![0u8; 128 * 128];
     for (i, (name, off, size)) in LAYOUT.iter().enumerate() {
         let p = &mut e[i * 128..(i + 1) * 128];
-        p[0..16].copy_from_slice(&TYPE_BASIC_DATA);
+        p[0..16].copy_from_slice(&parse_guid(TYPE_GUIDS[i]));
         p[16..32].copy_from_slice(&guid(i as u32 + 1));
         p[32..40].copy_from_slice(&(off / SECTOR).to_le_bytes());
         p[40..48].copy_from_slice(&((off + size) / SECTOR - 1).to_le_bytes());
@@ -270,6 +296,10 @@ mod tests {
         // Second entry is PRODINFOF.
         let name: Vec<u16> = e[128 + 56..128 + 56 + 18].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         assert_eq!(String::from_utf16(&name).unwrap(), "PRODINFOF");
+        // SYSTEM's type GUID, in on-disk byte order.
+        assert_eq!(e[9 * 128..9 * 128 + 16], [
+            0x63, 0x7f, 0x77, 0x2b, 0x42, 0xe8, 0xaf, 0x47, 0x94, 0xc4, 0x25, 0xa7, 0xf1, 0x8b, 0x22, 0x80
+        ]);
         let mut b = [0u8; 4];
         s.read_at(0x80_0000 + PACKAGE2_OFFSET, &mut b);
         assert_eq!(b, [0xAB; 4]);
