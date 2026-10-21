@@ -136,6 +136,7 @@ impl Core {
                         self.x[2],
                         self.x[3]
                     );
+                    self.pending_smc = Some((self.x[0], self.cur_pc));
                 }
                 if self.el == 1 && self.el2_enabled() && self.hcr_el2 & (1 << 19) != 0 {
                     // HCR_EL2.TSC: trap to EL2, return to the SMC itself

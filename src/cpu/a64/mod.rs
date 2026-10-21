@@ -137,6 +137,8 @@ pub struct Core {
     pub trace_svc: bool,
     /// SVC awaiting its return to EL0 (for the trace): (number, pc).
     pub pending_svc: Option<(u32, u64)>,
+    /// SMC from EL1 awaiting its return (for the trace): (function id, pc).
+    pub pending_smc: Option<(u64, u64)>,
     pub cur_pc: u64,
     pub cur_instr: u32,
     pub breakpoints: Vec<u64>,
@@ -208,6 +210,7 @@ impl Core {
             trace: false,
             trace_svc: false,
             pending_svc: None,
+            pending_smc: None,
             cur_pc: 0,
             cur_instr: 0,
             breakpoints: Vec::new(),
@@ -491,6 +494,18 @@ impl Core {
             return Err(Abort);
         }
         let new_el = ((spsr >> 2) & 3) as u8;
+        if new_el == 1 && self.el == 3 {
+            if let Some((fid, pc)) = self.pending_smc.take() {
+                crate::info!(
+                    "SMC ret core{} pc {:#x} fid {:#x} -> x0={:#x} x1={:#x}",
+                    self.id,
+                    pc,
+                    fid,
+                    self.x[0],
+                    self.x[1]
+                );
+            }
+        }
         if new_el == 0 {
             if let Some((svc, pc)) = self.pending_svc.take() {
                 crate::info!(
