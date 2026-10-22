@@ -1,7 +1,9 @@
 //! Tiny levelled logger. Everything goes to stderr so that emulated UART
 //! output on stdout stays clean.
 
+use std::io::Write;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[repr(u8)]
@@ -24,11 +26,48 @@ pub fn enabled(l: Level) -> bool {
     l as u8 <= LEVEL.load(Ordering::Relaxed)
 }
 
+impl Level {
+    fn tag(self) -> &'static str {
+        match self {
+            Level::Error => "[error] ",
+            Level::Warn => "[warn ] ",
+            Level::Info => "[info ] ",
+            Level::Debug => "[debug] ",
+            Level::Trace => "[trace] ",
+        }
+    }
+}
+
+/// Log lines are collected in a large buffer instead of one unbuffered
+/// write per line; `flush` empties it (at exit, on panic, and whenever it
+/// fills up).
+static OUT: Mutex<Option<std::io::BufWriter<std::io::Stderr>>> = Mutex::new(None);
+
+#[doc(hidden)]
+pub fn write(l: Level, args: std::fmt::Arguments) {
+    let mut g = OUT.lock().unwrap_or_else(|e| e.into_inner());
+    let w = g.get_or_insert_with(|| std::io::BufWriter::with_capacity(1 << 20, std::io::stderr()));
+    let _ = w.write_all(l.tag().as_bytes());
+    let _ = w.write_fmt(args);
+    let _ = w.write_all(b"\n");
+    // Warnings and errors should not wait for the buffer to fill.
+    if l <= Level::Warn {
+        let _ = w.flush();
+    }
+}
+
+/// Write out buffered log lines.
+pub fn flush() {
+    if let Some(w) = OUT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let _ = w.flush();
+    }
+}
+
 #[macro_export]
 macro_rules! log_at {
     ($lvl:expr, $($arg:tt)*) => {
         if $crate::log::enabled($lvl) {
-            eprintln!("[{:5}] {}", format!("{:?}", $lvl).to_lowercase(), format_args!($($arg)*));
+            $crate::log::write($lvl, format_args!($($arg)*));
         }
     };
 }

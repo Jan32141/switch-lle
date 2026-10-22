@@ -47,6 +47,9 @@ pub struct Gic {
     active_stack: [Vec<(u32, u8)>; NUM_CPUS],
     /// Whether each CPU's current accesses are non-secure.
     pub ns: [bool; NUM_CPUS],
+    /// Cached `highest_pending` per CPU (None = recompute); every state
+    /// change clears it.
+    hp_cache: [std::cell::Cell<Option<Option<(u32, u8, bool)>>>; NUM_CPUS],
 }
 
 pub enum GicRegion {
@@ -65,6 +68,13 @@ impl Gic {
             bpr: [0; NUM_CPUS],
             active_stack: Default::default(),
             ns: [false; NUM_CPUS],
+            hp_cache: Default::default(),
+        }
+    }
+
+    fn invalidate(&self) {
+        for c in &self.hp_cache {
+            c.set(None);
         }
     }
 
@@ -86,16 +96,23 @@ impl Gic {
 
     /// Drive a private peripheral interrupt line (level sensitive).
     pub fn set_ppi(&mut self, cpu: usize, id: usize, level: bool) {
-        self.banked[cpu][id].level = level;
+        if self.banked[cpu][id].level != level {
+            self.banked[cpu][id].level = level;
+            self.hp_cache[cpu].set(None);
+        }
     }
 
     /// Drive a shared peripheral interrupt line (Tegra interrupt number).
     pub fn set_spi(&mut self, tegra_irq: usize, level: bool) {
         if let Some(s) = self.spis.get_mut(tegra_irq) {
-            if level && !s.level && s.edge {
+            if s.level == level {
+                return;
+            }
+            if level && s.edge {
                 s.pending = true;
             }
             s.level = level;
+            self.invalidate();
         }
     }
 
@@ -109,6 +126,15 @@ impl Gic {
 
     /// Highest priority pending interrupt for `cpu`: (id, priority, group1).
     fn highest_pending(&self, cpu: usize) -> Option<(u32, u8, bool)> {
+        if let Some(hp) = self.hp_cache[cpu].get() {
+            return hp;
+        }
+        let hp = self.scan_pending(cpu);
+        self.hp_cache[cpu].set(Some(hp));
+        hp
+    }
+
+    fn scan_pending(&self, cpu: usize) -> Option<(u32, u8, bool)> {
         if self.dist_ctlr & 3 == 0 {
             return None;
         }
@@ -155,6 +181,7 @@ impl Gic {
     }
 
     fn acknowledge(&mut self, cpu: usize, alias: bool) -> u32 {
+        self.invalidate();
         match self.highest_pending(cpu) {
             // A non-secure read (or the secure alias register) acknowledges
             // only group 1; a secure GICC_IAR read reports group 1 as 1022
@@ -178,6 +205,7 @@ impl Gic {
     }
 
     fn end_of_interrupt(&mut self, cpu: usize, val: u32) {
+        self.invalidate();
         let id = (val & 0x3ff) as usize;
         if id >= NUM_IRQS {
             return;
@@ -189,6 +217,7 @@ impl Gic {
     }
 
     fn send_sgi(&mut self, src: usize, val: u32) {
+        self.invalidate();
         let id = (val & 0xf) as usize;
         // Non-secure writes (and secure ones with NSATT) raise only group 1 SGIs.
         let group1 = self.ns[src] || val & (1 << 15) != 0;
@@ -286,6 +315,7 @@ impl Gic {
     }
 
     pub fn dist_write(&mut self, cpu: usize, off: u32, val: u32) {
+        self.invalidate();
         let o = off as usize;
         match o {
             0x000 if self.ns[cpu] => self.dist_ctlr = (self.dist_ctlr & 1) | ((val & 1) << 1),
@@ -346,6 +376,7 @@ impl Gic {
     }
 
     pub fn cpu_write(&mut self, cpu: usize, off: u32, val: u32) {
+        self.invalidate();
         match off {
             0x00 if self.ns[cpu] => self.cpu_ctlr[cpu] = (self.cpu_ctlr[cpu] & !2) | ((val & 1) << 1),
             0x00 => self.cpu_ctlr[cpu] = val,

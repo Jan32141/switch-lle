@@ -507,6 +507,11 @@ fn install_sigint_handler() {
 
 fn main() -> ExitCode {
     install_sigint_handler();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        switch_lle::log::flush();
+        default_hook(info);
+    }));
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         print!("{}", USAGE);
@@ -573,6 +578,7 @@ fn main() -> ExitCode {
     };
     let elapsed = t0.elapsed();
     m.flush_uarts();
+    switch_lle::log::flush();
 
     let total = m.total_instructions();
     eprintln!("---- stopped: {:?}", reason);
