@@ -47,6 +47,86 @@ const PLLE_MISC_LOCK: u32 = 1 << 11;
 const PLLE_BASE: u32 = 0x0e8;
 const UTMIP_PLL_CFG1: u32 = 0x484;
 
+/// Power-on reset values of plain configuration registers (clock source
+/// dividers and parents, PLL misc/output controls) that drivers read back
+/// before changing them.
+const RESET_VALUES: &[(u32, u32)] = &[
+    (0x088, 0x4000_0000), // PLLC_MISC
+    (0x08c, 0x0800_0000), // PLLC_MISC_1
+    (0x0a8, 0x0002_0002), // PLLP_OUTB
+    (0x0ac, 0x0004_0000), // PLLP_MISC
+    (0x0b4, 0x0000_0002), // PLLA_OUT
+    (0x0c4, 0x0002_0002), // PLLU_OUTA
+    (0x100, 0xd000_0000), // CLK_SOURCE_I2S2
+    (0x104, 0xd000_0000), // CLK_SOURCE_I2S3
+    (0x108, 0xc000_0000), // CLK_SOURCE_SPDIF_OUT
+    (0x110, 0xc000_0000), // CLK_SOURCE_PWM
+    (0x118, 0xc000_0000), // CLK_SOURCE_SPI2
+    (0x11c, 0xc000_0000), // CLK_SOURCE_SPI3
+    (0x134, 0xc000_0000), // CLK_SOURCE_SPI1
+    (0x13c, 0xc000_0000), // CLK_SOURCE_DISP2
+    (0x148, 0x8000_0000), // CLK_SOURCE_VI
+    (0x154, 0xc000_0000), // CLK_SOURCE_SDMMC2
+    (0x17c, 0xc000_0002), // CLK_SOURCE_UARTB
+    (0x180, 0x8000_0000), // CLK_SOURCE_HOST1X
+    (0x198, 0xc000_0000), // CLK_SOURCE_I2C2
+    (0x19c, 0x6018_0000), // CLK_SOURCE_EMC
+    (0x1a0, 0xc000_0002), // CLK_SOURCE_UARTC
+    (0x1b4, 0xc000_0000), // CLK_SOURCE_SPI4
+    (0x1b8, 0xc000_0000), // CLK_SOURCE_I2C3
+    (0x1bc, 0xc000_0000), // CLK_SOURCE_SDMMC3
+    (0x1c0, 0xc000_0002), // CLK_SOURCE_UARTD
+    (0x1cc, 0xc000_0000), // CLK_SOURCE_OWR
+    (0x1d8, 0xd000_0000), // CLK_SOURCE_I2S1
+    (0x368, 0x1000_0000), // CCLKG_BURST_POLICY
+    (0x388, 0x0700_0200), // CPU_SOFTRST_CTRL2
+    (0x3b4, 0xc000_0000), // CLK_SOURCE_MSELECT
+    (0x3bc, 0xd000_0000), // CLK_SOURCE_I2S4
+    (0x3c0, 0xd000_0000), // CLK_SOURCE_I2S5
+    (0x3c4, 0xc000_0000), // CLK_SOURCE_I2C4
+    (0x3d0, 0xd000_0000), // CLK_SOURCE_AHUB
+    (0x3e4, 0xc000_0000), // CLK_SOURCE_HDA2CODEC_2X
+    (0x3ec, 0x6000_0000), // CLK_SOURCE_EXTPERIPH1
+    (0x3fc, 0xc000_0000), // CLK_SOURCE_I2C_SLOW
+    (0x410, 0xc000_0000), // CLK_SOURCE_SOR1
+    (0x428, 0xc000_0000), // CLK_SOURCE_HDA
+    (0x488, 0x4131_8015), // UTMIP_PLL_CFG2
+    (0x4c8, 0x4100_0000), // PLLREFE_MISC
+    (0x4cc, 0x0002_0002), // PLLREFE_OUT
+    (0x4ec, 0x4000_0000), // PLLC2_MISC_0
+    (0x4f0, 0x0800_0000), // PLLC2_MISC_1
+    (0x500, 0x4000_0000), // PLLC3_MISC_0
+    (0x504, 0x0800_0000), // PLLC3_MISC_1
+    (0x518, 0x0000_0008), // PLLX_MISC_3
+    (0x52c, 0x0200_000f), // UTMIPLL_HW_PWRDN_CFG0
+    (0x534, 0x8002_a80f), // XUSB_PLL_CFG0
+    (0x548, 0x0000_0001), // PLLX_HW_CTRL_CFG
+    (0x570, 0x1000_0000), // PLLD2_SS_CFG
+    (0x598, 0x1000_0000), // PLLDP_SS_CFG
+    (0x5d0, 0x1f72_0005), // PLLC_MISC_2
+    (0x5e4, 0x0000_0002), // PLLC4_OUT
+    (0x610, 0x0400_0000), // CLK_SOURCE_XUSB_SS
+    (0x628, 0x4000_0000), // CLK_SOURCE_ENTROPY
+    (0x62c, 0xd000_0000), // CLK_SOURCE_DVFS_REF
+    (0x630, 0xd000_0000), // CLK_SOURCE_DVFS_SOC
+    (0x644, 0x4000_0000), // CLK_SOURCE_SOC_THERM
+    (0x65c, 0xc000_0000), // CLK_SOURCE_I2C6
+    (0x678, 0xc000_0000), // CLK_SOURCE_VIC
+    (0x67c, 0x0003_0000), // PLLP_OUTC
+    (0x680, 0x3000_0000), // PLLP_MISC1
+    (0x698, 0xe000_0000), // CLK_SOURCE_NVDEC
+    (0x69c, 0xe000_0000), // CLK_SOURCE_NVJPG
+    (0x6a0, 0x8000_0000), // CLK_SOURCE_NVENC
+    (0x6a8, 0x4000_0000), // PLLA1_MISC_0
+    (0x6ac, 0x0800_0000), // PLLA1_MISC_1
+    (0x6c0, 0xc000_0000), // CLK_SOURCE_APE
+    (0x6c4, 0xc000_0000), // CLK_SOURCE_QSPI
+    (0x6d4, 0x4000_0000), // CLK_SOURCE_MAUD
+    (0x6d8, 0xc000_0000), // CLK_SOURCE_TSECB
+    (0x6e0, 0x1000_6666), // ACLK_BURST_POLICY
+    (0x710, 0xc000_0002), // CLK_SOURCE_UARTAPE
+];
+
 pub struct Car {
     regs: RegFile,
     /// Bits 0..3 CPURESETn, 16..19 CORERESETn, 29 non-CPU reset.
@@ -56,6 +136,9 @@ pub struct Car {
 impl Car {
     pub fn new() -> Car {
         let mut regs = RegFile::default();
+        for &(off, v) in RESET_VALUES {
+            regs.set(off, v);
+        }
         // Coming out of the BootROM: most devices in reset, COP running.
         regs.set(0x004, 0xffff_fffd); // L: everything but the COP
         regs.set(0x008, 0xffff_ffff);
