@@ -589,3 +589,33 @@ fn simd_shift_right_narrow() {
     assert_eq!(x(&m, 4), !0x1234u64);
     assert_eq!(x(&m, 5), 0x0000_0012_0000_0012);
 }
+
+#[test]
+fn simd_scalar_fp_to_int() {
+    need_toolchain!();
+    let m = run("
+    _start:
+        fmov s1, #2.5
+        fcvtzu s2, s1
+        fmov w0, s2
+        fmov s3, #-2.5
+        fcvtzs s4, s3
+        fmov w1, s4
+        fcvtms s5, s3
+        fmov w2, s5
+        fcvtas s6, s1
+        fmov w3, s6
+        fcvtzu s7, s3
+        fmov w4, s7
+        fmov d8, #2.5
+        fcvtpu d9, d8
+        fmov x5, d9
+        hlt #0
+    ");
+    assert_eq!(x(&m, 0), 2);
+    assert_eq!(x(&m, 1), (-2i32) as u32 as u64);
+    assert_eq!(x(&m, 2), (-3i32) as u32 as u64);
+    assert_eq!(x(&m, 3), 3);
+    assert_eq!(x(&m, 4), 0); // negative saturates to 0
+    assert_eq!(x(&m, 5), 3);
+}

@@ -1009,6 +1009,9 @@ impl Core {
         let rd = bits(i, 4, 0);
         let eb = 1usize << size;
         if scalar {
+            if matches!(opcode, 0b11010 | 0b11011 | 0b11100) {
+                return self.simd_fp_two_misc(i, true);
+            }
             // Scalar forms operate on a single element of size `eb`.
             let a = self.velem(rn, 0, eb);
             let r = match (u, opcode) {
@@ -1185,7 +1188,7 @@ impl Core {
             | (_, 0b11001)
             | (_, 0b11100)
             | (_, 0b11111) => {
-                return self.simd_fp_two_misc(i);
+                return self.simd_fp_two_misc(i, false);
             }
             _ => return Err(self.undefined()),
         }
@@ -1193,7 +1196,8 @@ impl Core {
         Ok(())
     }
 
-    fn simd_fp_two_misc(&mut self, i: u32) -> Exec {
+    /// Floating point two-register misc; `scalar` operates on element 0 only.
+    fn simd_fp_two_misc(&mut self, i: u32, scalar: bool) -> Exec {
         let q = bit(i, 30);
         let u = bit(i, 29);
         let sz = bit(i, 22);
@@ -1215,6 +1219,12 @@ impl Core {
             (true, true, 0b11011) => Box::new(move |v| fp_to_int(to(v), Round::Zero, false, bits64)), // FCVTZU
             (false, false, 0b11010) => Box::new(move |v| fp_to_int(to(v), Round::Nearest, true, bits64)), // FCVTNS
             (true, false, 0b11010) => Box::new(move |v| fp_to_int(to(v), Round::Nearest, false, bits64)),
+            (false, true, 0b11010) => Box::new(move |v| fp_to_int(to(v), Round::PlusInf, true, bits64)), // FCVTPS
+            (true, true, 0b11010) => Box::new(move |v| fp_to_int(to(v), Round::PlusInf, false, bits64)),
+            (false, false, 0b11011) => Box::new(move |v| fp_to_int(to(v), Round::MinusInf, true, bits64)), // FCVTMS
+            (true, false, 0b11011) => Box::new(move |v| fp_to_int(to(v), Round::MinusInf, false, bits64)),
+            (false, false, 0b11100) => Box::new(move |v| fp_to_int(to(v), Round::TiesAway, true, bits64)), // FCVTAS
+            (true, false, 0b11100) => Box::new(move |v| fp_to_int(to(v), Round::TiesAway, false, bits64)),
             (false, true, 0b01111) => Box::new(move |v| from(to(v).abs())), // FABS
             (true, true, 0b01111) => Box::new(move |v| from(-to(v))),       // FNEG
             (true, true, 0b11111) => Box::new(move |v| from(to(v).sqrt())), // FSQRT
@@ -1226,6 +1236,11 @@ impl Core {
             (true, true, 0b11001) => Box::new(move |v| from(round_f64(to(v), r))), // FRINTI
             _ => return Err(self.undefined()),
         };
+        if scalar {
+            let v = f(self.velem(rn, 0, eb));
+            self.set_vscalar(rd, eb, (v & emask(eb)) as u128);
+            return Ok(());
+        }
         self.vmap1(rd, rn, q, eb, f);
         self.vfinish(rd, q);
         Ok(())
