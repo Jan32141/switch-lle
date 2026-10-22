@@ -119,6 +119,21 @@ impl Core {
                         for w in b.chunks_exact(4) {
                             extra += &format!(" {:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
                         }
+                        // A process asking sm for "fatal:u" is about to
+                        // report an error: show where it came from.
+                        if b.len() >= 16 && &b[8..14] == b"fatal:" {
+                            extra += &format!("\n  fatal request: x19..x28 {:x?}\n  backtrace", &self.x[19..29]);
+                            let mut fp = self.x[29];
+                            for _ in 0..16 {
+                                let f = self.read_el0_bytes(bus, fp, 16);
+                                if f.len() < 16 || fp == 0 {
+                                    break;
+                                }
+                                let lr = u64::from_le_bytes(f[8..16].try_into().unwrap());
+                                extra += &format!(" {:#x}", lr);
+                                fp = u64::from_le_bytes(f[0..8].try_into().unwrap());
+                            }
+                        }
                     }
                     crate::info!(
                         "SVC core{} asid {:#x} pc {:#x} svc {:#04x} x0={:#x} x1={:#x} x2={:#x} x3={:#x}{}",
