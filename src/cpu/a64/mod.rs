@@ -127,6 +127,8 @@ pub struct Core {
     pub halted: bool,
     /// Waiting in WFI/WFE.
     pub waiting: bool,
+    /// EL0 fault PC whose code and backtrace `--trace-svc` still has to log.
+    pub fault_dump: Option<u64>,
     pub event_register: bool,
     /// Instructions executed per exception level (diagnostics).
     pub el_instructions: [u64; 4],
@@ -208,6 +210,7 @@ impl Core {
             tlb: Tlb::new(),
             halted: true,
             waiting: false,
+            fault_dump: None,
             event_register: false,
             el_instructions: [0; 4],
             irq_line: false,
@@ -442,6 +445,7 @@ impl Core {
             );
             let regs: Vec<String> = (0..31).map(|i| format!("x{}={:#x}", i, self.x[i])).collect();
             crate::info!("  {}", regs.join(" "));
+            self.fault_dump = Some(ret);
         }
         let esr = ((ec as u64) << 26) | (1 << 25) | iss as u64;
         self.take_exception(target, ExcKind::Sync, esr, far, ret);
@@ -591,6 +595,28 @@ impl Core {
     }
 
     /// Read guest memory through the EL0 translation (best effort, for logs).
+    /// Log the code around an EL0 fault and the frame-pointer chain
+    /// (`--trace-svc`), while the faulting process is still mapped.
+    pub fn log_fault_dump(&mut self, bus: &mut Bus) {
+        let Some(pc) = self.fault_dump.take() else { return };
+        let base = pc.wrapping_sub(0x80);
+        let code = self.read_el0_bytes(bus, base, 0x90);
+        let words: Vec<String> =
+            code.chunks_exact(4).map(|w| format!("{:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]))).collect();
+        crate::info!("  code @{:#x}: {}", base, words.join(" "));
+        let mut bt = String::new();
+        let mut fp = self.x[29];
+        for _ in 0..16 {
+            let f = self.read_el0_bytes(bus, fp, 16);
+            if f.len() < 16 || fp == 0 {
+                break;
+            }
+            bt += &format!(" {:#x}", u64::from_le_bytes(f[8..16].try_into().unwrap()));
+            fp = u64::from_le_bytes(f[0..8].try_into().unwrap());
+        }
+        crate::info!("  backtrace{}", bt);
+    }
+
     pub fn read_el0_bytes(&mut self, bus: &mut Bus, va: u64, len: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(len);
         while out.len() < len {
@@ -618,6 +644,9 @@ impl Core {
         while done < n && !self.stopped {
             if self.halted {
                 break;
+            }
+            if self.fault_dump.is_some() {
+                self.log_fault_dump(bus);
             }
             if self.waiting {
                 if self.wakeup_pending() || self.event_register {

@@ -18,6 +18,13 @@ pub const MC_SMMU_PTC_FLUSH: u32 = 0x034;
 pub const MC_SMMU_SDMMC_ASID: [u32; 4] = [0xa94, 0xa98, 0xa9c, 0xaa0];
 /// MC_SMMU_SE_ASID: the Security Engine's DMA client.
 pub const MC_SMMU_SE_ASID: u32 = 0xabc;
+/// Memory client flush ("hot reset") requests and their status. A client
+/// reports flushed once its outstanding requests drain; here none are ever
+/// in flight, so each status register follows its control register.
+pub const MC_CLIENT_HOTRESET_CTRL: u32 = 0x200;
+pub const MC_CLIENT_HOTRESET_STATUS: u32 = 0x204;
+pub const MC_CLIENT_HOTRESET_CTRL_1: u32 = 0x970;
+pub const MC_CLIENT_HOTRESET_STATUS_1: u32 = 0x974;
 
 const SMMU_ASIDS: usize = 128;
 /// PTB_DATA / PDE / PTE attribute bits: [31] readable, [30] writable,
@@ -89,7 +96,7 @@ impl Mmio for Mc {
                 let asid = (self.regs.get(MC_SMMU_PTB_ASID) & 0x7f) as usize;
                 self.ptb[asid] = val;
             }
-            MC_EMEM_CFG => {}
+            MC_EMEM_CFG | MC_CLIENT_HOTRESET_STATUS | MC_CLIENT_HOTRESET_STATUS_1 => {}
             _ => self.regs.set(off, val),
         }
     }
@@ -97,6 +104,8 @@ impl Mmio for Mc {
     fn peek(&self, off: u32) -> u32 {
         match off {
             MC_SMMU_PTB_DATA => self.ptb[(self.regs.get(MC_SMMU_PTB_ASID) & 0x7f) as usize],
+            MC_CLIENT_HOTRESET_STATUS => self.regs.get(MC_CLIENT_HOTRESET_CTRL),
+            MC_CLIENT_HOTRESET_STATUS_1 => self.regs.get(MC_CLIENT_HOTRESET_CTRL_1),
             _ => self.regs.get(off),
         }
     }

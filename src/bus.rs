@@ -427,6 +427,9 @@ impl Bus {
                     self.dev.se.set_aes_key(slot, &key);
                 }
             }
+        } else if (GICD_BASE..GICD_BASE + 0x1000).contains(&addr) {
+            // Priority / target bytes must not clobber their neighbours.
+            self.dev.gic.dist_write_sized(ctx.cpu.min(crate::soc::gic::NUM_CPUS - 1), (addr - GICD_BASE) as u32, size, val);
         } else {
             let shift = (addr & 3) * 8;
             let mask = ((1u64 << (size * 8)) - 1) as u32;

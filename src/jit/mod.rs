@@ -297,6 +297,9 @@ mod imp {
                 if core.halted {
                     break;
                 }
+                if core.fault_dump.is_some() {
+                    core.log_fault_dump(bus);
+                }
                 if core.waiting {
                     if core.wakeup_pending() || core.event_register {
                         core.waiting = false;

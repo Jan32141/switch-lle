@@ -328,22 +328,9 @@ impl Gic {
             0x280..=0x2fc => self.write_bits(cpu, (o - 0x280) * 8, val, |s, b| s.pending &= !b),
             0x300..=0x37c => self.write_bits(cpu, (o - 0x300) * 8, val, |s, b| s.active |= b),
             0x380..=0x3fc => self.write_bits(cpu, (o - 0x380) * 8, val, |s, b| s.active &= !b),
-            0x400..=0x7f8 => {
+            0x400..=0x7f8 | 0x800..=0xbf8 => {
                 for i in 0..4 {
-                    let id = o - 0x400 + i;
-                    if id < NUM_IRQS && !self.hidden(cpu, id) {
-                        let p = (val >> (8 * i)) as u8;
-                        // Non-secure priorities occupy the lower half.
-                        self.st(cpu, id).priority = if self.ns[cpu] { 0x80 | (p >> 1) } else { p };
-                    }
-                }
-            }
-            0x800..=0xbf8 => {
-                for i in 0..4 {
-                    let id = o - 0x800 + i;
-                    if (32..NUM_IRQS).contains(&id) && !self.hidden(cpu, id) {
-                        self.st(cpu, id).targets = (val >> (8 * i)) as u8;
-                    }
+                    self.write_byte_field(cpu, o + i, (val >> (8 * i)) as u8);
                 }
             }
             0xc00..=0xcfc => {
@@ -357,6 +344,45 @@ impl Gic {
             0xf00 => self.send_sgi(cpu, val),
             _ => {}
         }
+    }
+
+    /// GICD_IPRIORITYR / GICD_ITARGETSR byte at offset `o`.
+    fn write_byte_field(&mut self, cpu: usize, o: usize, b: u8) {
+        if o < 0x800 {
+            let id = o - 0x400;
+            if id < NUM_IRQS && !self.hidden(cpu, id) {
+                // Non-secure priorities occupy the lower half.
+                self.st(cpu, id).priority = if self.ns[cpu] { 0x80 | (b >> 1) } else { b };
+            }
+        } else {
+            let id = o - 0x800;
+            if (32..NUM_IRQS).contains(&id) && !self.hidden(cpu, id) {
+                self.st(cpu, id).targets = b;
+            }
+        }
+    }
+
+    /// Byte or halfword distributor write. The priority and target
+    /// registers are byte-accessible, so only the addressed bytes change;
+    /// elsewhere the other bytes keep their value (set/clear-style
+    /// registers take zeros, which leave them alone).
+    pub fn dist_write_sized(&mut self, cpu: usize, off: u32, size: usize, val: u32) {
+        let o = off as usize;
+        if (0x400..0xc00).contains(&o) {
+            self.invalidate();
+            for i in 0..size.min(4) {
+                self.write_byte_field(cpu, o + i, (val >> (8 * i)) as u8);
+            }
+            return;
+        }
+        let word = off & !3;
+        let shift = (off & 3) * 8;
+        let mask = (((1u64 << (size * 8)) - 1) as u32) << shift;
+        let keep = match word {
+            0x000 | 0x080..=0x0fc | 0xc00..=0xcfc => self.dist_read(cpu, word) & !mask,
+            _ => 0,
+        };
+        self.dist_write(cpu, word, keep | ((val << shift) & mask));
     }
 
     pub fn cpu_read(&mut self, cpu: usize, off: u32) -> u32 {
@@ -443,5 +469,19 @@ mod tests {
         assert_eq!(g.outputs(1), (false, false));
         g.cpu_write(1, 0x10, iar);
         assert_eq!(g.cpu_read(1, 0x0c), SPURIOUS);
+    }
+
+    #[test]
+    fn byte_writes_keep_neighbouring_priority_and_targets() {
+        let mut g = Gic::new();
+        g.dist_write(0, 0x82c, 0x0808_0808); // ids 44..47 -> cpu3
+        g.dist_write(0, 0x42c, 0x4040_4040);
+        g.dist_write_sized(0, 0x82d, 1, 0x01); // id 45 -> cpu0
+        g.dist_write_sized(0, 0x42e, 2, 0x2020); // ids 46, 47
+        assert_eq!(g.dist_read(0, 0x82c), 0x0808_0108);
+        assert_eq!(g.dist_read(0, 0x42c), 0x2020_4040);
+        g.dist_write(0, 0x084, 0xffff_ffff);
+        g.dist_write_sized(0, 0x085, 1, 0x00); // group of ids 40..47 only
+        assert_eq!(g.dist_read(0, 0x084), 0xffff_00ff);
     }
 }

@@ -109,6 +109,14 @@ impl Core {
                         let b = self.read_el0_bytes(bus, self.x[1], 12);
                         let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
                         extra = format!(" \"{}\"", String::from_utf8_lossy(&b[..end]));
+                    } else if imm == 0x79 {
+                        // CreateProcess(_, params, ..): name[12] and program id.
+                        let b = self.read_el0_bytes(bus, self.x[1], 0x20);
+                        if b.len() == 0x20 {
+                            let end = b[..12].iter().position(|&c| c == 0).unwrap_or(12);
+                            let tid = u64::from_le_bytes(b[0x10..0x18].try_into().unwrap());
+                            extra = format!(" \"{}\" program {:016x}", String::from_utf8_lossy(&b[..end]), tid);
+                        }
                     } else if imm == 0x18 || imm == 0x43 {
                         // Wait handle lists: (handles, count).
                         let (ptr, n) = if imm == 0x18 { (self.x[1], self.x[2]) } else { (self.x[1], self.x[2]) };
