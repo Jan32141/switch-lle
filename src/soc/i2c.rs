@@ -10,9 +10,10 @@
 //!   0x8C CONFIG_LOAD: [0] MSTR_CONFIG_LOAD, self clearing
 //!   0x88 BUS_CLEAR_STATUS: [0] done
 //!   0x64 INTERRUPT_MASK / 0x68 INTERRUPT_STATUS: [0] RX FIFO data request,
-//!        [1] TX FIFO data request (both follow the FIFO levels), [3] no
-//!        ack, [7] packet done, [8] all packets done; the controller's
-//!        interrupt line is STATUS & MASK
+//!        [1] TX FIFO data request (never raised: packets are consumed at
+//!        once), [3] no ack, [7] packet done, [8] all packets done; the
+//!        controller's interrupt line is STATUS & MASK
+//!   0x70 INTERRUPT_SOURCE: STATUS & MASK; 0x74 INTERRUPT_SET: sets latched bits
 
 use super::{Ctx, Mmio, RegFile};
 use std::collections::BTreeMap;
@@ -24,6 +25,8 @@ const CMD_DATA2: u32 = 0x10;
 const STATUS: u32 = 0x1c;
 const INTERRUPT_MASK: u32 = 0x64;
 const INTERRUPT_STATUS: u32 = 0x68;
+const INTERRUPT_SOURCE: u32 = 0x70;
+const INTERRUPT_SET: u32 = 0x74;
 const BUS_CLEAR_CONFIG: u32 = 0x84;
 const BUS_CLEAR_STATUS: u32 = 0x88;
 const CONFIG_LOAD: u32 = 0x8c;
@@ -212,10 +215,11 @@ impl I2c {
         }
     }
 
-    /// INTERRUPT_STATUS: latched bits plus the FIFO requests (transfers
-    /// complete at once, so the TX FIFO always has room).
+    /// INTERRUPT_STATUS: latched bits plus the RX FIFO request. Packets
+    /// are consumed as soon as they are written, so the TX FIFO never
+    /// asks for data.
     fn interrupt_status(&self) -> u32 {
-        let mut v = self.int_status | INT_TFIFO_DATA_REQ;
+        let mut v = self.int_status;
         if !self.rx.is_empty() {
             v |= INT_RFIFO_DATA_REQ;
         }
@@ -294,6 +298,7 @@ impl Mmio for I2c {
                     self.pkt_status &= !PKT_STATUS_COMPLETE;
                 }
             }
+            INTERRUPT_SET => self.int_status |= val & !(INT_RFIFO_DATA_REQ | INT_TFIFO_DATA_REQ),
             CONFIG_LOAD => self.regs.set(off, 0),
             BUS_CLEAR_CONFIG => {
                 self.regs.set(off, val & !1);
@@ -308,6 +313,7 @@ impl Mmio for I2c {
             STATUS => self.status,
             PACKET_TRANSFER_STATUS => self.pkt_status,
             INTERRUPT_STATUS => self.interrupt_status(),
+            INTERRUPT_SOURCE => self.interrupt_status() & self.regs.get(INTERRUPT_MASK),
             // [7:4] TX FIFO empty slots, [3:0] RX FIFO full slots
             FIFO_STATUS => ((FIFO_DEPTH_WORDS as u32) << 4) | (self.rx.len().min(15) as u32),
             _ => self.regs.get(off),
