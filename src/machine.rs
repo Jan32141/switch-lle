@@ -37,6 +37,8 @@ pub struct Machine {
     /// BPMP block translator (None = interpreter only).
     #[cfg(all(target_arch = "x86_64", unix))]
     pub jit: Option<crate::jit::Jit>,
+    #[cfg(all(target_arch = "x86_64", unix))]
+    pub a64_jit: Option<crate::jit::A64Jit>,
 }
 
 impl Machine {
@@ -53,6 +55,8 @@ impl Machine {
             bpmp_started: false,
             #[cfg(all(target_arch = "x86_64", unix))]
             jit: None,
+            #[cfg(all(target_arch = "x86_64", unix))]
+            a64_jit: None,
         }
     }
 
@@ -61,7 +65,8 @@ impl Machine {
         #[cfg(all(target_arch = "x86_64", unix))]
         {
             self.jit = crate::jit::Jit::new();
-            if self.jit.is_none() {
+            self.a64_jit = crate::jit::A64Jit::new();
+            if self.jit.is_none() || self.a64_jit.is_none() {
                 crate::warn!("JIT: cannot map executable memory, using the interpreter");
             }
         }
@@ -172,7 +177,7 @@ impl Machine {
                 master_ticks = Some(n);
                 n
             } else {
-                self.cores[i].run(&mut self.bus, self.slice)
+                self.run_core(i, self.slice)
             };
             ran_any |= n > 0;
         }
@@ -200,10 +205,19 @@ impl Machine {
         n
     }
 
+    /// Run core `i` for about `n` instructions (translated when possible).
+    fn run_core(&mut self, i: usize, n: u64) -> u64 {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        if let Some(jit) = &mut self.a64_jit {
+            return jit.run(&mut self.cores[i], &mut self.bus, n);
+        }
+        self.cores[i].run(&mut self.bus, n)
+    }
+
     fn run_core_master(&mut self, i: usize) -> u64 {
         let mut n = 0;
         while n < self.slice {
-            let k = self.cores[i].run(&mut self.bus, 16.min(self.slice - n));
+            let k = self.run_core(i, 16.min(self.slice - n));
             if k == 0 {
                 break;
             }

@@ -20,6 +20,7 @@ pub mod sysregs;
 use crate::bus::Bus;
 use std::collections::HashMap;
 
+pub use exec_dp::decode_bit_masks;
 pub use mmu::Tlb;
 
 /// Exception has been raised; abort the current instruction.
@@ -499,7 +500,7 @@ impl Core {
         Some(target)
     }
 
-    fn check_interrupts(&mut self) -> bool {
+    pub(crate) fn check_interrupts(&mut self) -> bool {
         if self.fiq_line {
             if let Some(t) = self.interrupt_target(true) {
                 self.take_exception(t, ExcKind::Fiq, 0, None, self.pc);
@@ -669,6 +670,27 @@ impl Core {
         }
         self.pc = pc.wrapping_add(4);
         let _ = self.execute(bus, instr);
+    }
+
+    /// Run one instruction for the JIT: `instr` at `pc`. Returns true when
+    /// the translated block must end here (control flow, mode or run state
+    /// changed, or a code page was written).
+    pub fn jit_exec(&mut self, bus: &mut Bus, instr: u32, pc: u64) -> bool {
+        self.cur_pc = pc;
+        self.cur_instr = instr;
+        self.pc = pc.wrapping_add(4);
+        let (el, spsel, daif) = (self.el, self.spsel, self.daif);
+        let _ = self.execute(bus, instr);
+        self.pc != pc.wrapping_add(4)
+            || self.el != el
+            || self.spsel != spsel
+            || self.daif != daif
+            || self.waiting
+            || self.halted
+            || self.stopped
+            || self.sev_request
+            || self.tlbi_request
+            || !bus.mem.code_pages_a64.dirty.is_empty()
     }
 
     fn execute(&mut self, bus: &mut Bus, i: u32) -> Exec {

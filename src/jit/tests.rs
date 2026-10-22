@@ -249,3 +249,115 @@ fn self_modifying_code() {
     m.run(Some(1000));
     assert_eq!(m.bpmp.r[1], 7);
 }
+
+// --- A64 -------------------------------------------------------------------
+
+const A64_BASE: u64 = 0x8000_0000;
+const A64_HLT: u32 = 0xd440_0000;
+
+fn random_a64(rng: &mut Rng, remaining: u32) -> u32 {
+    let sf = rng.below(2) << 31;
+    let r = |rng: &mut Rng| rng.below(32);
+    loop {
+        let i = match rng.below(14) {
+            0 => sf | rng.below(8) << 29 & 0x6000_0000 | 0x1100_0000 | rng.below(2) << 22 | rng.below(0x1000) << 10
+                | r(rng) << 5 | r(rng),
+            1 => {
+                let amount = if sf != 0 { rng.below(64) } else { rng.below(32) };
+                sf | rng.below(4) << 29 | 0x0b00_0000 | rng.below(3) << 22 | r(rng) << 16 | amount << 10 | r(rng) << 5
+                    | r(rng)
+            }
+            2 | 3 => {
+                let amount = if sf != 0 { rng.below(64) } else { rng.below(32) };
+                sf | rng.below(4) << 29 | 0x0a00_0000 | rng.below(4) << 22 | rng.below(2) << 21 | r(rng) << 16
+                    | amount << 10 | r(rng) << 5 | r(rng)
+            }
+            4 => {
+                let n = if sf != 0 { rng.below(2) } else { 0 };
+                let (immr, imms) = (rng.below(64), rng.below(64));
+                let ds = if sf != 0 { 64 } else { 32 };
+                if crate::cpu::a64::decode_bit_masks(n, imms, immr, true, ds).is_none() {
+                    continue;
+                }
+                sf | rng.below(4) << 29 | 0x1200_0000 | n << 22 | immr << 16 | imms << 10 | r(rng) << 5 | r(rng)
+            }
+            5 => {
+                let opc = [0, 2, 3][rng.below(3) as usize];
+                let hw = if sf != 0 { rng.below(4) } else { rng.below(2) };
+                sf | opc << 29 | 0x1280_0000 | hw << 21 | rng.below(0x10000) << 5 | r(rng)
+            }
+            6 => rng.below(2) << 31 | rng.below(4) << 29 | 0x1000_0000 | rng.below(0x80000) << 5 | r(rng),
+            7 => {
+                let ds = if sf != 0 { 64 } else { 32 };
+                sf | [0, 2][rng.below(2) as usize] << 29 | 0x1300_0000 | (sf >> 31) << 22 | rng.below(ds) << 16
+                    | rng.below(ds) << 10 | r(rng) << 5 | r(rng)
+            }
+            8 => sf | rng.below(2) << 30 | 0x1a80_0000 | r(rng) << 16 | rng.below(16) << 12 | rng.below(2) << 10
+                | r(rng) << 5 | r(rng),
+            // interpreted: MADD/MSUB, ADC/SBC
+            9 => sf | 0x1b00_0000 | r(rng) << 16 | rng.below(2) << 15 | r(rng) << 10 | r(rng) << 5 | r(rng),
+            10 => sf | rng.below(4) << 29 | 0x1a00_0000 | r(rng) << 16 | r(rng) << 5 | r(rng),
+            // forward branches that stay inside the sequence
+            11 => 0x5400_0000 | (1 + rng.below(remaining)) << 5 | rng.below(15),
+            12 => {
+                let off = 1 + rng.below(remaining);
+                if rng.below(2) == 0 {
+                    sf | 0x3400_0000 | rng.below(2) << 24 | off << 5 | r(rng)
+                } else {
+                    let b = rng.below(64);
+                    (b >> 5) << 31 | 0x3600_0000 | rng.below(2) << 24 | (b & 31) << 19 | off << 5 | r(rng)
+                }
+            }
+            _ => 0x1400_0000 | (1 + rng.below(remaining)),
+        };
+        return i;
+    }
+}
+
+fn a64_setup(code: &[u32], seed: u64, jit: bool) -> Machine {
+    let mut m = Machine::new(false, 64 << 20);
+    let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    m.bus.load(A64_BASE, &bytes);
+    m.start_core(0, A64_BASE);
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(3));
+    let c = &mut m.cores[0];
+    for x in c.x.iter_mut() {
+        *x = ((rng.next() as u64) << 32) | rng.next() as u64;
+        if rng.below(4) == 0 {
+            *x &= 0xff;
+        }
+    }
+    c.sp_el[3] = ((rng.next() as u64) << 32) | rng.next() as u64;
+    c.set_nzcv((rng.next() as u64) << 28);
+    if jit {
+        m.enable_jit();
+    }
+    m
+}
+
+fn a64_compare(code: &[u32], seed: u64) {
+    let mut a = a64_setup(code, seed, false);
+    let mut b = a64_setup(code, seed, true);
+    assert_eq!(a.run(Some(100_000)), StopReason::CoreStopped(0), "seed {}", seed);
+    assert_eq!(b.run(Some(100_000)), StopReason::CoreStopped(0), "seed {} (jit)", seed);
+    let (ca, cb) = (&a.cores[0], &b.cores[0]);
+    for n in 0..31 {
+        assert_eq!(ca.x[n], cb.x[n], "seed {}: x{} differs\ncode {:08x?}", seed, n, code);
+    }
+    assert_eq!(ca.sp_el, cb.sp_el, "seed {}: sp differs", seed);
+    assert_eq!(ca.nzcv(), cb.nzcv(), "seed {}: nzcv differs\ncode {:08x?}", seed, code);
+    assert_eq!(ca.pc, cb.pc, "seed {}: pc differs", seed);
+    assert_eq!(ca.instructions, cb.instructions, "seed {}: instruction count differs", seed);
+    assert!(b.a64_jit.as_ref().unwrap().blocks_compiled > 0, "seed {}: nothing was translated", seed);
+}
+
+#[test]
+fn random_a64_blocks_match_interpreter() {
+    for seed in 1..2000u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d).wrapping_add(11));
+        let n = 4 + rng.below(90);
+        let mut code: Vec<u32> = (0..n).map(|i| random_a64(&mut rng, n - i)).collect();
+        code.push(A64_HLT);
+        a64_compare(&code, seed);
+    }
+}

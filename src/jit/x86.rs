@@ -377,6 +377,100 @@ impl Emitter {
         self.modrm(3, 4, r);
     }
 
+    // --- 64-bit forms (A64 translator) ----------------------------------------
+
+    /// mov [base + disp], r64
+    pub fn store64(&mut self, base: u8, disp: i32, src: u8) {
+        self.rex(true, src, 0, base, false);
+        self.b(0x89);
+        self.mem(src, base, disp);
+    }
+
+    /// mov byte [base + disp], r8
+    pub fn store8(&mut self, base: u8, disp: i32, src: u8) {
+        self.rex(false, src, 0, base, src >= 4);
+        self.b(0x88);
+        self.mem(src, base, disp);
+    }
+
+    /// movzx r32, byte [base + disp]
+    pub fn load8(&mut self, dst: u8, base: u8, disp: i32) {
+        self.rex(false, dst, 0, base, false);
+        self.code.extend_from_slice(&[0x0f, 0xb6]);
+        self.mem(dst, base, disp);
+    }
+
+    /// op r64, imm32 (sign-extended)
+    pub fn alu_ri64(&mut self, op: Alu, dst: u8, imm: i32) {
+        self.rex(true, 0, 0, dst, false);
+        self.b(0x81);
+        self.modrm(3, op as u8, dst);
+        self.d32(imm as u32);
+    }
+
+    /// shift r64 by cl
+    pub fn shift_rcl64(&mut self, op: Shift, dst: u8) {
+        self.rex(true, 0, 0, dst, false);
+        self.b(0xd3);
+        self.modrm(3, op as u8, dst);
+    }
+
+    /// not r64
+    pub fn not64(&mut self, dst: u8) {
+        self.rex(true, 0, 0, dst, false);
+        self.b(0xf7);
+        self.modrm(3, 2, dst);
+    }
+
+    /// neg r64 / r32
+    pub fn neg(&mut self, dst: u8, w64: bool) {
+        self.rex(w64, 0, 0, dst, false);
+        self.b(0xf7);
+        self.modrm(3, 3, dst);
+    }
+
+    /// cmovcc r64, r64
+    pub fn cmov64(&mut self, c: u8, dst: u8, src: u8) {
+        self.rex(true, dst, 0, src, false);
+        self.b(0x0f);
+        self.b(0x40 | c);
+        self.modrm(3, dst, src);
+    }
+
+    /// bt r64, imm8 (CF = bit)
+    pub fn bt_ri64(&mut self, a: u8, bit: u8) {
+        self.rex(true, 0, 0, a, false);
+        self.b(0x0f);
+        self.b(0xba);
+        self.modrm(3, 4, a);
+        self.b(bit);
+    }
+
+    /// Width-selected helpers: 64-bit when `w64`, else 32-bit.
+    pub fn alu_rr_w(&mut self, op: Alu, dst: u8, src: u8, w64: bool) {
+        if w64 {
+            self.alu_rr64(op, dst, src)
+        } else {
+            self.alu_rr(op, dst, src)
+        }
+    }
+
+    pub fn shift_ri_w(&mut self, op: Shift, dst: u8, n: u8, w64: bool) {
+        if w64 {
+            self.shift_ri64(op, dst, n)
+        } else {
+            self.shift_ri(op, dst, n)
+        }
+    }
+
+    pub fn mov_rr_w(&mut self, dst: u8, src: u8, w64: bool) {
+        if w64 {
+            self.mov_rr64(dst, src)
+        } else {
+            self.mov_rr(dst, src)
+        }
+    }
+
     // --- control flow ---------------------------------------------------------
 
     pub fn jmp_fwd(&mut self) -> Label {

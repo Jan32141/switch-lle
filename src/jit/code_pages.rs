@@ -1,8 +1,8 @@
 //! Tracks which 4 KiB physical pages contain translated code so that writes
 //! to them (CPU stores or DMA) invalidate the affected blocks.
 
-/// Pages below 4 GiB (the BPMP's whole address space).
-const PAGES: usize = 1 << 20;
+/// Pages below 8 GiB (all of IRAM and DRAM).
+const PAGES: usize = 1 << 21;
 
 pub struct CodePages {
     bits: Vec<u64>,
