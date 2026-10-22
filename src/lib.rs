@@ -19,6 +19,7 @@ pub mod nand;
 pub mod nca;
 pub mod ncmdb;
 pub mod png;
+pub mod prodinfo;
 pub mod save;
 pub mod soc;
 pub mod window;

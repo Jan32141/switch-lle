@@ -129,6 +129,10 @@ fn find_file(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
 /// BIS key names for the encrypted FAT partitions.
 const BIS_KEYS: [(&str, &str); 3] = [("SAFE", "bis_key_01"), ("SYSTEM", "bis_key_02"), ("USER", "bis_key_03")];
 
+/// Device id of the emulated console, as exosphère derives it from the
+/// fuse cache (whose lot/wafer/coordinate fuses are zero by default).
+const GENERATED_DEVICE_ID: u64 = 0;
+
 /// BIS encryption sector size.
 const BIS_SECTOR: u64 = 0x4000;
 
@@ -308,6 +312,20 @@ pub fn build(
             }
             write_nonzero(&mut s, off, &data);
             loaded.push(name.to_string());
+        } else if name == "PRODINFO" {
+            // No dump given: generate a calibration binary from the keys.
+            if let Some(k) = keys {
+                if let Some(bis) = k.get("bis_key_00").filter(|b| b.len() == 32) {
+                    let mut cal = crate::prodinfo::build(k, GENERATED_DEVICE_ID)
+                        .map_err(|e| format!("generating PRODINFO: {}", e))?;
+                    let xts = Xts::new(bis);
+                    for (i, sector) in cal.chunks_mut(BIS_SECTOR as usize).enumerate() {
+                        xts.encrypt_sector(i as u64, sector);
+                    }
+                    s.write_at(off, &cal);
+                    loaded.push("PRODINFO (generated)".into());
+                }
+            }
         }
     }
     if let Some(p) = find_file(dir, "package2") {
