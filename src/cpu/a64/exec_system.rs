@@ -18,7 +18,7 @@ impl Core {
                 2 => self.hint(crm, op2, rt),
                 3 => {
                     if op2 == 2 {
-                        bus.exclusive[self.id] = None; // CLREX
+                        bus.exclusive[self.id] = crate::bus::NO_EXCLUSIVE; // CLREX
                     }
                     // DSB / DMB / ISB: memory is sequentially consistent here.
                     Ok(())

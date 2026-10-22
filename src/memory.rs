@@ -72,6 +72,15 @@ impl SparseRam {
     }
 
     #[inline]
+    /// Host address of the byte at `off` (allocating its chunk). Chunks are
+    /// never freed or moved, so the pointer stays valid.
+    pub fn host_ptr(&mut self, off: u64) -> *mut u8 {
+        let idx = (off >> CHUNK_SHIFT) as usize;
+        let co = (off as usize) & (CHUNK_SIZE - 1);
+        // SAFETY: co < CHUNK_SIZE.
+        unsafe { self.chunk_mut(idx).as_mut_ptr().add(co) }
+    }
+
     fn chunk_mut(&mut self, idx: usize) -> &mut [u8; CHUNK_SIZE] {
         self.chunks[idx].get_or_insert_with(|| {
             // Box::new([0; N]) would build the array on the stack first.

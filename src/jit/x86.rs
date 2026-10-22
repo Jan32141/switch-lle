@@ -446,6 +446,54 @@ impl Emitter {
         self.b(bit);
     }
 
+    /// Load `size` bytes from [base + disp] into `dst`: zero-extended, or
+    /// sign-extended to 32 (`sx == 32`) or 64 bits (`sx == 64`).
+    pub fn load_sized(&mut self, dst: u8, base: u8, disp: i32, size: u8, sx: u8) {
+        let w = sx == 64 || (size == 8);
+        self.rex(w, dst, 0, base, false);
+        match (size, sx) {
+            (1, 0) => self.code.extend_from_slice(&[0x0f, 0xb6]),
+            (1, _) => self.code.extend_from_slice(&[0x0f, 0xbe]),
+            (2, 0) => self.code.extend_from_slice(&[0x0f, 0xb7]),
+            (2, _) => self.code.extend_from_slice(&[0x0f, 0xbf]),
+            (4, 64) => self.b(0x63),
+            _ => self.b(0x8b),
+        }
+        self.mem(dst, base, disp);
+    }
+
+    /// Store the low `size` bytes of `src` to [base + disp].
+    pub fn store_sized(&mut self, base: u8, disp: i32, src: u8, size: u8) {
+        if size == 2 {
+            self.b(0x66);
+        }
+        self.rex(size == 8, src, 0, base, size == 1 && src >= 4);
+        self.b(if size == 1 { 0x88 } else { 0x89 });
+        self.mem(src, base, disp);
+    }
+
+    /// movsxd r64, r32
+    pub fn movsxd_rr(&mut self, dst: u8, src: u8) {
+        self.rex(true, dst, 0, src, false);
+        self.b(0x63);
+        self.modrm(3, dst, src);
+    }
+
+    /// cmp r64, [base + disp]
+    pub fn cmp_rm64(&mut self, r: u8, base: u8, disp: i32) {
+        self.rex(true, r, 0, base, false);
+        self.b(0x3b);
+        self.mem(r, base, disp);
+    }
+
+    /// cmp qword [base + disp], imm32 (sign-extended)
+    pub fn cmp_m64_imm(&mut self, base: u8, disp: i32, imm: i32) {
+        self.rex(true, 0, 0, base, false);
+        self.b(0x81);
+        self.mem(7, base, disp);
+        self.d32(imm as u32);
+    }
+
     /// Width-selected helpers: 64-bit when `w64`, else 32-bit.
     pub fn alu_rr_w(&mut self, op: Alu, dst: u8, src: u8, w64: bool) {
         if w64 {

@@ -10,11 +10,13 @@ pub struct CodePages {
     pub dirty: Vec<u32>,
     /// Fast check: is any page marked at all?
     pub active: bool,
+    /// Number of `mark` calls so far.
+    pub marks: u64,
 }
 
 impl Default for CodePages {
     fn default() -> Self {
-        CodePages { bits: vec![0; PAGES / 64], dirty: Vec::new(), active: false }
+        CodePages { bits: vec![0; PAGES / 64], dirty: Vec::new(), active: false, marks: 0 }
     }
 }
 
@@ -25,10 +27,15 @@ impl CodePages {
     }
 
     pub fn mark(&mut self, page: u32) {
+        self.marks += 1;
         if (page as usize) < PAGES {
             self.bits[page as usize >> 6] |= 1 << (page & 63);
             self.active = true;
         }
+    }
+
+    pub fn is_marked(&self, page: u64) -> bool {
+        (page as usize) < PAGES && self.bits[page as usize >> 6] & (1 << (page & 63)) != 0
     }
 
     pub fn clear(&mut self, page: u32) {

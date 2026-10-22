@@ -23,14 +23,14 @@ pub use imp::{A64Jit, Jit};
 
 #[cfg(all(target_arch = "x86_64", unix))]
 mod imp {
-    use super::a64::{self, A64BlockFn, A64Ctx};
+    use super::a64::{self, A64BlockFn, A64Ctx, HEntry, HostTlb, HTLB_ENTRIES};
     use super::arm7::{cache_index, compile, BlockFn, CacheEntry, JitCtx, CACHE_BITS, CACHE_EMPTY};
     use crate::cpu::a64::mmu::Access;
     use crate::cpu::a64::Core;
     use super::exec_mem::ExecMem;
     use crate::bus::Bus;
     use crate::cpu::arm7::Arm7;
-    use crate::soc::map::{DRAM_BASE, IRAM_BASE, IRAM_SIZE};
+    use crate::soc::map::{DRAM_BASE, IRAM_BASE, IRAM_SIZE, TZRAM_BASE, TZRAM_SIZE};
     use crate::soc::IntMap;
 
     const CODE_SIZE: usize = 64 << 20;
@@ -138,7 +138,7 @@ mod imp {
             let mut done = 0u64;
             // Exclusive monitors are only armed by the A57 cores, which do
             // not run during this call.
-            let fast_stores = bus.exclusive.iter().all(|e| e.is_none()) as u32;
+            let fast_stores = bus.exclusive.iter().all(|&e| e == crate::bus::NO_EXCLUSIVE) as u32;
             while done < budget {
                 if cpu.halted || bus.sig.bpmp_halted || bus.sig.bpmp_in_reset {
                     break;
@@ -181,6 +181,10 @@ mod imp {
         blocks: std::collections::HashMap<(u64, u64, u8), *const u8>,
         /// Block keys per physical page (blocks never cross pages).
         page_blocks: std::collections::HashMap<u64, Vec<(u64, u64, u8)>>,
+        /// Host TLB per core.
+        htlb: Vec<Box<HostTlb>>,
+        /// Code-page marks seen (new code pages drop all write entries).
+        marks_seen: u64,
         pub blocks_compiled: u64,
     }
 
@@ -190,11 +194,16 @@ mod imp {
                 mem: ExecMem::new(CODE_SIZE)?,
                 blocks: Default::default(),
                 page_blocks: Default::default(),
+                htlb: (0..4).map(|_| HostTlb::new()).collect(),
+                marks_seen: 0,
                 blocks_compiled: 0,
             })
         }
 
         fn flush(&mut self, bus: &mut Bus) {
+            for t in self.htlb.iter_mut() {
+                t.clear();
+            }
             self.blocks.clear();
             self.page_blocks.clear();
             bus.mem.code_pages_a64.clear_all();
@@ -217,7 +226,7 @@ mod imp {
                 return None;
             }
             let pa = core.translate_raw(bus, pc, Access::Exec, core.el).ok()?;
-            if !bus.is_ram(pa) {
+            if !bus.is_ram(pa) && !(TZRAM_BASE..TZRAM_BASE + TZRAM_SIZE).contains(&pa) {
                 return None;
             }
             let key = (pc, pa, core.el | (core.spsel as u8) << 2);
@@ -274,7 +283,20 @@ mod imp {
                 let el = core.el as usize & 3;
                 let k = match self.lookup(core, bus) {
                     Some(f) => {
-                        let mut ctx = A64Ctx { core, bus };
+                        let marks = bus.mem.code_pages.marks + bus.mem.code_pages_a64.marks;
+                        if marks != self.marks_seen {
+                            self.marks_seen = marks;
+                            for t in self.htlb.iter_mut() {
+                                t.w = [HEntry::default(); HTLB_ENTRIES];
+                            }
+                        }
+                        let t = &mut self.htlb[core.id & 3];
+                        if t.gen != core.tlb.gen {
+                            t.clear();
+                            t.gen = core.tlb.gen;
+                        }
+                        let htlb: *mut HostTlb = &mut **t;
+                        let mut ctx = A64Ctx { core, bus, htlb };
                         // SAFETY: ctx points at live, exclusively borrowed state.
                         (unsafe { f(&mut ctx) }) as u64
                     }

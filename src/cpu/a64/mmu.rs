@@ -31,6 +31,8 @@ struct Entry {
 
 pub struct Tlb {
     entries: Vec<Entry>,
+    /// Bumped on every flush (the JIT's host TLBs follow it).
+    pub gen: u64,
     pub hits: u64,
     pub misses: u64,
 }
@@ -43,16 +45,18 @@ impl Default for Tlb {
 
 impl Tlb {
     pub fn new() -> Tlb {
-        Tlb { entries: vec![Entry { tag: 0, pa_page: 0, perms: 0 }; TLB_SIZE], hits: 0, misses: 0 }
+        Tlb { entries: vec![Entry { tag: 0, pa_page: 0, perms: 0 }; TLB_SIZE], gen: 0, hits: 0, misses: 0 }
     }
 
     pub fn flush(&mut self) {
+        self.gen += 1;
         for e in self.entries.iter_mut() {
             e.tag = 0;
         }
     }
 
     pub fn flush_va(&mut self, va: u64) {
+        self.gen += 1;
         let page = (va >> 12) & ((1 << 52) - 1);
         let idx = (page as usize) & (TLB_SIZE - 1);
         self.entries[idx].tag = 0;

@@ -255,10 +255,37 @@ fn self_modifying_code() {
 const A64_BASE: u64 = 0x8000_0000;
 const A64_HLT: u32 = 0xd440_0000;
 
-fn random_a64(rng: &mut Rng, remaining: u32) -> u32 {
+const A64_DATA: u64 = 0x8010_8000;
+
+/// Random load/store on bases x0..x3 / SP (all pointing into the data
+/// area) with index registers x4..x7 (small values); data registers x8..x30.
+fn random_a64_mem(rng: &mut Rng) -> u32 {
+    let rn = [0, 1, 2, 3, 31][rng.below(5) as usize];
+    let rt = 8 + rng.below(23);
+    let rt2 = 8 + rng.below(23);
+    let size = rng.below(4);
+    let opc = match rng.below(4) {
+        3 if size >= 2 => 1, // no sign-extending load of words/doublewords to 32 bits
+        o => o,
+    };
+    match rng.below(4) {
+        0 => size << 30 | 0x3900_0000 | opc << 22 | rng.below(64) << 10 | rn << 5 | rt,
+        1 => size << 30 | 0x3800_0000 | opc << 22 | rng.below(512) << 12 | [0, 1, 3][rng.below(3) as usize] << 10
+            | rn << 5 | rt,
+        2 => size << 30 | 0x3820_0800 | opc << 22 | (4 + rng.below(4)) << 16 | [2, 3, 6, 7][rng.below(4) as usize] << 13
+            | rng.below(2) << 12 | rn << 5 | rt,
+        _ => [0, 2][rng.below(2) as usize] << 30 | 0x2800_0000 | rng.below(4) << 23 | rng.below(2) << 22
+            | rng.below(128) << 15 | rt2 << 10 | rn << 5 | rt,
+    }
+}
+
+fn random_a64(rng: &mut Rng, remaining: u32, mem: bool) -> u32 {
     let sf = rng.below(2) << 31;
-    let r = |rng: &mut Rng| rng.below(32);
+    let r = |rng: &mut Rng| if mem { 8 + rng.below(23) } else { rng.below(32) };
     loop {
+        if mem && rng.below(3) == 0 {
+            return random_a64_mem(rng);
+        }
         let i = match rng.below(14) {
             0 => sf | rng.below(8) << 29 & 0x6000_0000 | 0x1100_0000 | rng.below(2) << 22 | rng.below(0x1000) << 10
                 | r(rng) << 5 | r(rng),
@@ -314,7 +341,7 @@ fn random_a64(rng: &mut Rng, remaining: u32) -> u32 {
     }
 }
 
-fn a64_setup(code: &[u32], seed: u64, jit: bool) -> Machine {
+fn a64_setup(code: &[u32], seed: u64, jit: bool, mem: bool) -> Machine {
     let mut m = Machine::new(false, 64 << 20);
     let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
     m.bus.load(A64_BASE, &bytes);
@@ -329,16 +356,27 @@ fn a64_setup(code: &[u32], seed: u64, jit: bool) -> Machine {
     }
     c.sp_el[3] = ((rng.next() as u64) << 32) | rng.next() as u64;
     c.set_nzcv((rng.next() as u64) << 28);
+    if mem {
+        for n in 0..4 {
+            c.x[n] = A64_DATA + (rng.below(0x400) as u64) * 8 + n as u64 * 0x1ff8;
+        }
+        c.sp_el[3] = A64_DATA + 0x6000 + (rng.below(0x100) as u64) * 16;
+        for n in 4..8 {
+            c.x[n] = rng.below(0x200) as u64;
+        }
+        let data: Vec<u8> = (0..0x10000).map(|_| rng.next() as u8).collect();
+        m.bus.load(A64_DATA - 0x8000, &data);
+    }
     if jit {
         m.enable_jit();
     }
     m
 }
 
-fn a64_compare(code: &[u32], seed: u64) {
-    let mut a = a64_setup(code, seed, false);
-    let mut b = a64_setup(code, seed, true);
-    assert_eq!(a.run(Some(100_000)), StopReason::CoreStopped(0), "seed {}", seed);
+fn a64_compare(code: &[u32], seed: u64, mem: bool) {
+    let mut a = a64_setup(code, seed, false, mem);
+    let mut b = a64_setup(code, seed, true, mem);
+    assert_eq!(a.run(Some(100_000)), StopReason::CoreStopped(0), "seed {}: pc {:#x} code {:08x?}", seed, a.cores[0].pc, code);
     assert_eq!(b.run(Some(100_000)), StopReason::CoreStopped(0), "seed {} (jit)", seed);
     let (ca, cb) = (&a.cores[0], &b.cores[0]);
     for n in 0..31 {
@@ -349,6 +387,12 @@ fn a64_compare(code: &[u32], seed: u64) {
     assert_eq!(ca.pc, cb.pc, "seed {}: pc differs", seed);
     assert_eq!(ca.instructions, cb.instructions, "seed {}: instruction count differs", seed);
     assert!(b.a64_jit.as_ref().unwrap().blocks_compiled > 0, "seed {}: nothing was translated", seed);
+    if mem {
+        let (mut da, mut db) = (vec![0u8; 0x10000], vec![0u8; 0x10000]);
+        a.bus.mem.read_bytes(A64_DATA - 0x8000, &mut da);
+        b.bus.mem.read_bytes(A64_DATA - 0x8000, &mut db);
+        assert!(da == db, "seed {}: memory differs\ncode {:08x?}", seed, code);
+    }
 }
 
 #[test]
@@ -356,8 +400,19 @@ fn random_a64_blocks_match_interpreter() {
     for seed in 1..2000u64 {
         let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d).wrapping_add(11));
         let n = 4 + rng.below(90);
-        let mut code: Vec<u32> = (0..n).map(|i| random_a64(&mut rng, n - i)).collect();
+        let mut code: Vec<u32> = (0..n).map(|i| random_a64(&mut rng, n - i, false)).collect();
         code.push(A64_HLT);
-        a64_compare(&code, seed);
+        a64_compare(&code, seed, false);
+    }
+}
+
+#[test]
+fn random_a64_memory_blocks_match_interpreter() {
+    for seed in 1..2000u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d).wrapping_add(13));
+        let n = 4 + rng.below(90);
+        let mut code: Vec<u32> = (0..n).map(|i| random_a64(&mut rng, n - i, true)).collect();
+        code.push(A64_HLT);
+        a64_compare(&code, seed, true);
     }
 }

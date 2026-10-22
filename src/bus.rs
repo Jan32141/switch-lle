@@ -151,6 +151,9 @@ fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> 
     f(&mut dev.unknown, a as u32)
 }
 
+/// `Bus::exclusive` value of a requester without a reservation.
+pub const NO_EXCLUSIVE: u64 = u64::MAX;
+
 /// Tegra interrupt number of the Security Engine.
 const SE_IRQ: usize = 58;
 
@@ -192,8 +195,9 @@ pub struct Bus {
     pub dev: Devices,
     pub clock: Clock,
     pub sig: Signals,
-    /// Exclusive monitor reservation per requester (granule address).
-    pub exclusive: [Option<u64>; 6],
+    /// Exclusive monitor reservation per requester (granule address, or
+    /// `NO_EXCLUSIVE`). Plain u64s so translated code can test them.
+    pub exclusive: [u64; 6],
     pub trace_mmio: bool,
     /// Only trace MMIO inside this physical range (inclusive start, exclusive end).
     pub trace_range: Option<(u64, u64)>,
@@ -224,7 +228,7 @@ impl Bus {
             dev: Devices::new(mariko, (dram_size >> 20) as u32),
             clock: Clock { ticks: 0, ticks_per_us: 408 },
             sig: Signals::default(),
-            exclusive: [None; 6],
+            exclusive: [NO_EXCLUSIVE; 6],
             trace_mmio: false,
             trace_range: None,
             mmio_accesses: 0,
@@ -300,8 +304,8 @@ impl Bus {
     fn clear_exclusive_others(&mut self, addr: u64, cpu: usize) {
         let g = addr & !63;
         for (i, r) in self.exclusive.iter_mut().enumerate() {
-            if i != cpu && *r == Some(g) {
-                *r = None;
+            if i != cpu && *r == g {
+                *r = NO_EXCLUSIVE;
                 if i < 4 {
                     self.sig.monitor_events |= 1 << i;
                 }

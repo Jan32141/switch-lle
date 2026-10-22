@@ -19,8 +19,10 @@
 use super::x86::{
     cc, Alu, Emitter, Label, Shift, R10, R11, R12, R13, R14, R15, R8, R9, RAX, RBP, RBX, RCX, RDI, RDX, RSI,
 };
-use crate::bus::Bus;
+use crate::bus::{Bus, NO_EXCLUSIVE};
+use crate::cpu::a64::mmu::Access;
 use crate::cpu::a64::{decode_bit_masks, Core};
+use crate::soc::map::DRAM_BASE;
 
 pub const MAX_BLOCK: usize = 64;
 
@@ -28,6 +30,67 @@ pub const MAX_BLOCK: usize = 64;
 pub struct A64Ctx {
     pub core: *mut Core,
     pub bus: *mut Bus,
+    pub htlb: *mut HostTlb,
+}
+
+/// Host TLB: guest page -> host address of a RAM page, per access kind.
+/// Filled by the slow path, consulted inline by translated loads/stores.
+pub const HTLB_ENTRIES: usize = 512;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct HEntry {
+    /// (VA >> 12) | EL << 56 | 1 << 63, or 0.
+    pub tag: u64,
+    pub host: u64,
+}
+
+#[repr(C)]
+pub struct HostTlb {
+    pub r: [HEntry; HTLB_ENTRIES],
+    pub w: [HEntry; HTLB_ENTRIES],
+    /// `core.tlb.gen` the entries were filled under.
+    pub gen: u64,
+}
+
+impl HostTlb {
+    pub fn new() -> Box<HostTlb> {
+        Box::new(HostTlb { r: [HEntry::default(); HTLB_ENTRIES], w: [HEntry::default(); HTLB_ENTRIES], gen: 0 })
+    }
+
+    pub fn clear(&mut self) {
+        self.r = [HEntry::default(); HTLB_ENTRIES];
+        self.w = [HEntry::default(); HTLB_ENTRIES];
+    }
+}
+
+fn htlb_tag(va: u64, el: u8) -> u64 {
+    ((va >> 12) & ((1 << 52) - 1)) | (el as u64) << 56 | 1 << 63
+}
+
+/// Slow path of a translated load/store: if the page is plain DRAM (and,
+/// for writes, holds no translated code), enter it in the host TLB. Never
+/// raises an exception; the interpreter then performs the access.
+extern "C" fn h_fill(ctx: *mut A64Ctx, va: u64, write: u32) {
+    // SAFETY: the dispatcher passes valid, exclusively owned pointers.
+    let (core, bus, t) = unsafe { (&mut *(*ctx).core, &mut *(*ctx).bus, &mut *(*ctx).htlb) };
+    let acc = if write != 0 { Access::Write } else { Access::Read };
+    let Ok(pa) = core.translate_raw(bus, va, acc, core.el) else { return };
+    let page = pa & !0xfff;
+    if page < DRAM_BASE || page + 0x1000 > DRAM_BASE + bus.mem.dram.size() {
+        return;
+    }
+    if write != 0 && (bus.mem.code_pages_a64.is_marked(pa >> 12) || bus.mem.code_pages.is_marked(pa >> 12)) {
+        return;
+    }
+    let host = bus.mem.dram.host_ptr(page - DRAM_BASE) as u64;
+    let e = HEntry { tag: htlb_tag(va, core.el), host };
+    let idx = ((va >> 12) as usize) & (HTLB_ENTRIES - 1);
+    if write != 0 {
+        t.w[idx] = e;
+    } else {
+        t.r[idx] = e;
+    }
 }
 
 /// Generated block: ctx -> guest instructions executed. The block leaves
@@ -41,6 +104,9 @@ extern "C" fn h_interp(ctx: *mut A64Ctx, instr: u32, pc: u64) -> u32 {
     core.jit_exec(bus, instr, pc) as u32
 }
 
+const OFF_CTX_HTLB: i32 = std::mem::offset_of!(A64Ctx, htlb) as i32;
+const OFF_HTLB_W: i32 = std::mem::offset_of!(HostTlb, w) as i32;
+const OFF_EXCL: i32 = std::mem::offset_of!(Bus, exclusive) as i32;
 const OFF_X: i32 = std::mem::offset_of!(Core, x) as i32;
 const OFF_SP: i32 = std::mem::offset_of!(Core, sp_el) as i32;
 const OFF_PC: i32 = std::mem::offset_of!(Core, pc) as i32;
@@ -82,6 +148,7 @@ struct Translator {
     exits: Vec<(Label, u32)>,
     /// Offset of the current stack pointer (sp_el[EL or 0]).
     sp_off: i32,
+    el: u8,
 }
 
 #[derive(PartialEq, Eq)]
@@ -99,6 +166,8 @@ impl Translator {
         e.sub_rsp(8);
         e.mov_rr64(R12, RDI);
         e.code.extend_from_slice(&[0x48, 0x8b, 0x1f]); // mov rbx, [rdi]
+        e.code.extend_from_slice(&[0x4c, 0x8b, 0x6f, 0x08]); // mov r13, [rdi+8]
+        e.load64(R14, RDI, OFF_CTX_HTLB);
     }
 
     fn epilogue(&mut self) {
@@ -254,8 +323,186 @@ impl Translator {
         }
     }
 
+    /// Inline host-TLB lookup for an access of `span` bytes at the VA in
+    /// rsi. Falls through with the host address in rax; jumps to the
+    /// returned labels when the slow path must be taken. Clobbers rcx, rdx.
+    fn fast_access(&mut self, span: u32, write: bool) -> Vec<Label> {
+        let e = &mut self.e;
+        let mut slow = Vec::new();
+        e.mov_rr64(RAX, RSI);
+        e.shift_ri64(Shift::Shr, RAX, 12);
+        e.mov_rr(RDX, RAX);
+        e.alu_ri(Alu::And, RDX, (HTLB_ENTRIES - 1) as u32);
+        e.shift_ri(Shift::Shl, RDX, 4);
+        e.mov_rr64(RCX, R14);
+        e.alu_rr64(Alu::Add, RCX, RDX);
+        e.mov_ri64(RDX, (1u64 << 52) - 1);
+        e.alu_rr64(Alu::And, RAX, RDX);
+        e.mov_ri64(RDX, (self.el as u64) << 56 | 1 << 63);
+        e.alu_rr64(Alu::Or, RAX, RDX);
+        let table = if write { OFF_HTLB_W } else { 0 };
+        e.cmp_rm64(RAX, RCX, table);
+        slow.push(e.jcc_fwd(cc::NE));
+        e.mov_rr(RDX, RSI);
+        e.alu_ri(Alu::And, RDX, 0xfff);
+        e.alu_ri(Alu::Cmp, RDX, 0x1000 - span);
+        slow.push(e.jcc_fwd(cc::A));
+        if write {
+            // A store must clear other cores' exclusive reservations; leave
+            // that to the bus whenever any monitor is armed.
+            for k in 0..6 {
+                e.cmp_m64_imm(R13, OFF_EXCL + 8 * k, NO_EXCLUSIVE as i64 as i32);
+                slow.push(e.jcc_fwd(cc::NE));
+            }
+        }
+        e.load64(RAX, RCX, table + 8);
+        e.alu_rr64(Alu::Add, RAX, RDX);
+        slow
+    }
+
+    /// Integer loads/stores (single and pair) with a host-TLB fast path;
+    /// the slow path fills the host TLB and interprets the instruction.
+    fn ldst(&mut self, i: u32, pc: u64, idx: u32) -> Option<Flow> {
+        if bit(i, 26) {
+            return None;
+        }
+        let rt = bits(i, 4, 0);
+        let rn = bits(i, 9, 5);
+        // (bytes per register, pair, load, sign extension, offset, writeback mode)
+        // writeback: 0 none, 1 post-index, 2 pre-index
+        let (size, pair, load, sx, wbmode, rt2);
+        enum Off {
+            Imm(i64),
+            Reg(u32, u32, u32),
+        }
+        let off;
+        if i & 0x3a00_0000 == 0x2800_0000 {
+            let opc = bits(i, 31, 30);
+            size = match opc {
+                0 => 4u32,
+                2 => 8,
+                _ => return None,
+            };
+            pair = true;
+            load = bit(i, 22);
+            sx = 0;
+            rt2 = bits(i, 14, 10);
+            off = Off::Imm(sext(bits(i, 21, 15) as u64, 7) as i64 * size as i64);
+            wbmode = match bits(i, 24, 23) {
+                1 => 1,
+                3 => 2,
+                _ => 0,
+            };
+            if load && rt == rt2 {
+                return None;
+            }
+            if wbmode != 0 && rn != 31 && (rn == rt || rn == rt2) {
+                return None;
+            }
+        } else {
+            let sz = bits(i, 31, 30);
+            let opc = bits(i, 23, 22);
+            size = 1 << sz;
+            pair = false;
+            rt2 = 0;
+            (load, sx) = match opc {
+                0 => (false, 0),
+                1 => (true, 0),
+                2 if sz < 3 => (true, 64),
+                3 if sz < 2 => (true, 32),
+                _ => return None,
+            };
+            if i & 0x3b00_0000 == 0x3900_0000 {
+                off = Off::Imm((bits(i, 21, 10) as i64) << sz);
+                wbmode = 0;
+            } else if i & 0x3b20_0000 == 0x3800_0000 {
+                off = Off::Imm(sext(bits(i, 20, 12) as u64, 9) as i64);
+                wbmode = match bits(i, 11, 10) {
+                    0 => 0,
+                    1 => 1,
+                    3 => 2,
+                    _ => return None, // LDTR/STTR
+                };
+            } else if i & 0x3b20_0c00 == 0x3820_0800 {
+                let option = bits(i, 15, 13);
+                if !matches!(option, 2 | 3 | 6 | 7) {
+                    return None;
+                }
+                off = Off::Reg(bits(i, 20, 16), option, if bit(i, 12) { sz } else { 0 });
+                wbmode = 0;
+            } else {
+                return None;
+            }
+            if wbmode != 0 && rn == rt && rn != 31 {
+                return None;
+            }
+        }
+        // rsi = base (+ offset unless post-indexed)
+        self.ld(RSI, rn, true);
+        match off {
+            Off::Imm(v) => {
+                if wbmode != 1 && v != 0 {
+                    self.e.alu_ri64(Alu::Add, RSI, v as i32);
+                }
+            }
+            Off::Reg(rm, option, shift) => {
+                self.ld(RCX, rm, false);
+                match option {
+                    2 => self.e.mov_rr(RCX, RCX),
+                    6 => self.e.movsxd_rr(RCX, RCX),
+                    _ => {}
+                }
+                if shift != 0 {
+                    self.e.shift_ri64(Shift::Shl, RCX, shift as u8);
+                }
+                self.e.alu_rr64(Alu::Add, RSI, RCX);
+            }
+        }
+        let span = if pair { 2 * size } else { size };
+        let slow = self.fast_access(span, !load);
+        let sz = size as u8;
+        if load {
+            self.e.load_sized(RCX, RAX, 0, sz, sx);
+            if pair {
+                self.e.load_sized(RDX, RAX, size as i32, sz, 0);
+            }
+            self.st(rt, RCX, false, true);
+            if pair {
+                self.st(rt2, RDX, false, true);
+            }
+        } else {
+            self.ld(RCX, rt, false);
+            self.e.store_sized(RAX, 0, RCX, sz);
+            if pair {
+                self.ld(RCX, rt2, false);
+                self.e.store_sized(RAX, size as i32, RCX, sz);
+            }
+        }
+        if wbmode != 0 {
+            if let (1, Off::Imm(v)) = (wbmode, &off) {
+                self.e.alu_ri64(Alu::Add, RSI, *v as i32);
+            }
+            self.st(rn, RSI, true, true);
+        }
+        let done = self.e.jmp_fwd();
+        for l in slow {
+            self.e.bind(l);
+        }
+        let e = &mut self.e;
+        e.mov_rr64(RDI, R12);
+        // rsi = VA already
+        e.mov_ri(RDX, !load as u32);
+        e.call_abs(h_fill as *const () as u64);
+        self.interp(i, pc, idx, false);
+        self.e.bind(done);
+        Some(Flow::Continue)
+    }
+
     /// Native translation if supported.
     fn native(&mut self, i: u32, pc: u64, idx: u32) -> Option<Flow> {
+        if i & 0x0a00_0000 == 0x0800_0000 {
+            return self.ldst(i, pc, idx);
+        }
         let sf = bit(i, 31);
         // ADD/SUB (immediate)
         if i & 0x1f80_0000 == 0x1100_0000 {
@@ -523,7 +770,7 @@ impl Translator {
 /// current EL/SPSel.
 pub fn compile(core: &Core, bus: &mut Bus, pc: u64, pa: u64) -> Compiled {
     let sp_index = if core.spsel { core.el as i32 } else { 0 };
-    let mut t = Translator { e: Emitter::new(), exits: Vec::new(), sp_off: OFF_SP + 8 * sp_index };
+    let mut t = Translator { e: Emitter::new(), exits: Vec::new(), sp_off: OFF_SP + 8 * sp_index, el: core.el };
     t.prologue();
     let page_left = ((0x1000 - (pc & 0xfff)) / 4) as usize;
     let max = MAX_BLOCK.min(page_left);
