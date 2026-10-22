@@ -419,6 +419,8 @@ impl Core {
                 iss,
                 far.unwrap_or(0)
             );
+            let regs: Vec<String> = (0..31).map(|i| format!("x{}={:#x}", i, self.x[i])).collect();
+            crate::info!("  {}", regs.join(" "));
         }
         let esr = ((ec as u64) << 26) | (1 << 25) | iss as u64;
         self.take_exception(target, ExcKind::Sync, esr, far, ret);

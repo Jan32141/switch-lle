@@ -1298,8 +1298,6 @@ impl Core {
                     return Err(self.undefined());
                 }
                 let src_eb = eb * 2;
-                let shr = (2 * src_eb as u32 * 8) / 2 * 2 - imm;
-                let shr = shr.min(src_eb as u32 * 8);
                 let part = if bit(i, 30) { 1 } else { 0 };
                 let lanes = 8 / eb;
                 let mut v = if part == 0 { 0 } else { self.vreg[rd as usize] };

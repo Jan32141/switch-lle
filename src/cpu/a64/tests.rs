@@ -560,3 +560,32 @@ fn bpmp_starts_ccplex() {
     assert_eq!(x(&m, 4), 3 << 2);
     assert!(m.bpmp.halted);
 }
+
+#[test]
+fn simd_shift_right_narrow() {
+    need_toolchain!();
+    // strlen-style NUL search: CMEQ + SHRN #4 gives a nibble mask.
+    let m = run("
+    _start:
+        mov x0, #0x4100
+        movk x0, #0x4342, lsl #16
+        mov x1, #-1
+        fmov d1, x0
+        mov v1.d[1], x1
+        cmeq v1.16b, v1.16b, #0
+        shrn v2.8b, v1.8h, #4
+        fmov x2, d2
+        mov x3, #0x1234
+        fmov d4, x3
+        mov v4.d[1], x3
+        mvn v5.16b, v4.16b
+        shrn2 v5.16b, v4.8h, #8
+        mov x4, v5.d[0]
+        mov x5, v5.d[1]
+        hlt #0
+    ");
+    // Byte 0 is zero; bytes 4..7 of the low half are zero.
+    assert_eq!(x(&m, 2), 0x0000_0000_ffff_000f);
+    assert_eq!(x(&m, 4), !0x1234u64);
+    assert_eq!(x(&m, 5), 0x0000_0012_0000_0012);
+}
