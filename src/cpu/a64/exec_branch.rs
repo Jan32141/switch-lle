@@ -84,6 +84,18 @@ impl Core {
         match (opc, ll) {
             (0, 1) => {
                 // SVC
+                if self.stop_on_fatal && self.el == 0 && imm == 0x21 {
+                    let b = self.read_el0_bytes(bus, self.tpidrro_el0, 16);
+                    if b.len() == 16 && &b[8..14] == b"fatal:" {
+                        crate::info!(
+                            "core{}: asid {:#x} requests fatal:u at pc {:#x}; stopping",
+                            self.id,
+                            self.ttbr0[1] >> 48,
+                            self.cur_pc
+                        );
+                        self.stopped = true;
+                    }
+                }
                 if self.trace_svc && self.el == 0 {
                     let asid = self.ttbr0[1] >> 48;
                     let mut extra = String::new();

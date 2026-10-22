@@ -137,6 +137,8 @@ pub struct Core {
     pub trace_svc: bool,
     /// Log EL0 instructions of (ASID, [lo, hi)).
     pub trace_el0: Option<(u64, u64, u64)>,
+    /// Stop the machine when a process asks sm for "fatal:u".
+    pub stop_on_fatal: bool,
     /// SVC awaiting its return to EL0 (for the trace): (number, pc).
     /// SVCs awaiting their return, for `--trace-svc`: (ASID, number, PC).
     pub pending_svc: Vec<(u64, u32, u64)>,
@@ -213,6 +215,7 @@ impl Core {
             trace: false,
             trace_svc: false,
             trace_el0: None,
+            stop_on_fatal: false,
             pending_svc: Vec::new(),
             pending_smc: None,
             cur_pc: 0,
@@ -236,7 +239,9 @@ impl Core {
         let sou = self.stop_on_undef;
         let trace_svc = self.trace_svc;
         let trace_el0 = self.trace_el0;
+        let stop_on_fatal = self.stop_on_fatal;
         *self = Core::new(id);
+        self.stop_on_fatal = stop_on_fatal;
         self.breakpoints = bp;
         self.trace = trace;
         self.trace_svc = trace_svc;

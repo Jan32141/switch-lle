@@ -68,6 +68,7 @@ DEBUG OUTPUT:
     --dump-emmc <file>             after the run, save the eMMC user area
                                    (sparse file)
     --trace-svc                    log Horizon system calls (SVC from EL0)
+    --stop-on-fatal                stop when a process asks sm for fatal:u
     --trace-el0 <asid>:<lo>-<hi>   log every EL0 instruction of one address
                                    space in [lo, hi) (virtual addresses)
     --trace-from <n>               start tracing after n instructions
@@ -119,6 +120,7 @@ struct Options {
     no_timer_skip: bool,
     no_jit: bool,
     trace_svc: bool,
+    stop_on_fatal: bool,
     trace_el0: Option<(u64, u64, u64)>,
     mmio_latency: u64,
     jit_verify: bool,
@@ -156,6 +158,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         no_timer_skip: false,
         no_jit: false,
         trace_svc: false,
+        stop_on_fatal: false,
         trace_el0: None,
         mmio_latency: switch_lle::bus::DEFAULT_MMIO_LATENCY,
         jit_verify: false,
@@ -229,6 +232,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--no-timer-skip" => o.no_timer_skip = true,
             "--no-jit" => o.no_jit = true,
             "--trace-svc" => o.trace_svc = true,
+            "--stop-on-fatal" => o.stop_on_fatal = true,
             "--trace-el0" => {
                 let v = next(&mut it, &a)?;
                 let err = "--trace-el0 expects <asid>:<lo>-<hi>";
@@ -541,6 +545,7 @@ fn main() -> ExitCode {
         c.breakpoints = o.break_a64.clone();
         c.stop_on_undef = o.stop_on_undef;
         c.trace_svc = o.trace_svc;
+        c.stop_on_fatal = o.stop_on_fatal;
         c.trace_el0 = o.trace_el0;
     }
     for u in m.bus.dev.uart.iter_mut() {
