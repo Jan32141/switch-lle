@@ -129,6 +129,46 @@ fn find_file(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
 /// BIS key names for the encrypted FAT partitions.
 const BIS_KEYS: [(&str, &str); 3] = [("SAFE", "bis_key_01"), ("SYSTEM", "bis_key_02"), ("USER", "bis_key_03")];
 
+/// The metadata of an empty FAT12 volume of `size` bytes (boot sector,
+/// two FATs, root directory), rounded up to whole BIS sectors; the rest of
+/// the volume is free clusters whose contents do not matter.
+fn empty_fat12(size: u64) -> Vec<u8> {
+    const SPC: u64 = 8; // 4 KiB clusters
+    const RESERVED: u64 = 1;
+    const ROOT_ENTRIES: u64 = 512;
+    let total = size / SECTOR;
+    let root_sectors = ROOT_ENTRIES * 32 / SECTOR;
+    let clusters = (total - RESERVED - root_sectors) / SPC;
+    let fat_sectors = ((clusters + 2) * 3 / 2).div_ceil(SECTOR);
+    let meta = (RESERVED + 2 * fat_sectors + root_sectors) * SECTOR;
+    let mut img = vec![0u8; meta.next_multiple_of(BIS_SECTOR) as usize];
+    let b = &mut img[..512];
+    b[0..3].copy_from_slice(&[0xeb, 0x3c, 0x90]);
+    b[3..11].copy_from_slice(b"MSDOS5.0");
+    b[11..13].copy_from_slice(&(SECTOR as u16).to_le_bytes());
+    b[13] = SPC as u8;
+    b[14..16].copy_from_slice(&(RESERVED as u16).to_le_bytes());
+    b[16] = 2; // FATs
+    b[17..19].copy_from_slice(&(ROOT_ENTRIES as u16).to_le_bytes());
+    b[19..21].copy_from_slice(&(total as u16).to_le_bytes());
+    b[21] = 0xf8; // fixed medium
+    b[22..24].copy_from_slice(&(fat_sectors as u16).to_le_bytes());
+    b[24..26].copy_from_slice(&0x20u16.to_le_bytes()); // sectors per track
+    b[26..28].copy_from_slice(&0x40u16.to_le_bytes()); // heads
+    b[36] = 0x80; // drive number
+    b[38] = 0x29; // extended boot signature
+    b[39..43].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    b[43..54].copy_from_slice(b"NO NAME    ");
+    b[54..62].copy_from_slice(b"FAT12   ");
+    b[510] = 0x55;
+    b[511] = 0xaa;
+    for f in 0..2 {
+        let at = ((RESERVED + f * fat_sectors) * SECTOR) as usize;
+        img[at..at + 3].copy_from_slice(&[0xf8, 0xff, 0xff]);
+    }
+    img
+}
+
 /// Device id of the emulated console, as exosphère derives it from the
 /// fuse cache (whose lot/wafer/coordinate fuses are zero by default).
 const GENERATED_DEVICE_ID: u64 = 0;
@@ -312,6 +352,18 @@ pub fn build(
             }
             write_nonzero(&mut s, off, &data);
             loaded.push(name.to_string());
+        } else if name == "PRODINFOF" {
+            // CalibrationFile: factory test logs that Horizon does not read;
+            // an empty FAT12 volume keeps FS from seeing garbage.
+            if let Some(bis) = keys.and_then(|k| k.get("bis_key_00")).filter(|b| b.len() == 32) {
+                let mut img = empty_fat12(size);
+                let xts = Xts::new(bis);
+                for (i, sector) in img.chunks_mut(BIS_SECTOR as usize).enumerate() {
+                    xts.encrypt_sector(i as u64, sector);
+                }
+                s.write_at(off, &img);
+                loaded.push("PRODINFOF (empty FAT12)".into());
+            }
         } else if name == "PRODINFO" {
             // No dump given: generate a calibration binary from the keys.
             if let Some(k) = keys {
@@ -392,3 +444,27 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+#[cfg(test)]
+mod fat12_tests {
+    use super::*;
+
+    #[test]
+    fn empty_fat12_layout() {
+        let img = empty_fat12(0x40_0000);
+        assert_eq!(img.len() % BIS_SECTOR as usize, 0);
+        assert_eq!(&img[510..512], &[0x55, 0xaa]);
+        assert_eq!(&img[54..62], b"FAT12   ");
+        let total = u16::from_le_bytes([img[19], img[20]]) as u64;
+        assert_eq!(total * SECTOR, 0x40_0000);
+        let fat_sectors = u16::from_le_bytes([img[22], img[23]]) as usize;
+        // Both FATs start with the media descriptor; the root directory is empty.
+        assert_eq!(&img[512..515], &[0xf8, 0xff, 0xff]);
+        assert_eq!(&img[512 * (1 + fat_sectors)..512 * (1 + fat_sectors) + 3], &[0xf8, 0xff, 0xff]);
+        let root = 512 * (1 + 2 * fat_sectors);
+        assert!(img[root..root + 512 * 32].iter().all(|&b| b == 0));
+        // Fewer than 4085 clusters: FAT12 by definition.
+        assert!((total - 1 - 32 - 2 * fat_sectors as u64) / 8 < 4085);
+    }
+}
+
