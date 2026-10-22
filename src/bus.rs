@@ -49,7 +49,7 @@ impl Devices {
         let mut i2c = [0u8, 1, 2, 3, 4, 5].map(|i| i2c::I2c::new(i + 1));
         {
             let (a, b) = i2c.split_at_mut(4);
-            i2c::attach_board_devices(&mut a[0], &mut b[0]);
+            i2c::attach_board_devices(&mut a[0], &mut b[0], mariko);
         }
         let touch: touch::SharedTouch = Default::default();
         i2c[2].attach(touch::STMFTS_ADDR, Box::new(touch::Stmfts::new(touch.clone())));

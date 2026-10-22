@@ -352,13 +352,12 @@ fn max77620_write(regs: &mut [u8; 256], reg: u8, v: u8, ctx: &mut Ctx) {
 }
 
 /// Populate the power I2C bus (I2C5) and the battery bus (I2C1).
-pub fn attach_board_devices(i2c1: &mut I2c, i2c5: &mut I2c) {
+pub fn attach_board_devices(i2c1: &mut I2c, i2c5: &mut I2c, mariko: bool) {
     let mut pmic = RegChip::new("MAX77620 PMIC");
     pmic.on_write = Some(max77620_write);
-    // CID registers: OTP option identifying the Switch's PMIC variant.
-    pmic.regs[0x5c] = 0x00;
-    pmic.regs[0x5d] = 0x35;
-    pmic.regs[0x5e] = 0x53;
+    // CID4: OTP version identifying the Switch's PMIC variant (0x35 on
+    // T210 boards, 0x53 on T210B01 boards); pcv checks it.
+    pmic.regs[0x5c] = if mariko { 0x53 } else { 0x35 };
     i2c5.attach(MAX77620_PMIC_ADDR, Box::new(pmic));
 
     let now =
