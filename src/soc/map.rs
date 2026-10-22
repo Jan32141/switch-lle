@@ -50,3 +50,4 @@ pub const SE2_BASE: u64 = 0x7041_2000; // T210B01 only
 
 /// UART register blocks (A..E).
 pub const UART_OFFSETS: [u64; 5] = [0x000, 0x040, 0x200, 0x300, 0x400];
+pub const XUSB_PADCTL_BASE: u64 = 0x7009_f000;
