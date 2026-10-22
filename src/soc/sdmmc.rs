@@ -71,10 +71,83 @@ const HOST_CONTROL2_SAMPLING_CLK: u16 = 1 << 7;
 /// Granularity of `Storage::Sparse`.
 pub const SPARSE_CHUNK: usize = 0x4000;
 
+/// A disk image kept in one file or split over several back to back
+/// (hekate writes rawnand.bin.00, .01, ... in 4 GB pieces for FAT32).
+pub struct ImageFile {
+    parts: Vec<(File, u64)>,
+    pos: u64,
+}
+
+impl ImageFile {
+    pub fn open(paths: &[std::path::PathBuf], writable: bool) -> std::io::Result<ImageFile> {
+        let mut parts = Vec::new();
+        for p in paths {
+            let f = std::fs::OpenOptions::new().read(true).write(writable).open(p)?;
+            let len = f.metadata()?.len();
+            parts.push((f, len));
+        }
+        Ok(ImageFile { parts, pos: 0 })
+    }
+
+    pub fn len(&self) -> u64 {
+        self.parts.iter().map(|p| p.1).sum()
+    }
+
+    /// The part holding `self.pos`, the offset in it and the bytes left in it.
+    fn locate(&mut self) -> Option<(&mut File, u64, u64)> {
+        let mut base = 0;
+        for (f, len) in self.parts.iter_mut() {
+            if self.pos < base + *len {
+                let off = self.pos - base;
+                return Some((f, off, *len - off));
+            }
+            base += *len;
+        }
+        None
+    }
+}
+
+impl Read for ImageFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let Some((f, off, left)) = self.locate() else { return Ok(0) };
+        f.seek(SeekFrom::Start(off))?;
+        let k = (left as usize).min(buf.len());
+        let n = f.read(&mut buf[..k])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Write for ImageFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let Some((f, off, left)) = self.locate() else { return Ok(0) };
+        f.seek(SeekFrom::Start(off))?;
+        let n = f.write(&buf[..(left as usize).min(buf.len())])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.parts.iter_mut().try_for_each(|p| p.0.flush())
+    }
+}
+
+impl Seek for ImageFile {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let pos = match to {
+            SeekFrom::Start(p) => Some(p),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+            SeekFrom::End(d) => self.len().checked_add_signed(d),
+        };
+        self.pos = pos.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        Ok(self.pos)
+    }
+}
+
 pub enum Storage {
     Memory(Vec<u8>),
     File {
-        file: File,
+        file: ImageFile,
         len: u64,
         /// Read-only images keep guest writes here (copy-on-write chunks)
         /// so the guest reads back what it wrote; None when writable.
@@ -90,8 +163,13 @@ pub enum Storage {
 
 impl Storage {
     pub fn open(path: &std::path::Path, writable: bool) -> std::io::Result<Storage> {
-        let file = std::fs::OpenOptions::new().read(true).write(writable).open(path)?;
-        let len = file.metadata()?.len();
+        Self::open_parts(&[path.to_path_buf()], writable)
+    }
+
+    /// An image split over several files, in order.
+    pub fn open_parts(paths: &[std::path::PathBuf], writable: bool) -> std::io::Result<Storage> {
+        let file = ImageFile::open(paths, writable)?;
+        let len = file.len();
         let overlay = if writable { None } else { Some(Default::default()) };
         Ok(Storage::File { file, len, overlay })
     }
@@ -1270,5 +1348,26 @@ mod storage_tests {
         assert_eq!(b, [0x11, 1, 2, 3, 4, 0x11]);
         assert!(std::fs::read(&path).unwrap().iter().all(|&x| x == 0x11), "file must stay untouched");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn split_image_reads_and_writes_across_parts() {
+        let dir = std::env::temp_dir().join(format!("sl-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let parts: Vec<_> = (0..3).map(|i| dir.join(format!("disk.bin.{:02}", i))).collect();
+        for (i, p) in parts.iter().enumerate() {
+            std::fs::write(p, vec![i as u8; 10]).unwrap();
+        }
+        let mut s = Storage::open_parts(&parts, true).unwrap();
+        assert_eq!(s.len(), 30);
+        let mut b = [0u8; 14];
+        s.read_at(8, &mut b);
+        assert_eq!(b, [0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2]);
+        s.write_at(9, &[7; 12]);
+        drop(s);
+        assert_eq!(std::fs::read(&parts[0]).unwrap()[9], 7);
+        assert_eq!(std::fs::read(&parts[1]).unwrap(), vec![7; 10]);
+        assert_eq!(std::fs::read(&parts[2]).unwrap()[..2], [7, 2]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

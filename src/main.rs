@@ -17,7 +17,10 @@ USAGE:
     switch-lle a64 <image> [options]             run an AArch64 image on core 0 (EL3)
 
 STORAGE / CONSOLE DATA (all are your own dumps):
-    --boot0 <file>  --boot1 <file>  --rawnand <file>   eMMC partitions
+    --boot0 <file>  --boot1 <file>  --rawnand <file>   eMMC partitions; a split dump
+                                   (hekate's rawnand.bin.00, .01, ...) is joined when
+                                   given its first part, its name without the number
+                                   or the folder holding the parts
     --nand <dir>                   build the eMMC user area from a folder instead of a
                                    rawnand dump: standard partition table, partitions
                                    from files named like them (PRODINFO, SYSTEM, ...),

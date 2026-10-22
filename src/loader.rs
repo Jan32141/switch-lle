@@ -58,7 +58,47 @@ fn read(path: &PathBuf) -> Result<Vec<u8>, String> {
 }
 
 fn storage(path: &PathBuf, writable: bool) -> Result<Storage, String> {
-    Storage::open(path, writable).map_err(|e| format!("{}: {}", path.display(), e))
+    let parts = split_parts(path);
+    if parts.len() > 1 {
+        crate::info!("{}: {} parts", path.display(), parts.len());
+    }
+    Storage::open_parts(&parts, writable).map_err(|e| format!("{}: {}", path.display(), e))
+}
+
+/// The files of a split dump: `name.00`, `name.01`, ... when given the
+/// first part, the name without the number, or the folder holding them
+/// (all files with a numeric extension, in order). Otherwise just `path`.
+fn split_parts(path: &PathBuf) -> Vec<PathBuf> {
+    let numbered = |dir: &std::path::Path, stem: Option<&std::ffi::OsStr>| -> Vec<PathBuf> {
+        let mut v: Vec<(u32, PathBuf)> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && stem.is_none_or(|s| p.file_stem() == Some(s)))
+            .filter_map(|p| Some((p.extension()?.to_str()?.parse::<u32>().ok()?, p)))
+            .collect();
+        v.sort();
+        v.into_iter().map(|(_, p)| p).collect()
+    };
+    if path.is_dir() {
+        let v = numbered(path, None);
+        if !v.is_empty() {
+            return v;
+        }
+    } else if !path.exists() || path.extension().is_some_and(|e| e == "00" || e == "0") {
+        let (dir, stem) = if path.exists() {
+            (path.parent(), path.file_stem().map(|s| s.to_owned()))
+        } else {
+            (path.parent(), path.file_name().map(|s| s.to_owned()))
+        };
+        let dir = dir.filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        let v = numbered(dir, stem.as_deref());
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    vec![path.clone()]
 }
 
 /// Build a machine for `mode` according to `cfg`.
@@ -230,4 +270,26 @@ fn apply_key_file(m: &mut Machine, path: &std::path::Path) -> Result<(), String>
         if used.is_empty() { "none usable".into() } else { used.join(", ") }
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_split_dump_parts() {
+        let dir = std::env::temp_dir().join(format!("sl-parts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in [0, 1, 10, 2] {
+            std::fs::write(dir.join(format!("rawnand.bin.{:02}", i)), [0]).unwrap();
+        }
+        std::fs::write(dir.join("other.txt"), [0]).unwrap();
+        let want: Vec<PathBuf> = [0, 1, 2, 10].iter().map(|i| dir.join(format!("rawnand.bin.{:02}", i))).collect();
+        assert_eq!(split_parts(&dir), want);
+        assert_eq!(split_parts(&dir.join("rawnand.bin.00")), want);
+        assert_eq!(split_parts(&dir.join("rawnand.bin")), want);
+        let single = dir.join("other.txt");
+        assert_eq!(split_parts(&single), vec![single.clone()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
