@@ -65,7 +65,11 @@ DISPLAY:
 DEBUG OUTPUT:
     --log <error|warn|info|debug|trace>
     --trace-bpmp  --trace-a64  --trace-mmio
+    --dump-emmc <file>             after the run, save the eMMC user area
+                                   (sparse file)
     --trace-svc                    log Horizon system calls (SVC from EL0)
+    --trace-el0 <asid>:<lo>-<hi>   log every EL0 instruction of one address
+                                   space in [lo, hi) (virtual addresses)
     --trace-from <n>               start tracing after n instructions
     --trace-range <lo>-<hi>        only trace MMIO in [lo, hi)
     --fb-dump <file.png|.ppm>      write the display framebuffer on exit (and on Ctrl+C)
@@ -115,11 +119,13 @@ struct Options {
     no_timer_skip: bool,
     no_jit: bool,
     trace_svc: bool,
+    trace_el0: Option<(u64, u64, u64)>,
     mmio_latency: u64,
     jit_verify: bool,
     /// Scripted taps: (x, y, at ms of emulated time, duration ms)
     taps: Vec<(u32, u32, u64, u64)>,
     dump_iram: Option<PathBuf>,
+    dump_emmc: Option<PathBuf>,
     dump_mem: Vec<(u64, usize, PathBuf)>,
     quiet_uart: bool,
     break_bpmp: Vec<u32>,
@@ -150,10 +156,12 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         no_timer_skip: false,
         no_jit: false,
         trace_svc: false,
+        trace_el0: None,
         mmio_latency: switch_lle::bus::DEFAULT_MMIO_LATENCY,
         jit_verify: false,
         taps: vec![],
         dump_iram: None,
+        dump_emmc: None,
         dump_mem: vec![],
         quiet_uart: false,
         break_bpmp: vec![],
@@ -221,6 +229,13 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--no-timer-skip" => o.no_timer_skip = true,
             "--no-jit" => o.no_jit = true,
             "--trace-svc" => o.trace_svc = true,
+            "--trace-el0" => {
+                let v = next(&mut it, &a)?;
+                let err = "--trace-el0 expects <asid>:<lo>-<hi>";
+                let (asid, range) = v.split_once(':').ok_or(err)?;
+                let (lo, hi) = range.split_once('-').ok_or(err)?;
+                o.trace_el0 = Some((parse_num(asid)?, parse_num(lo)?, parse_num(hi)?));
+            }
             "--mmio-latency" => o.mmio_latency = parse_num(&next(&mut it, &a)?)?,
             "--jit-verify" => o.jit_verify = true,
             "--tap" => {
@@ -240,6 +255,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
                 o.dump_mem.push((parse_num(addr)?, parse_num(len)? as usize, f.into()));
             }
             "--dump-iram" => o.dump_iram = Some(next(&mut it, &a)?.into()),
+            "--dump-emmc" => o.dump_emmc = Some(next(&mut it, &a)?.into()),
             "--quiet-uart" => o.quiet_uart = true,
             "--log" => {
                 let l = match next(&mut it, &a)?.as_str() {
@@ -523,6 +539,7 @@ fn main() -> ExitCode {
         c.breakpoints = o.break_a64.clone();
         c.stop_on_undef = o.stop_on_undef;
         c.trace_svc = o.trace_svc;
+        c.trace_el0 = o.trace_el0;
     }
     for u in m.bus.dev.uart.iter_mut() {
         u.echo = !o.quiet_uart;
@@ -640,6 +657,14 @@ fn main() -> ExitCode {
         m.bus.read_bytes(*addr, &mut buf);
         if let Err(e) = std::fs::write(path, &buf) {
             eprintln!("     cannot write {}: {}", path.display(), e);
+        }
+    }
+    if let Some(path) = &o.dump_emmc {
+        let user = m.bus.dev.sdmmc[3].card.as_mut().and_then(|c| c.parts.first_mut());
+        match user.map(|u| u.save(path)) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => eprintln!("     cannot write {}: {}", path.display(), e),
+            None => eprintln!("     --dump-emmc: no eMMC attached"),
         }
     }
     if let Some(path) = &o.dump_iram {

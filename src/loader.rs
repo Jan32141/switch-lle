@@ -97,7 +97,11 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
                     )),
                     None => None,
                 };
-                crate::nand::build(dir, keys.as_ref(), cfg.firmware.as_deref())?
+                let payload = match mode {
+                    BootMode::Rcm(p) => Some(read(p)?),
+                    _ => None,
+                };
+                crate::nand::build(dir, keys.as_ref(), cfg.firmware.as_deref(), payload.as_deref())?
             }
             None => mk(&cfg.rawnand, 64 << 20)?,
         };

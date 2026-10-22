@@ -135,6 +135,8 @@ pub struct Core {
     pub trace: bool,
     /// Log supervisor calls made from EL0 (Horizon system calls).
     pub trace_svc: bool,
+    /// Log EL0 instructions of (ASID, [lo, hi)).
+    pub trace_el0: Option<(u64, u64, u64)>,
     /// SVC awaiting its return to EL0 (for the trace): (number, pc).
     /// SVCs awaiting their return, for `--trace-svc`: (ASID, number, PC).
     pub pending_svc: Vec<(u64, u32, u64)>,
@@ -210,6 +212,7 @@ impl Core {
             instructions: 0,
             trace: false,
             trace_svc: false,
+            trace_el0: None,
             pending_svc: Vec::new(),
             pending_smc: None,
             cur_pc: 0,
@@ -232,10 +235,12 @@ impl Core {
         let trace = self.trace;
         let sou = self.stop_on_undef;
         let trace_svc = self.trace_svc;
+        let trace_el0 = self.trace_el0;
         *self = Core::new(id);
         self.breakpoints = bp;
         self.trace = trace;
         self.trace_svc = trace_svc;
+        self.trace_el0 = trace_el0;
         self.stop_on_undef = sou;
         self.pc = pc;
         self.halted = false;
@@ -409,6 +414,16 @@ impl Core {
     /// Synchronous exception to the default target for the current EL.
     pub fn sync_exception(&mut self, ec: u32, iss: u32, far: Option<u64>, ret: u64) {
         let target = self.default_sync_target();
+        if self.trace_svc && self.el == 1 && (ec == 0x25 || ec == 0x21) {
+            crate::info!(
+                "EL1 abort core{} pc {:#x} ec {:#x} iss {:#x} far {:#x}",
+                self.id,
+                ret,
+                ec,
+                iss,
+                far.unwrap_or(0)
+            );
+        }
         if self.trace_svc && self.el == 0 && ec != 0x15 {
             crate::info!(
                 "EL0 exception core{} asid {:#x} pc {:#x} ec {:#x} iss {:#x} far {:#x}",
@@ -534,7 +549,7 @@ impl Core {
                 let mut extra = String::new();
                 if svc == 0x21 || svc == 0x43 {
                     // The IPC reply in TLS (CMIF magic and result).
-                    let b = self.read_el0_bytes(bus, self.tpidrro_el0, 0x30);
+                    let b = self.read_el0_bytes(bus, self.tpidrro_el0, 0x40);
                     extra = String::from(" tls");
                     for w in b.chunks_exact(4) {
                         extra += &format!(" {:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
@@ -629,6 +644,20 @@ impl Core {
             return;
         }
         let Ok(instr) = self.fetch(bus, pc) else { return };
+        if let Some((asid, lo, hi)) = self.trace_el0 {
+            if self.el == 0 && self.ttbr0[1] >> 48 == asid && (lo..hi).contains(&pc) {
+                crate::info!(
+                    "EL0 {:#x}: {:08x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x30={:#x}",
+                    pc,
+                    instr,
+                    self.x[0],
+                    self.x[1],
+                    self.x[2],
+                    self.x[3],
+                    self.x[30]
+                );
+            }
+        }
         self.cur_instr = instr;
         if self.trace {
             crate::info!("core{} EL{} {:016x}: {:08x}", self.id, self.el, pc, instr);

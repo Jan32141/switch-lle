@@ -154,11 +154,22 @@ const SE_IRQ: usize = 58;
 /// Tegra interrupt numbers of SDMMC1..4.
 const SDMMC_IRQS: [usize; 4] = [14, 15, 19, 31];
 
+/// Tegra interrupt numbers of I2C1..6.
+const I2C_IRQS: [usize; 6] = [38, 84, 92, 120, 53, 63];
+
 impl Devices {
     /// Drive the interrupt controller line of SD/eMMC controller `i`.
     pub fn update_sdmmc_irq(&mut self, i: usize) {
         let level = self.sdmmc[i].interrupt_line();
         self.gic.set_spi(SDMMC_IRQS[i], level);
+    }
+
+    /// Drive the interrupt line of the I2C controller at `addr`, if any.
+    fn update_i2c_irq(&mut self, addr: u64) {
+        if let Some(i) = I2C_BASES.iter().position(|&b| (b..b + 0x100).contains(&addr)) {
+            let level = self.i2c[i].interrupt_line();
+            self.gic.set_spi(I2C_IRQS[i], level);
+        }
     }
 }
 
@@ -343,6 +354,7 @@ impl Bus {
         } else {
             let shift = (addr & 3) * 8;
             let word = route(&mut self.dev, addr & !3, |d, off| d.read(off, &mut ctx));
+            self.dev.update_i2c_irq(addr);
             let mask = if size >= 4 { u32::MAX } else { (1u32 << (size * 8)) - 1 };
             (word >> shift) & mask
         };
@@ -391,6 +403,7 @@ impl Bus {
         }
         if size >= 4 && addr & 3 == 0 {
             route(&mut self.dev, addr, |d, off| d.write(off, val, &mut ctx));
+            self.dev.update_i2c_irq(addr);
             if (SE_BASE..SE_BASE + 0x2000).contains(&addr) {
                 let level = self.dev.se.interrupt_line();
                 self.dev.gic.set_spi(SE_IRQ, level);

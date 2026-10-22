@@ -99,7 +99,7 @@ impl Core {
                         extra = format!(" \"{}\"", String::from_utf8_lossy(&b[..end]));
                     } else if imm == 0x21 || imm == 0x43 {
                         // IPC: the message header and CMIF magic/command in TLS.
-                        let b = self.read_el0_bytes(bus, self.tpidrro_el0, 0x30);
+                        let b = self.read_el0_bytes(bus, self.tpidrro_el0, 0x40);
                         extra = String::from(" tls");
                         for w in b.chunks_exact(4) {
                             extra += &format!(" {:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]));

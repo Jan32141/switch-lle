@@ -9,6 +9,10 @@
 //!   0x1C STATUS: [3:0] CMD1_STAT (0 = ACK, 1 = NACK), [8] BUSY
 //!   0x8C CONFIG_LOAD: [0] MSTR_CONFIG_LOAD, self clearing
 //!   0x88 BUS_CLEAR_STATUS: [0] done
+//!   0x64 INTERRUPT_MASK / 0x68 INTERRUPT_STATUS: [0] RX FIFO data request,
+//!        [1] TX FIFO data request (both follow the FIFO levels), [3] no
+//!        ack, [7] packet done, [8] all packets done; the controller's
+//!        interrupt line is STATUS & MASK
 
 use super::{Ctx, Mmio, RegFile};
 use std::collections::BTreeMap;
@@ -18,6 +22,7 @@ const CMD_ADDR0: u32 = 0x04;
 const CMD_DATA1: u32 = 0x0c;
 const CMD_DATA2: u32 = 0x10;
 const STATUS: u32 = 0x1c;
+const INTERRUPT_MASK: u32 = 0x64;
 const INTERRUPT_STATUS: u32 = 0x68;
 const BUS_CLEAR_CONFIG: u32 = 0x84;
 const BUS_CLEAR_STATUS: u32 = 0x88;
@@ -31,6 +36,8 @@ const FIFO_STATUS: u32 = 0x60;
 
 const PKT_STATUS_NOACK_ADDR: u32 = 1 << 2;
 const PKT_STATUS_COMPLETE: u32 = 1 << 24;
+const INT_RFIFO_DATA_REQ: u32 = 1 << 0;
+const INT_TFIFO_DATA_REQ: u32 = 1 << 1;
 const INT_NOACK: u32 = 1 << 3;
 const INT_PACKET_XFER_COMPLETE: u32 = 1 << 7;
 const INT_ALL_PACKETS_XFER_COMPLETE: u32 = 1 << 8;
@@ -205,6 +212,21 @@ impl I2c {
         }
     }
 
+    /// INTERRUPT_STATUS: latched bits plus the FIFO requests (transfers
+    /// complete at once, so the TX FIFO always has room).
+    fn interrupt_status(&self) -> u32 {
+        let mut v = self.int_status | INT_TFIFO_DATA_REQ;
+        if !self.rx.is_empty() {
+            v |= INT_RFIFO_DATA_REQ;
+        }
+        v
+    }
+
+    /// The controller's interrupt output.
+    pub fn interrupt_line(&self) -> bool {
+        self.interrupt_status() & self.regs.get(INTERRUPT_MASK) != 0
+    }
+
     pub fn attach(&mut self, addr: u8, dev: Box<dyn I2cDevice>) {
         self.devices.insert(addr, dev);
     }
@@ -285,7 +307,7 @@ impl Mmio for I2c {
         match off {
             STATUS => self.status,
             PACKET_TRANSFER_STATUS => self.pkt_status,
-            INTERRUPT_STATUS => self.int_status,
+            INTERRUPT_STATUS => self.interrupt_status(),
             // [7:4] TX FIFO empty slots, [3:0] RX FIFO full slots
             FIFO_STATUS => ((FIFO_DEPTH_WORDS as u32) << 4) | (self.rx.len().min(15) as u32),
             _ => self.regs.get(off),

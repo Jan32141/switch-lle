@@ -16,7 +16,10 @@ pub mod loader;
 pub mod machine;
 pub mod memory;
 pub mod nand;
+pub mod nca;
+pub mod ncmdb;
 pub mod png;
+pub mod save;
 pub mod soc;
 pub mod window;
 

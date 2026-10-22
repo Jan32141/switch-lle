@@ -3,5 +3,6 @@
 
 pub mod aes;
 pub mod bignum;
+pub mod mac;
 pub mod sha;
 pub mod xts;

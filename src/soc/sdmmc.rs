@@ -138,6 +138,34 @@ impl Storage {
         }
     }
 
+    /// Write the whole image to `path`; untouched parts of a sparse image
+    /// become holes in the file.
+    pub fn save(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        let mut f = File::create(path)?;
+        f.set_len(self.len())?;
+        match self {
+            Storage::Sparse { chunks, .. } => {
+                let mut keys: Vec<u64> = chunks.keys().copied().collect();
+                keys.sort();
+                for k in keys {
+                    f.seek(SeekFrom::Start(k * SPARSE_CHUNK as u64))?;
+                    f.write_all(&chunks[&k][..])?;
+                }
+            }
+            _ => {
+                let mut buf = vec![0u8; 1 << 20];
+                let mut off = 0;
+                while off < self.len() {
+                    let n = ((self.len() - off) as usize).min(buf.len());
+                    self.read_at(off, &mut buf[..n]);
+                    f.write_all(&buf[..n])?;
+                    off += n as u64;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn write_at(&mut self, off: u64, buf: &[u8]) {
         let len = self.len();
         if off >= len {

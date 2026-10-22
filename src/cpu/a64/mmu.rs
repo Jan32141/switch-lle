@@ -107,8 +107,8 @@ impl Core {
         self.sctlr[regime as usize] & 1 != 0
     }
 
-    /// Walk the page tables. Returns (pa_page_base, perms).
-    fn walk(&self, bus: &mut Bus, va: u64, regime: u8) -> Result<(u64, u8), Fault> {
+    /// Walk the page tables. Returns (pa_page_base, perms, final descriptor).
+    fn walk(&self, bus: &mut Bus, va: u64, regime: u8) -> Result<(u64, u8, u64), Fault> {
         let r = regime as usize;
         let tcr = self.tcr[r];
         let (ttbr, tsz, tg, epd) = if regime == 1 && (va >> 55) & 1 != 0 {
@@ -212,7 +212,7 @@ impl Core {
             if self.sctlr[regime as usize] & (1 << 19) != 0 && perms & P_W1 != 0 {
                 perms &= !P_X1; // WXN
             }
-            return Ok((pa_page, perms));
+            return Ok((pa_page, perms, desc));
         }
     }
 
@@ -243,7 +243,7 @@ impl Core {
             (e.pa_page, e.perms)
         } else {
             self.tlb.misses += 1;
-            let (p, perms) = self.walk(bus, va, regime)?;
+            let (p, perms, _) = self.walk(bus, va, regime)?;
             self.tlb.entries[idx] = Entry { tag, pa_page: p, perms };
             (p, perms)
         };
@@ -349,7 +349,23 @@ impl Core {
     pub fn address_translate(&mut self, bus: &mut Bus, va: u64, el: u8, write: bool) {
         let acc = if write { Access::Write } else { Access::Read };
         self.par_el1 = match self.translate_raw(bus, va, acc, el) {
-            Ok(pa) => pa & 0x0000_ffff_ffff_f000,
+            Ok(pa) => {
+                // PAR_EL1 also reports the memory attributes (MAIR byte of
+                // the descriptor's AttrIndx) and shareability; the kernel
+                // checks them before atomic accesses to user memory.
+                let regime = if el == 0 { 1 } else { el };
+                let (attr, sh) = match self.mmu_enabled(regime) {
+                    true => match self.walk(bus, va, regime) {
+                        Ok((_, _, desc)) => {
+                            let idx = (desc >> 2) & 7;
+                            ((self.mair[regime as usize] >> (8 * idx)) & 0xff, (desc >> 8) & 3)
+                        }
+                        Err(_) => (0, 0),
+                    },
+                    false => (0, 0),
+                };
+                (attr << 56) | (pa & 0x0000_ffff_ffff_f000) | (sh << 7)
+            }
             Err(f) => 1 | ((f.fsc() as u64) << 1),
         };
     }

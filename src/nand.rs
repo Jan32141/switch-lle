@@ -17,7 +17,6 @@
 //! Horizon's content manager looks for built-in system content.
 //! Writes by the guest are kept in memory only.
 
-use crate::crypto::sha::sha256;
 use crate::crypto::xts::Xts;
 use crate::fat::{self, Node};
 use crate::soc::sdmmc::Storage;
@@ -62,8 +61,8 @@ const TYPE_GUIDS: [&str; 11] = [
     "C447D9A2-24B7-468A-98C8-595CD077165A", // BCPKG2-5-Repair-Main
     "9586E1A1-3AA2-4C90-91B3-2F4A5195B4D2", // BCPKG2-6-Repair-Sub
     "A44F9F6B-4ED3-441F-A34A-56AAA136BC6A", // SAFE
-    "2B777F63-E842-47AF-94C4-25A7F18B2280", // SYSTEM
-    "ACB0CDF0-4F72-432D-AA0D-5388C733B224", // USER
+    "ACB0CDF0-4F72-432D-AA0D-5388C733B224", // SYSTEM
+    "2B777F63-E842-47AF-94C4-25A7F18B2280", // USER
 ];
 
 /// Parse a GUID string into its mixed-endian on-disk form.
@@ -134,8 +133,8 @@ const BIS_KEYS: [(&str, &str); 3] = [("SAFE", "bis_key_01"), ("SYSTEM", "bis_key
 const BIS_SECTOR: u64 = 0x4000;
 
 /// Directory tree of SYSTEM content for a firmware folder of .nca files.
-pub fn firmware_contents(fw: &Path) -> Result<Vec<Node>, String> {
-    let mut by_hash: std::collections::BTreeMap<String, Vec<Node>> = Default::default();
+pub fn firmware_contents(fw: &Path, saves: Vec<(u64, Vec<u8>)>) -> Result<Vec<Node>, String> {
+    let mut registered = Vec::new();
     let mut names: Vec<_> = std::fs::read_dir(fw)
         .map_err(|e| format!("{}: {}", fw.display(), e))?
         .filter_map(|e| e.ok())
@@ -149,23 +148,27 @@ pub fn firmware_contents(fw: &Path) -> Result<Vec<Node>, String> {
         if id_hex.len() != 32 {
             continue;
         }
-        let Ok(id) = (0..16).map(|i| u8::from_str_radix(&id_hex[2 * i..2 * i + 2], 16)).collect::<Result<Vec<u8>, _>>()
-        else {
+        if !id_hex.chars().all(|c| c.is_ascii_hexdigit()) {
             continue;
-        };
-        // ncm's SHA-256 hierarchical layout for 16 KiB-cluster FAT:
-        // "%08X" of the first byte of SHA-256(content id).
-        let dir = format!("{:08X}", sha256(&id)[0]);
+        }
+        // ncm's flat layout for the built-in system storage:
+        // registered/<content id>.nca, a concatenation file (a directory
+        // with the archive bit holding the parts 00, 01, ...).
         let file = Node::host_file("00", fw.join(&name))?;
-        by_hash.entry(dir).or_default().push(Node::dir(&format!("{}.nca", id_hex.to_lowercase()), vec![file]));
+        registered.push(Node::dir(&format!("{}.nca", id_hex.to_lowercase()), vec![file]));
     }
-    if by_hash.is_empty() {
+    if registered.is_empty() {
         return Err(format!("{}: no .nca files", fw.display()));
     }
-    let registered: Vec<Node> = by_hash.into_iter().map(|(d, files)| Node::dir(&d, files)).collect();
     Ok(vec![
         Node::dir("Contents", vec![Node::dir("placehld", vec![]), Node::dir("registered", registered)]),
-        Node::dir("save", vec![]),
+        Node::dir(
+            "save",
+            saves
+                .into_iter()
+                .map(|(id, img)| Node::File { name: format!("{:016x}", id), len: img.len() as u64, source: fat::Source::Bytes(img) })
+                .collect(),
+        ),
     ])
 }
 
@@ -183,10 +186,69 @@ fn write_fat(s: &mut Storage, off: u64, size: u64, contents: &[Node], key: &[u8]
     Ok(bytes)
 }
 
+/// Save id of the built-in system content meta database, its size in
+/// 16 KiB blocks and the save data flags ncm sets on it (keep across
+/// system resets).
+const CONTENT_META_DB_SAVE: u64 = 0x8000_0000_0000_0120;
+const CONTENT_META_DB_BLOCKS: usize = 27;
+const CONTENT_META_DB_FLAGS: u32 = 3;
+/// FS's save data index, a system save of 48 blocks.
+const SAVE_INDEXER_SAVE: u64 = 0x8000_0000_0000_0000;
+const SAVE_INDEXER_BLOCKS: usize = 48;
+
+/// System saves for the firmware in `fw`: (save id, image). These are the
+/// content meta database as ncm keeps it (meta/imkvdb.arc) and FS's save
+/// data index listing it, without which FS does not find the save.
+fn system_saves(fw: &Path, keys: &HashMap<String, Vec<u8>>, search: Option<&[u8]>) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    let mut nca_keys = crate::nca::Keys::new(keys, search);
+    let entries = crate::ncmdb::entries(fw, &mut nca_keys)?;
+    let arc = crate::ncmdb::archive(&entries);
+    let mac_key = keys.get("save_mac_key").ok_or("key save_mac_key missing")?;
+    let files = [crate::save::SaveFile { path: "meta/imkvdb.arc", data: &arc }];
+    let db = crate::save::build_system_save(
+        CONTENT_META_DB_SAVE,
+        CONTENT_META_DB_FLAGS,
+        CONTENT_META_DB_BLOCKS,
+        &files,
+        mac_key,
+        &arc,
+    )?;
+
+    // Index entry: SaveDataAttribute (system save id at 0x18, type 0 =
+    // system) -> {save id, image size, space 0 = system, state 0}.
+    let mut key = [0u8; 0x40];
+    key[0x18..0x20].copy_from_slice(&CONTENT_META_DB_SAVE.to_le_bytes());
+    let mut value = [0u8; 0x40];
+    value[0..8].copy_from_slice(&CONTENT_META_DB_SAVE.to_le_bytes());
+    value[8..16].copy_from_slice(&(db.len() as u64).to_le_bytes());
+    let mut index = Vec::new();
+    index.extend_from_slice(b"IMKV");
+    index.extend_from_slice(&0u32.to_le_bytes());
+    index.extend_from_slice(&1u32.to_le_bytes());
+    index.extend_from_slice(b"IMEN");
+    index.extend_from_slice(&0x40u32.to_le_bytes());
+    index.extend_from_slice(&0x40u32.to_le_bytes());
+    index.extend_from_slice(&key);
+    index.extend_from_slice(&value);
+    let files = [
+        crate::save::SaveFile { path: "lastPublishedId", data: &[0; 8] },
+        crate::save::SaveFile { path: "imkvdb.arc", data: &index },
+    ];
+    let indexer = crate::save::build_system_save(SAVE_INDEXER_SAVE, 0, SAVE_INDEXER_BLOCKS, &files, mac_key, &index)?;
+    Ok(vec![(SAVE_INDEXER_SAVE, indexer), (CONTENT_META_DB_SAVE, db)])
+}
+
 /// Build the virtual user area from `dir`. `keys` (a parsed key file)
 /// provides the BIS keys for generated FAT partitions; `firmware` is a
-/// folder of system update .nca files for SYSTEM.
-pub fn build(dir: &Path, keys: Option<&HashMap<String, Vec<u8>>>, firmware: Option<&Path>) -> Result<Storage, String> {
+/// folder of system update .nca files for SYSTEM, whose content meta
+/// database is generated too. `search` (the boot payload) is searched for
+/// master KEK sources newer than the key file has.
+pub fn build(
+    dir: &Path,
+    keys: Option<&HashMap<String, Vec<u8>>>,
+    firmware: Option<&Path>,
+    search: Option<&[u8]>,
+) -> Result<Storage, String> {
     let len = total_size();
     let mut s = Storage::sparse(len);
     let sectors = len / SECTOR;
@@ -226,7 +288,11 @@ pub fn build(dir: &Path, keys: Option<&HashMap<String, Vec<u8>>>, firmware: Opti
                 let mut what = if folder.is_dir() { format!("{} (folder)", name) } else { format!("{} (empty)", name) };
                 if name == "SYSTEM" {
                     if let Some(fw) = firmware {
-                        contents.extend(firmware_contents(fw)?);
+                        let saves = match keys {
+                            Some(k) => system_saves(fw, k, search)?,
+                            None => Vec::new(),
+                        };
+                        contents.extend(firmware_contents(fw, saves)?);
                         what = format!("SYSTEM (firmware from {})", fw.display());
                     }
                 }
@@ -283,7 +349,7 @@ mod tests {
         let dir = std::env::temp_dir().join("switch-lle-nand-test");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("package2"), vec![0xAB; 1000]).unwrap();
-        let mut s = build(&dir, None, None).unwrap();
+        let mut s = build(&dir, None, None, None).unwrap();
         let mut h = [0u8; 512];
         s.read_at(SECTOR, &mut h);
         assert_eq!(&h[0..8], b"EFI PART");
@@ -298,7 +364,7 @@ mod tests {
         assert_eq!(String::from_utf16(&name).unwrap(), "PRODINFOF");
         // SYSTEM's type GUID, in on-disk byte order.
         assert_eq!(e[9 * 128..9 * 128 + 16], [
-            0x63, 0x7f, 0x77, 0x2b, 0x42, 0xe8, 0xaf, 0x47, 0x94, 0xc4, 0x25, 0xa7, 0xf1, 0x8b, 0x22, 0x80
+            0xf0, 0xcd, 0xb0, 0xac, 0x72, 0x4f, 0x2d, 0x43, 0xaa, 0x0d, 0x53, 0x88, 0xc7, 0x33, 0xb2, 0x24
         ]);
         let mut b = [0u8; 4];
         s.read_at(0x80_0000 + PACKAGE2_OFFSET, &mut b);
