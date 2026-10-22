@@ -123,6 +123,13 @@ impl Core {
                         // report an error: show where it came from.
                         if b.len() >= 16 && &b[8..14] == b"fatal:" {
                             extra += &format!("\n  fatal request: x19..x28 {:x?}\n  backtrace", &self.x[19..29]);
+                            for r in 19..29 {
+                                let t = self.read_el0_bytes(bus, self.x[r], 48);
+                                if t.len() >= 4 && t[..4].iter().all(|c| c.is_ascii_graphic() || *c == b' ') {
+                                    let end = t.iter().position(|&c| c == 0).unwrap_or(t.len());
+                                    extra += &format!(" x{}=\"{}\"", r, String::from_utf8_lossy(&t[..end]));
+                                }
+                            }
                             let mut fp = self.x[29];
                             for _ in 0..16 {
                                 let f = self.read_el0_bytes(bus, fp, 16);
