@@ -324,16 +324,18 @@ fn screen_rgb(m: &switch_lle::machine::Machine, raw: bool) -> Option<(u32, u32, 
 /// the hottest 256-byte code regions at the end.
 fn run_with_profile(m: &mut switch_lle::machine::Machine, o: &Options) -> StopReason {
     use std::collections::HashMap;
-    let mut hist: HashMap<(char, u64), u64> = HashMap::new();
+    let mut hist: HashMap<(String, u64), u64> = HashMap::new();
     let r = loop {
         let limit = m.total_instructions() + 997;
         let limit = o.max_instr.map_or(limit, |max| limit.min(max));
         let r = m.run(Some(limit));
         if !m.bpmp.halted {
-            *hist.entry(('B', m.bpmp.pc() as u64 & !0xff)).or_default() += 1;
+            *hist.entry(("B".into(), m.bpmp.pc() as u64 & !0xff)).or_default() += 1;
         }
-        if !m.cores[0].halted {
-            *hist.entry(('0', m.cores[0].pc & !0xff)).or_default() += 1;
+        for (i, c) in m.cores.iter().enumerate() {
+            if !c.halted && !c.waiting {
+                *hist.entry((format!("{}/EL{}", i, c.el), c.pc & !0xff)).or_default() += 1;
+            }
         }
         if r != StopReason::InstructionLimit || o.max_instr.is_some_and(|max| m.total_instructions() >= max) {
             break r;
@@ -342,9 +344,9 @@ fn run_with_profile(m: &mut switch_lle::machine::Machine, o: &Options) -> StopRe
     let total: u64 = hist.values().sum();
     let mut v: Vec<_> = hist.into_iter().collect();
     v.sort_by(|a, b| b.1.cmp(&a.1));
-    eprintln!("---- profile ({} samples, B = BPMP, 0 = core 0)", total);
-    for ((cpu, pc), n) in v.iter().take(20) {
-        eprintln!("     {} {:#010x}  {:5.1}%", cpu, pc, *n as f64 * 100.0 / total.max(1) as f64);
+    eprintln!("---- profile ({} samples, B = BPMP, n/ELx = CCPLEX core n)", total);
+    for ((cpu, pc), n) in v.iter().take(30) {
+        eprintln!("     {:6} {:#018x}  {:5.1}%", cpu, pc, *n as f64 * 100.0 / total.max(1) as f64);
     }
     r
 }

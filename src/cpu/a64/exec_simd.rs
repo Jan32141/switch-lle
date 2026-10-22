@@ -25,6 +25,48 @@ fn sx(v: u64, ebytes: usize) -> i64 {
     sext(v & emask(ebytes), (ebytes * 8) as u32) as i64
 }
 
+/// Saturate `v` to a signed or unsigned `bits`-bit element.
+fn sat(v: i128, signed: bool, bits: u32) -> u64 {
+    let (lo, hi) = if signed { (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1) } else { (0, (1i128 << bits) - 1) };
+    (v.clamp(lo, hi) as u64) & emask(bits as usize / 8)
+}
+
+/// `v` shifted left by `sh` (right if negative, optionally rounding),
+/// for elements of `bits` bits; large shifts saturate the magnitude.
+fn shift_by(v: i128, sh: i32, round: bool, bits: u32) -> i128 {
+    if sh >= 0 {
+        if v == 0 {
+            0
+        } else if sh as u32 >= bits {
+            // Beyond any element: saturating forms clamp, others see 0
+            // after masking.
+            v.signum() << (bits + 1)
+        } else {
+            v << sh
+        }
+    } else {
+        let s = (-sh).min(bits as i32 + 1) as u32;
+        if round {
+            (v + (1i128 << (s - 1))) >> s
+        } else {
+            v >> s
+        }
+    }
+}
+
+/// FMULX: like a multiply, but infinity times zero gives +-2.
+fn fmulx(a: f64, b: f64) -> f64 {
+    if (a.is_infinite() && b == 0.0) || (a == 0.0 && b.is_infinite()) {
+        if a.is_sign_negative() != b.is_sign_negative() {
+            -2.0
+        } else {
+            2.0
+        }
+    } else {
+        a * b
+    }
+}
+
 fn clmul64(a: u64, b: u64) -> u128 {
     let mut r = 0u128;
     for i in 0..64 {
@@ -682,6 +724,57 @@ impl Core {
             }
             (0b00001, true) => self.vmap2(rd, rn, rm, q, eb, |a, b, _| (a as u128 + b as u128).min(m as u128) as u64),
             (0b00101, true) => self.vmap2(rd, rn, rm, q, eb, |a, b, _| a.saturating_sub(b)),
+            (0b00101, false) => {
+                // SQSUB
+                self.vmap2(rd, rn, rm, q, eb, |a, b, _| sat(sx(a, eb) as i128 - sx(b, eb) as i128, true, bits_e))
+            }
+            (0b00000, _) | (0b00010, _) | (0b00100, _) => {
+                // SHADD/UHADD, SRHADD/URHADD, SHSUB/UHSUB
+                let val = move |a: u64| if u { a as i128 } else { sx(a, eb) as i128 };
+                self.vmap2(rd, rn, rm, q, eb, |a, b, _| {
+                    let r = match opcode {
+                        0b00000 => (val(a) + val(b)) >> 1,
+                        0b00010 => (val(a) + val(b) + 1) >> 1,
+                        _ => (val(a) - val(b)) >> 1,
+                    };
+                    r as u64 & m
+                })
+            }
+            (0b01001, _) | (0b01010, _) | (0b01011, _) => {
+                // SQSHL/UQSHL, SRSHL/URSHL, SQRSHL/UQRSHL (register)
+                let saturate = opcode != 0b01010;
+                let round = opcode != 0b01001;
+                self.vmap2(rd, rn, rm, q, eb, |a, b, _| {
+                    let v = if u { a as i128 } else { sx(a, eb) as i128 };
+                    let r = shift_by(v, (b & 0xff) as u8 as i8 as i32, round, bits_e);
+                    if saturate {
+                        sat(r, !u, bits_e)
+                    } else {
+                        r as u64 & m
+                    }
+                })
+            }
+            (0b01110, _) | (0b01111, _) => {
+                // SABD/UABD, SABA/UABA
+                let acc = opcode == 0b01111;
+                self.vmap2(rd, rn, rm, q, eb, |a, b, d| {
+                    let diff = if u { (a as i128 - b as i128).abs() } else { (sx(a, eb) as i128 - sx(b, eb) as i128).abs() };
+                    let r = diff as u64 & m;
+                    if acc {
+                        d.wrapping_add(r) & m
+                    } else {
+                        r
+                    }
+                })
+            }
+            (0b10110, _) if size == 1 || size == 2 => {
+                // SQDMULH / SQRDMULH
+                self.vmap2(rd, rn, rm, q, eb, |a, b, _| {
+                    let p = 2 * sx(a, eb) as i128 * sx(b, eb) as i128;
+                    let p = if u { p + (1i128 << (bits_e - 1)) } else { p };
+                    sat(p >> bits_e, true, bits_e)
+                })
+            }
             (0b01000, _) => {
                 // SSHL / USHL by signed byte in Vm
                 self.vmap2(rd, rn, rm, q, eb, |a, b, _| {
@@ -835,24 +928,67 @@ impl Core {
         let eb = 1usize << size;
         let lanes = 8 / eb;
         let ext = |v: u64| if u { v } else { sx(v, eb) as u64 };
-        let mut out = 0u128;
         let wm = emask(eb * 2);
+        let wbits = (eb * 16) as u32;
+        if matches!(opcode, 0b0100 | 0b0110) {
+            // ADDHN / RADDHN / SUBHN / RSUBHN: high halves of wide sums,
+            // into the lower (or with Q the upper) half of Vd.
+            let mut v = if part == 0 { 0 } else { self.vreg[rd as usize] };
+            for e in 0..lanes {
+                let a = self.velem(rn, e, eb * 2);
+                let b = self.velem(rm, e, eb * 2);
+                let mut r = if opcode == 0b0100 { a.wrapping_add(b) } else { a.wrapping_sub(b) } & wm;
+                if u {
+                    r = r.wrapping_add(1 << (wbits / 2 - 1)) & wm;
+                }
+                let r = (r >> (wbits / 2)) & emask(eb);
+                let sh = (part * lanes + e) * eb * 8;
+                v = (v & !((emask(eb) as u128) << sh)) | ((r as u128) << sh);
+            }
+            self.vreg[rd as usize] = v;
+            if part == 0 {
+                self.vfinish(rd, false);
+            }
+            return Ok(());
+        }
+        let mut out = 0u128;
         for e in 0..lanes {
             let a = ext(self.velem(rn, part * lanes + e, eb));
             let b = ext(self.velem(rm, part * lanes + e, eb));
             let d = self.velem(rd, e, eb * 2);
+            // Wide forms take the first operand at full width.
+            let aw = {
+                let w = self.velem(rn, e, eb * 2);
+                if u {
+                    w
+                } else {
+                    sx(w, eb * 2) as u64
+                }
+            };
+            let sq = |v: i128| sat(v, true, wbits);
+            let dbl = || 2 * (sx(a, eb) as i128) * (sx(b, eb) as i128);
             let r = match opcode {
                 0b0000 => a.wrapping_add(b),                 // [SU]ADDL
                 0b0010 => a.wrapping_sub(b),                 // [SU]SUBL
+                0b0001 => aw.wrapping_add(b),                // [SU]ADDW
+                0b0011 => aw.wrapping_sub(b),                // [SU]SUBW
                 0b1100 => a.wrapping_mul(b),                 // [SU]MULL
                 0b1000 => d.wrapping_add(a.wrapping_mul(b)), // [SU]MLAL
                 0b1010 => d.wrapping_sub(a.wrapping_mul(b)), // [SU]MLSL
-                0b0111 => {
-                    // [SU]ABDL
-                    if u {
-                        a.abs_diff(b)
+                0b1101 if !u && eb >= 2 => sq(dbl()),        // SQDMULL
+                0b1001 if !u && eb >= 2 => sq(sx(d, eb * 2) as i128 + sx(sq(dbl()), eb * 2) as i128), // SQDMLAL
+                0b1011 if !u && eb >= 2 => {
+                    // SQDMLSL
+                    let p = sx(sq(dbl()), eb * 2) as i128;
+                    sq(sx(d, eb * 2) as i128 - p)
+                }
+                0b0111 | 0b0101 => {
+                    // [SU]ABDL / [SU]ABAL
+                    let diff = if u { a.abs_diff(b) } else { (a as i64).abs_diff(b as i64) };
+                    if opcode == 0b0101 {
+                        d.wrapping_add(diff)
                     } else {
-                        (a as i64).abs_diff(b as i64)
+                        diff
                     }
                 }
                 _ => return Err(self.undefined()),
@@ -1461,12 +1597,52 @@ impl Core {
             _ => return Err(self.undefined()),
         };
         let b = self.velem(rm, index, eb);
+        let bits_e = (eb * 8) as u32;
+        if matches!((u, opcode), (_, 0b1010) | (_, 0b0010) | (_, 0b0110) | (false, 0b1011) | (false, 0b0011) | (false, 0b0111)) {
+            // Long forms: [SU]MULL/[SU]MLAL/[SU]MLSL, SQDMULL/SQDMLAL/SQDMLSL
+            // by element; Q selects the upper half of Vn.
+            if eb == 8 {
+                return Err(self.undefined());
+            }
+            let lanes = 8 / eb;
+            let part = if q { 1 } else { 0 };
+            let wb = (eb * 16) as u32;
+            let wm = emask(eb * 2);
+            let ext = |v: u64| if u { v as i128 } else { sx(v, eb) as i128 };
+            let mut out = 0u128;
+            for e in 0..lanes {
+                let a = ext(self.velem(rn, part * lanes + e, eb));
+                let d = self.velem(rd, e, eb * 2);
+                let ds = sx(d, eb * 2) as i128;
+                let p = a * ext(b);
+                let r = match opcode {
+                    0b1010 => p as u64,
+                    0b0010 => d.wrapping_add(p as u64),
+                    0b0110 => d.wrapping_sub(p as u64),
+                    0b1011 => sat(2 * p, true, wb),
+                    0b0011 => sat(ds + sx(sat(2 * p, true, wb), eb * 2) as i128, true, wb),
+                    _ => sat(ds - sx(sat(2 * p, true, wb), eb * 2) as i128, true, wb),
+                };
+                out |= ((r & wm) as u128) << (e * eb * 16);
+            }
+            self.vreg[rd as usize] = out;
+            return Ok(());
+        }
         match (u, opcode) {
+            (false, 0b1100) | (false, 0b1101) if eb == 2 || eb == 4 => {
+                // SQDMULH / SQRDMULH (by element)
+                let round = opcode == 0b1101;
+                self.vmap2(rd, rn, rd, q, eb, |a, _, _| {
+                    let p = 2 * sx(a, eb) as i128 * sx(b, eb) as i128;
+                    let p = if round { p + (1i128 << (bits_e - 1)) } else { p };
+                    sat(p >> bits_e, true, bits_e)
+                })
+            }
             (false, 0b1000) => self.vmap2(rd, rn, rd, q, eb, |a, _, _| a.wrapping_mul(b)),
             (true, 0b0000) => self.vmap2(rd, rn, rd, q, eb, |a, _, d| d.wrapping_add(a.wrapping_mul(b))),
             (true, 0b0100) => self.vmap2(rd, rn, rd, q, eb, |a, _, d| d.wrapping_sub(a.wrapping_mul(b))),
-            (false, 0b1001) | (false, 0b0001) | (false, 0b0101) => {
-                // FMUL / FMLA / FMLS (by element)
+            (false, 0b1001) | (true, 0b1001) | (false, 0b0001) | (false, 0b0101) => {
+                // FMUL / FMULX / FMLA / FMLS (by element)
                 let sz = size == 3;
                 let (eb, index, rm) = if sz {
                     (8, h as usize, (mbit << 4) | rm_lo)
@@ -1477,9 +1653,10 @@ impl Core {
                 let from = |f: f64| if sz { f.to_bits() } else { (f as f32).to_bits() as u64 };
                 let bv = to(self.velem(rm, index, eb));
                 self.vmap2(rd, rn, rd, q, eb, |a, _, d| match opcode {
+                    0b1001 if u => from(fmulx(to(a), bv)),
                     0b1001 => from(to(a) * bv),
-                    0b0001 => from(to(d) + to(a) * bv),
-                    _ => from(to(d) - to(a) * bv),
+                    0b0001 => from(to(a).mul_add(bv, to(d))),
+                    _ => from((-to(a)).mul_add(bv, to(d))),
                 });
             }
             _ => return Err(self.undefined()),

@@ -97,7 +97,22 @@ impl Core {
                         let b = self.read_el0_bytes(bus, self.x[1], 12);
                         let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
                         extra = format!(" \"{}\"", String::from_utf8_lossy(&b[..end]));
-                    } else if imm == 0x21 || imm == 0x43 {
+                    } else if imm == 0x18 || imm == 0x43 {
+                        // Wait handle lists: (handles, count).
+                        let (ptr, n) = if imm == 0x18 { (self.x[1], self.x[2]) } else { (self.x[1], self.x[2]) };
+                        let b = self.read_el0_bytes(bus, ptr, (n.min(16) * 4) as usize);
+                        extra = String::from(" handles");
+                        for w in b.chunks_exact(4) {
+                            extra += &format!(" {:x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+                        }
+                        if imm == 0x43 {
+                            let t = self.read_el0_bytes(bus, self.tpidrro_el0, 0x40);
+                            extra += " tls";
+                            for w in t.chunks_exact(4) {
+                                extra += &format!(" {:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+                            }
+                        }
+                    } else if imm == 0x21 {
                         // IPC: the message header and CMIF magic/command in TLS.
                         let b = self.read_el0_bytes(bus, self.tpidrro_el0, 0x40);
                         extra = String::from(" tls");
