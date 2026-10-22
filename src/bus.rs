@@ -30,6 +30,7 @@ pub struct Devices {
     pub dsi: [dsi::Dsi; 2],
     pub bpmp_cache: bpmp_cache::BpmpCache,
     pub vic: vic::Vic,
+    pub gpu: gpu::Gpu,
     /// Finger on the touchscreen (driven by the front end).
     pub touch: touch::SharedTouch,
     pub gic: Gic,
@@ -77,6 +78,7 @@ impl Devices {
             dsi: Default::default(),
             bpmp_cache: Default::default(),
             vic: Default::default(),
+            gpu: Default::default(),
             touch,
             gic: Gic::new(),
             i2c,
@@ -109,6 +111,7 @@ fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> 
         }
         0x5004_0000..=0x5004_0fff => at!(&mut dev.bpmp_cache, BPMP_CACHE_BASE),
         0x5434_0000..=0x5437_ffff => at!(&mut dev.vic, 0x5434_0000),
+        0x5700_0000..=0x57ff_ffff => at!(&mut dev.gpu, gpu::Gpu::BASE),
         0x5430_0000..=0x5433_ffff => at!(&mut dev.dsi[0], 0x5430_0000),
         0x5440_0000..=0x5443_ffff => at!(&mut dev.dsi[1], 0x5440_0000),
         0x5420_0000..=0x5423_ffff => at!(&mut dev.display[0], DISPLAY_A_BASE),

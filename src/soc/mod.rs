@@ -16,6 +16,7 @@ pub mod flow;
 pub mod fuse;
 pub mod gic;
 pub mod gpio;
+pub mod gpu;
 pub mod i2c;
 pub mod ictlr;
 pub mod kfuse;
