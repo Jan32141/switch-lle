@@ -57,6 +57,10 @@ EXECUTION:
     --break-bpmp <addr>            stop when the BPMP reaches addr
     --break-a64 <addr>             stop when any CCPLEX core reaches addr
     --stop-on-undef                stop at the first undefined A64 instruction
+    --log-a64 <addr>               log the registers whenever a CCPLEX core reaches addr
+                                   (and keep running); slow: interpreter only
+    --watch-a64 <va>[-<end>]       log every CPU write into a virtual address range
+                                   (8 bytes when no end is given); slow: interpreter only
 
 DISPLAY:
     --window                       show the emulated screen in a window (X11/XWayland);
@@ -135,6 +139,8 @@ struct Options {
     quiet_uart: bool,
     break_bpmp: Vec<u32>,
     break_a64: Vec<u64>,
+    watch_a64: Vec<(u64, u64)>,
+    log_a64: Vec<u64>,
     stop_on_undef: bool,
 }
 
@@ -172,6 +178,8 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         quiet_uart: false,
         break_bpmp: vec![],
         break_a64: vec![],
+        watch_a64: vec![],
+        log_a64: vec![],
         stop_on_undef: false,
     };
     let mut addr = 0x8000_0000u64;
@@ -218,6 +226,15 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--dram" => cfg.dram_size = parse_num(&next(&mut it, &a)?)? << 20,
             "--break-bpmp" => o.break_bpmp.push(parse_num(&next(&mut it, &a)?)? as u32),
             "--break-a64" => o.break_a64.push(parse_num(&next(&mut it, &a)?)?),
+            "--log-a64" => o.log_a64.push(parse_num(&next(&mut it, &a)?)?),
+            "--watch-a64" => {
+                let v = next(&mut it, &a)?;
+                let range = match v.split_once('-') {
+                    Some((lo, hi)) => (parse_num(lo)?, parse_num(hi)?),
+                    None => (parse_num(&v)?, parse_num(&v)? + 8),
+                };
+                o.watch_a64.push(range);
+            }
             "--stop-on-undef" => o.stop_on_undef = true,
             "--trace-bpmp" => o.trace_bpmp = true,
             "--trace-a64" => o.trace_a64 = true,
@@ -551,6 +568,8 @@ fn main() -> ExitCode {
     for c in m.cores.iter_mut() {
         c.trace = o.trace_a64 && !tracing_deferred;
         c.breakpoints = o.break_a64.clone();
+        c.watch = o.watch_a64.clone();
+        c.tracepoints = o.log_a64.clone();
         c.stop_on_undef = o.stop_on_undef;
         c.trace_svc = o.trace_svc;
         c.stop_on_fatal = o.stop_on_fatal;

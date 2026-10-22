@@ -113,7 +113,7 @@ fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> 
         }
         0x5004_0000..=0x5004_0fff => at!(&mut dev.bpmp_cache, BPMP_CACHE_BASE),
         0x5434_0000..=0x5437_ffff => at!(&mut dev.vic, 0x5434_0000),
-        0x5700_0000..=0x57ff_ffff => at!(&mut dev.gpu, gpu::Gpu::BASE),
+        0x5700_0000..=0x58ff_ffff => at!(&mut dev.gpu, gpu::Gpu::BASE),
         0x5430_0000..=0x5433_ffff => at!(&mut dev.dsi[0], 0x5430_0000),
         0x5440_0000..=0x5443_ffff => at!(&mut dev.dsi[1], 0x5440_0000),
         0x5000_0000..=0x5003_ffff => at!(&mut dev.host1x, host1x::Host1x::BASE),
@@ -272,11 +272,13 @@ impl Bus {
 
     /// SMMU page directory for DMA by the device whose registers are at
     /// `addr` (None = untranslated physical addresses).
-    fn dma_page_dir(&self, addr: u64) -> Option<u64> {
+    fn dma_page_dir(&self, addr: u64) -> Option<[u64; 4]> {
         if let Some((i, _)) = sdmmc_index(addr) {
             self.dev.mc.smmu_client_pd(mc::MC_SMMU_SDMMC_ASID[i])
         } else if (SE_BASE..SE_BASE + 0x2000).contains(&addr) {
             self.dev.mc.smmu_client_pd(mc::MC_SMMU_SE_ASID)
+        } else if (gpu::Gpu::BASE..gpu::Gpu::BASE + 0x200_0000).contains(&addr) {
+            self.dev.mc.smmu_client_pd(mc::MC_SMMU_GPU_ASID)
         } else {
             None
         }

@@ -160,15 +160,16 @@ pub struct Ctx<'a> {
     /// Which processor issued the access: 0..3 = CCPLEX cores, 4 = BPMP,
     /// 5 = a DMA engine.
     pub cpu: usize,
-    /// SMMU page directory for the device's DMA (None = physical addresses).
-    pub iommu: Option<u64>,
+    /// SMMU page directories for the device's DMA, one per 4 GiB of IOVA
+    /// (None = physical addresses).
+    pub iommu: Option<[u64; 4]>,
 }
 
 impl Ctx<'_> {
     /// Device DMA read: `addr` goes through the SMMU when the device is
     /// translated. Untranslatable pages read as zero.
     pub fn dma_read(&mut self, addr: u64, out: &mut [u8]) {
-        let Some(pd) = self.iommu else {
+        let Some(pds) = self.iommu else {
             self.mem.read_bytes(addr, out);
             return;
         };
@@ -176,7 +177,7 @@ impl Ctx<'_> {
         while done < out.len() {
             let a = addr + done as u64;
             let n = ((0x1000 - (a & 0xfff)) as usize).min(out.len() - done);
-            match mc::smmu_translate(self.mem, pd, a) {
+            match mc::smmu_translate(self.mem, pds[(a >> 32) as usize & 3], a & 0xffff_ffff) {
                 Some(pa) => {
                     self.mem.read_bytes(pa, &mut out[done..done + n]);
                 }
@@ -191,7 +192,7 @@ impl Ctx<'_> {
 
     /// Device DMA write through the SMMU (see `dma_read`).
     pub fn dma_write(&mut self, addr: u64, data: &[u8]) {
-        let Some(pd) = self.iommu else {
+        let Some(pds) = self.iommu else {
             self.mem.write_bytes(addr, data);
             return;
         };
@@ -199,7 +200,7 @@ impl Ctx<'_> {
         while done < data.len() {
             let a = addr + done as u64;
             let n = ((0x1000 - (a & 0xfff)) as usize).min(data.len() - done);
-            match mc::smmu_translate(self.mem, pd, a) {
+            match mc::smmu_translate(self.mem, pds[(a >> 32) as usize & 3], a & 0xffff_ffff) {
                 Some(pa) => {
                     self.mem.write_bytes(pa, &data[done..done + n]);
                 }

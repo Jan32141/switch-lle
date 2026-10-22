@@ -150,6 +150,12 @@ pub struct Core {
     pub cur_pc: u64,
     pub cur_instr: u32,
     pub breakpoints: Vec<u64>,
+    /// `--watch-a64`: log every write into these virtual address ranges
+    /// (start, end exclusive).
+    pub watch: Vec<(u64, u64)>,
+    /// `--log-a64`: log the registers whenever execution reaches these
+    /// addresses, without stopping.
+    pub tracepoints: Vec<u64>,
     pub hit_breakpoint: bool,
     pub undef_count: u64,
     /// Stop the machine on the first undefined instruction (debugging).
@@ -225,6 +231,8 @@ impl Core {
             cur_pc: 0,
             cur_instr: 0,
             breakpoints: Vec::new(),
+            watch: Vec::new(),
+            tracepoints: Vec::new(),
             hit_breakpoint: false,
             undef_count: 0,
             stop_on_undef: false,
@@ -239,6 +247,8 @@ impl Core {
     pub fn reset(&mut self, pc: u64) {
         let id = self.id;
         let bp = std::mem::take(&mut self.breakpoints);
+        let watch = std::mem::take(&mut self.watch);
+        let tracepoints = std::mem::take(&mut self.tracepoints);
         let trace = self.trace;
         let sou = self.stop_on_undef;
         let trace_svc = self.trace_svc;
@@ -247,6 +257,8 @@ impl Core {
         *self = Core::new(id);
         self.stop_on_fatal = stop_on_fatal;
         self.breakpoints = bp;
+        self.watch = watch;
+        self.tracepoints = tracepoints;
         self.trace = trace;
         self.trace_svc = trace_svc;
         self.trace_el0 = trace_el0;
@@ -604,7 +616,12 @@ impl Core {
         let words: Vec<String> =
             code.chunks_exact(4).map(|w| format!("{:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]))).collect();
         crate::info!("  code @{:#x}: {}", base, words.join(" "));
-        let mut bt = String::new();
+        crate::info!("  backtrace{}", self.el0_backtrace(bus));
+    }
+
+    /// Return addresses along the EL0 frame-pointer chain (x29).
+    pub fn el0_backtrace(&mut self, bus: &mut Bus) -> String {
+        let mut bt = format!(" lr={:#x}", self.x[30]);
         let mut fp = self.x[29];
         for _ in 0..16 {
             let f = self.read_el0_bytes(bus, fp, 16);
@@ -614,7 +631,7 @@ impl Core {
             bt += &format!(" {:#x}", u64::from_le_bytes(f[8..16].try_into().unwrap()));
             fp = u64::from_le_bytes(f[0..8].try_into().unwrap());
         }
-        crate::info!("  backtrace{}", bt);
+        bt
     }
 
     pub fn read_el0_bytes(&mut self, bus: &mut Bus, va: u64, len: usize) -> Vec<u8> {
@@ -662,6 +679,21 @@ impl Core {
                 self.refresh_irq_lines(bus);
                 if self.check_interrupts() {
                     continue;
+                }
+            }
+            if !self.tracepoints.is_empty() && self.tracepoints.contains(&self.pc) {
+                let regs: Vec<String> = (0..31).map(|i| format!("x{}={:#x}", i, self.x[i])).collect();
+                crate::info!(
+                    "tracepoint core{} EL{} asid {:#x} pc {:#x} sp {:#x} {}",
+                    self.id,
+                    self.el,
+                    self.ttbr0[1] >> 48,
+                    self.pc,
+                    self.sp(),
+                    regs.join(" ")
+                );
+                if self.el == 0 {
+                    crate::info!("  backtrace{}", self.el0_backtrace(bus));
                 }
             }
             if !self.breakpoints.is_empty() && self.breakpoints.contains(&self.pc) {

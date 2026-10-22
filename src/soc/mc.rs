@@ -18,6 +18,8 @@ pub const MC_SMMU_PTC_FLUSH: u32 = 0x034;
 pub const MC_SMMU_SDMMC_ASID: [u32; 4] = [0xa94, 0xa98, 0xa9c, 0xaa0];
 /// MC_SMMU_SE_ASID: the Security Engine's DMA client.
 pub const MC_SMMU_SE_ASID: u32 = 0xabc;
+/// MC_SMMU_GPU_ASID: the GPU (swgroup "gpu", Horizon's device GPUB).
+pub const MC_SMMU_GPU_ASID: u32 = 0xaac;
 /// Memory client flush ("hot reset") requests and their status. A client
 /// reports flushed once its outstanding requests drain; here none are ever
 /// in flight, so each status register follows its control register.
@@ -47,9 +49,13 @@ impl Mc {
         Mc { regs, ptb: vec![0; SMMU_ASIDS] }
     }
 
-    /// The page directory an SMMU client's DMA goes through, or None when
-    /// its addresses are physical (SMMU off or not enabled for it).
-    pub fn smmu_client_pd(&self, client_asid_reg: u32) -> Option<u64> {
+    /// The page directories an SMMU client's DMA goes through, one per
+    /// 4 GiB of IOVA, or None when its addresses are physical (SMMU off or
+    /// not enabled for it). The ASID register holds [31] enable and the
+    /// ASID in [6:0]; clients with 34-bit addresses (the GPU, display, ...)
+    /// get one ASID per 4 GiB, byte `t` for IOVA bits 33:32 = t, as
+    /// Horizon's kernel programs them.
+    pub fn smmu_client_pd(&self, client_asid_reg: u32) -> Option<[u64; 4]> {
         if self.regs.get(MC_SMMU_CONFIG) & 1 == 0 {
             return None;
         }
@@ -57,8 +63,11 @@ impl Mc {
         if asid & (1 << 31) == 0 {
             return None;
         }
-        let ptb = self.ptb[(asid & 0x7f) as usize];
-        Some(((ptb & SMMU_PAGE_MASK) as u64) << 12)
+        let per_table = asid & 0x7f7f_7f00 != 0;
+        Some(std::array::from_fn(|t| {
+            let a = if per_table { asid >> (8 * t) } else { asid };
+            ((self.ptb[(a & 0x7f) as usize] & SMMU_PAGE_MASK) as u64) << 12
+        }))
     }
 }
 
@@ -198,5 +207,28 @@ impl Mmio for Emc {
             EMC_MRR => (self.regs.get(off) & 0xffff_0000) | 0x01,
             _ => self.regs.get(off),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asid_register_selects_a_page_directory_per_4gib() {
+        let mut mc = Mc::new(4096);
+        mc.regs.set(MC_SMMU_CONFIG, 1);
+        for (asid, ptb) in [(1u32, 0x8_0000u32), (2, 0x8_0001), (3, 0x8_0002), (4, 0x8_0003)] {
+            mc.ptb[asid as usize] = ptb | SMMU_ATTR_RW;
+        }
+        // A 34-bit client: one ASID per 4 GiB.
+        mc.regs.set(MC_SMMU_GPU_ASID, (1 << 31) | 0x0403_0201);
+        let pds = mc.smmu_client_pd(MC_SMMU_GPU_ASID).unwrap();
+        assert_eq!(pds, [0x8000_0000, 0x8000_1000, 0x8000_2000, 0x8000_3000]);
+        // A 32-bit client: the low byte only.
+        mc.regs.set(MC_SMMU_SE_ASID, (1 << 31) | 2);
+        assert_eq!(mc.smmu_client_pd(MC_SMMU_SE_ASID).unwrap(), [0x8000_1000; 4]);
+        mc.regs.set(MC_SMMU_SE_ASID, 2);
+        assert_eq!(mc.smmu_client_pd(MC_SMMU_SE_ASID), None);
     }
 }

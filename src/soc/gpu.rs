@@ -7,6 +7,11 @@
 //! starts there: it identifies as GM20B, keeps what the driver writes and
 //! logs the first access to each register (with the nvgpu unit it belongs
 //! to), so the model can grow along the sequence the driver really runs.
+//!
+//! BAR1 (0x58000000, 16 MiB) is the CPU's window into GPU virtual memory:
+//! an offset in it is translated by the GPU MMU (GMMU) page tables of the
+//! BAR1 instance block, then by the SMMU (the GPU is an SMMU client), and
+//! the access goes to that memory.
 
 use super::stub::PollBreaker;
 use super::{Ctx, Mmio, RegFile};
@@ -71,6 +76,63 @@ const FLUSH_FIRST: u32 = 0x07_0000;
 const FLUSH_LAST: u32 = 0x07_0010;
 const FLUSH_BUSY: u32 = 0b11;
 
+/// BAR1 accesses arrive at offsets from 16 MiB up (BAR0 is 16 MiB).
+pub const BAR1: u32 = 0x100_0000;
+
+/// BUS_BAR1_BLOCK: [27:0] instance block address >> 12, [31] virtual mode.
+const BUS_BAR1_BLOCK: u32 = 0x1704;
+
+/// GMMU page directory / table walk (GM20B). The instance block's word 128
+/// holds the page directory base ([31:12], high bits in word 129) and the
+/// big page size ([11]: 64 KiB, else 128 KiB). A page directory entry
+/// covers big page size * 1024 bytes and points to a big-page table (low
+/// word) and a 4 KiB-page table (high word): aperture [1:0], address >> 12
+/// in [31:4]. A page table entry: [0] valid, address >> 12 in [31:4].
+fn gmmu_translate(ctx: &mut Ctx, inst_block: u64, va: u64) -> Option<u64> {
+    let rd32 = |ctx: &mut Ctx, a: u64| {
+        let mut b = [0u8; 4];
+        dma_read(ctx, a, &mut b);
+        u32::from_le_bytes(b)
+    };
+    let rd64 = |ctx: &mut Ctx, a: u64| rd32(ctx, a) as u64 | (rd32(ctx, a + 4) as u64) << 32;
+    let w128 = rd32(ctx, inst_block + 128 * 4);
+    let pdb = (w128 & 0xffff_f000) as u64 | ((rd32(ctx, inst_block + 129 * 4) & 0xff) as u64) << 32;
+    let big: u64 = if w128 & (1 << 11) != 0 { 64 << 10 } else { 128 << 10 };
+    let pde_span = big << 10;
+    let pde = rd64(ctx, pdb + (va / pde_span) * 8);
+    let table = |w: u32| (((w >> 4) & 0x0fff_ffff) as u64) << 12;
+    let within = va % pde_span;
+    let (pte_addr, page) = if (pde >> 32) & 3 != 0 {
+        (table((pde >> 32) as u32) + (within >> 12) * 8, 0x1000)
+    } else if pde & 3 != 0 {
+        (table(pde as u32) + (within / big) * 8, big)
+    } else {
+        return None;
+    };
+    let pte = rd64(ctx, pte_addr);
+    (pte & 1 != 0).then(|| table(pte as u32) + va % page)
+}
+
+/// GPU memory addresses have 34 bits; bit 34 set marks an SMMU address
+/// (nvgpu's `gk20a_mm_smmu_vaddr_translate`), otherwise it is physical.
+const SMMU_ADDRESS: u64 = 1 << 34;
+
+fn dma_read(ctx: &mut Ctx, addr: u64, out: &mut [u8]) {
+    if addr & SMMU_ADDRESS != 0 {
+        ctx.dma_read(addr & (SMMU_ADDRESS - 1), out);
+    } else {
+        ctx.mem.read_bytes(addr, out);
+    }
+}
+
+fn dma_write(ctx: &mut Ctx, addr: u64, data: &[u8]) {
+    if addr & SMMU_ADDRESS != 0 {
+        ctx.dma_write(addr & (SMMU_ADDRESS - 1), data);
+    } else {
+        ctx.mem.write_bytes(addr, data);
+    }
+}
+
 /// nvgpu unit names by register offset, for the access log.
 const UNITS: &[(u32, u32, &str)] = &[
     (0x00_0000, 0x00_1000, "PMC"),
@@ -128,14 +190,43 @@ impl Default for Gpu {
     }
 }
 
+impl Gpu {
+    /// The memory address behind BAR1 offset `off`, if mapped.
+    fn bar1_address(&mut self, off: u32, ctx: &mut Ctx) -> Option<u64> {
+        let block = self.regs.get(BUS_BAR1_BLOCK);
+        if block & (1 << 31) == 0 {
+            return None;
+        }
+        let inst = ((block & 0x0fff_ffff) as u64) << 12;
+        let a = gmmu_translate(ctx, inst, off as u64);
+        if a.is_none() && self.seen.insert(off & !0xfff) {
+            crate::warn!("GPU: BAR1 offset {:#x} is not mapped", off);
+        }
+        a
+    }
+}
+
 impl Mmio for Gpu {
-    fn read(&mut self, off: u32, _ctx: &mut Ctx) -> u32 {
+    fn read(&mut self, off: u32, ctx: &mut Ctx) -> u32 {
+        if off >= BAR1 {
+            let mut b = [0u8; 4];
+            if let Some(a) = self.bar1_address(off - BAR1, ctx) {
+                dma_read(ctx, a, &mut b);
+            }
+            return u32::from_le_bytes(b);
+        }
         let v = self.peek(off);
         self.note(off, "r", v);
         self.polls.read("GPU", Self::BASE, off, v)
     }
 
-    fn write(&mut self, off: u32, val: u32, _ctx: &mut Ctx) {
+    fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
+        if off >= BAR1 {
+            if let Some(a) = self.bar1_address(off - BAR1, ctx) {
+                dma_write(ctx, a, &val.to_le_bytes());
+            }
+            return;
+        }
         self.note(off, "w", val);
         self.polls.write();
         let read_only = off == NV_PMC_BOOT_0
@@ -171,6 +262,39 @@ impl Mmio for Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::soc::{Clock, PhysMem, Ram, Signals, SparseRam};
+
+    #[test]
+    fn bar1_goes_through_the_gmmu() {
+        let mut mem = PhysMem {
+            irom: Ram::new(0x100),
+            iram: Ram::new(0x100),
+            dram: SparseRam::new(0x10_0000),
+            tzram: Ram::new(0x100),
+            irom_enabled: false,
+            code_pages: Default::default(),
+            code_pages_a64: Default::default(),
+        };
+        let (inst, pdb, pt, page) = (0x8001_0000u64, 0x8001_1000u64, 0x8001_2000u64, 0x8002_0000u64);
+        let w32 = |mem: &mut PhysMem, a: u64, v: u32| assert!(mem.write_bytes(a, &v.to_le_bytes()));
+        // Instance block: page directory base, 128 KiB big pages.
+        w32(&mut mem, inst + 128 * 4, pdb as u32 | 2);
+        // PDE 0: small-page table (aperture 2 = coherent system memory).
+        w32(&mut mem, pdb + 4, ((pt >> 12) << 4) as u32 | 2);
+        // PTE 3 (BAR1 offset 0x3000): valid, pointing at `page`.
+        w32(&mut mem, pt + 3 * 8, ((page >> 12) << 4) as u32 | 1);
+        let clock = Clock { ticks: 0, ticks_per_us: 1 };
+        let mut sig = Signals::default();
+        let mut ctx = Ctx { mem: &mut mem, clock: &clock, sig: &mut sig, cpu: 3, iommu: None };
+        let mut g = Gpu::new();
+        g.write(BUS_BAR1_BLOCK, (1 << 31) | (2 << 28) | (inst >> 12) as u32, &mut ctx);
+        g.write(BAR1 + 0x3004, 0x33, &mut ctx);
+        let mut b = [0u8; 4];
+        ctx.mem.read_bytes(page + 4, &mut b);
+        assert_eq!(u32::from_le_bytes(b), 0x33);
+        ctx.mem.write_bytes(page + 4, &0x55u32.to_le_bytes());
+        assert_eq!(g.read(BAR1 + 0x3004, &mut ctx), 0x55);
+    }
 
     #[test]
     fn identifies_as_gm20b() {

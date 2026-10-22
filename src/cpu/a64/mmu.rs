@@ -321,6 +321,18 @@ impl Core {
     }
 
     pub fn write_mem(&mut self, bus: &mut Bus, va: u64, size: usize, val: u64) -> Result<(), Abort> {
+        if !self.watch.is_empty() && self.watch.iter().any(|&(lo, hi)| va < hi && va + size as u64 > lo) {
+            crate::info!(
+                "watch: core{} EL{} asid {:#x} pc {:#x} writes {} bytes at {:#x} <- {:#x}",
+                self.id,
+                self.el,
+                self.ttbr0[1] >> 48,
+                self.cur_pc,
+                size,
+                va,
+                val
+            );
+        }
         if (va & 0xfff) as usize + size > 0x1000 {
             // Check all pages first so a fault leaves memory untouched.
             let pa_first = self.translate(bus, va, Access::Write)?;
