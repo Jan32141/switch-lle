@@ -51,6 +51,27 @@ const UTMIP_PLL_CFG1: u32 = 0x484;
 /// dividers and parents, PLL misc/output controls) that drivers read back
 /// before changing them.
 const RESET_VALUES: &[(u32, u32)] = &[
+    // PLL bases: dividers as they come out of reset (lock bits are synthesised).
+    (0x080, 0x0010_8002), // PLLC_BASE
+    (0x0a0, 0x0011_5408), // PLLP_BASE
+    (0x0b0, 0x0080_3003), // PLLA_BASE
+    (0x0d0, 0x0021_1001), // PLLD_BASE
+    (0x0e0, 0x0000_2401), // PLLX_BASE
+    (0x0e8, 0x0e00_7d02), // PLLE_BASE
+    (0x0ec, 0x0000_6200), // PLLE_MISC
+    (0x068, 0x0000_5c00), // PLLE_SS_CNTL
+    (0x06c, 0x0000_0010), // PLLE_MISC1
+    (0x48c, 0x0200_2070), // PLLE_AUX
+    (0x524, 0x0000_0105), // PLLE_AUX1
+    (0x51c, 0x0200_380d), // XUSBIO_PLL_CFG0
+    (0x4b8, 0x0004_1401), // PLLD2_BASE
+    (0x4c4, 0x0000_4104), // PLLREFE_BASE
+    (0x4e8, 0x0010_8002), // PLLC2_BASE
+    (0x4fc, 0x0010_8002), // PLLC3_BASE
+    (0x590, 0x0004_1401), // PLLDP_BASE
+    (0x5a4, 0x000c_2302), // PLLC4_BASE
+    (0x5e8, 0x0000_2a02), // PLLMB_BASE
+    (0x6a4, 0x0010_8002), // PLLA1_BASE
     (0x088, 0x4000_0000), // PLLC_MISC
     (0x08c, 0x0800_0000), // PLLC_MISC_1
     (0x0a8, 0x0002_0002), // PLLP_OUTB
