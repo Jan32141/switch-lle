@@ -195,7 +195,7 @@ fn compare(code: &[u8], thumb: bool, seed: u64) {
 #[test]
 fn random_arm_blocks_match_interpreter() {
     for seed in 1..400u64 {
-        let mut rng = Rng(seed * 0x2545_f491_4f6c_dd1d);
+        let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
         let n = 8 + rng.below(80);
         let mut code = Vec::new();
         for i in 0..n {
@@ -211,7 +211,7 @@ fn random_arm_blocks_match_interpreter() {
 #[test]
 fn random_thumb_blocks_match_interpreter() {
     for seed in 1..400u64 {
-        let mut rng = Rng(seed * 0x2545_f491_4f6c_dd1d + 7);
+        let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d).wrapping_add(7));
         let n = 8 + rng.below(80);
         let mut code = Vec::new();
         for i in 0..n {
