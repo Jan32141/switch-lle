@@ -332,6 +332,7 @@ pub const MAX77621_GPU_ADDR: u8 = 0x1c;
 pub const MAX17050_ADDR: u8 = 0x36;
 pub const BQ24193_ADDR: u8 = 0x6b;
 pub const TMP451_ADDR: u8 = 0x4c;
+pub const BM92T_ADDR: u8 = 0x18;
 
 const MAX77620_ONOFFCNFG1: u8 = 0x41;
 /// LDO0..LDO8 configuration pairs: CNFG1_Lx at 0x23 + 2x, CNFG2_Lx after it.
@@ -384,11 +385,58 @@ pub fn attach_board_devices(i2c1: &mut I2c, i2c5: &mut I2c, mariko: bool) {
     i2c5.attach(MAX77621_CPU_ADDR, Box::new(cpu));
     i2c5.attach(MAX77621_GPU_ADDR, Box::new(RegChip::new("MAX77621 GPU")));
 
+    // Fuel gauge: a healthy, mostly charged battery at room temperature.
     let mut fg = WordChip::new("MAX17050 fuel gauge");
-    fg.regs[0x06] = 100 << 8; // RepSOC: 100 %
-    fg.regs[0x09] = 0xc800; // VCELL ~ 4.0 V
-    fg.regs[0x08] = 25 << 8; // TEMP 25 C
-    fg.regs[0x21] = 0x00ac; // DevName
+    for (reg, v) in [
+        (0x00, 0x0002), // Status
+        (0x01, 0xff00), // VALRT threshold
+        (0x02, 0x7f80), // TALRT threshold
+        (0x03, 0xff00), // SALRT threshold
+        (0x05, 0x22f3), // RepCap
+        (0x06, 0x63ab), // RepSOC: ~99 %
+        (0x07, 0x6018), // Age
+        (0x08, 0x18ff), // Temp: ~25 C
+        (0x09, 0xd274), // VCELL: ~4.2 V
+        (0x0a, 0x04fb), // Current
+        (0x0b, 0x0537), // AvgCurrent
+        (0x0d, 0x3200), // SOC
+        (0x0e, 0x63ea), // AvSOC
+        (0x0f, 0x230a), // RemCap
+        (0x10, 0x2311), // FullCap
+        (0x11, 0xffff), // TTE
+        (0x13, 0x5f00), // FullSOCThr
+        (0x16, 0x1877), // AvgTA
+        (0x17, 0x00f9), // Cycles
+        (0x18, 0x2476), // DesignCap
+        (0x19, 0xd25e), // AvgVCELL
+        (0x1a, 0x807f), // MaxMinTemp
+        (0x1b, 0xd37f), // MaxMinVolt
+        (0x1c, 0x807f), // MaxMinCurr
+        (0x1d, 0x2350), // Config
+        (0x1e, 0x0333), // IChgTerm
+        (0x1f, 0x22f3), // AvCap
+        (0x21, 0x00ac), // DevName
+        (0x23, 0x07d0), // FullCapNom
+        (0x24, 0x1400), // TempNom
+        (0x25, 0x2305), // TempLim
+        (0x27, 0x8600), // AIN
+        (0x28, 0x2602), // LearnCfg
+        (0x29, 0x4ea4), // FilterCfg
+        (0x2a, 0x203b), // RelaxCfg
+        (0x2b, 0x0870), // MiscCfg
+        (0x2c, 0xe3e1), // TGAIN
+        (0x2d, 0x290e), // TOFF
+        (0x2e, 0x4000), // CGAIN
+        (0x38, 0x004b), // RCOMP0
+        (0x39, 0x262b), // TempCo
+        (0x3a, 0xa05f), // V_empty
+        (0x3d, 0x0000), // FSTAT: data ready
+        (0x3f, 0xe000), // SHDNTIMER
+        (0xfb, 0xd031), // VFOCV
+        (0xff, 0x6289), // SOCVF
+    ] {
+        fg.regs[reg] = v;
+    }
     i2c1.attach(MAX17050_ADDR, Box::new(fg));
 
     // TMP451 temperature sensor: local (PCB) and remote (SoC diode) channels.
@@ -400,7 +448,17 @@ pub fn attach_board_devices(i2c1: &mut I2c, i2c5: &mut I2c, mariko: bool) {
     tmp.regs[0xfe] = 0x55; // manufacturer ID (TI)
     i2c1.attach(TMP451_ADDR, Box::new(tmp));
 
+    // Charger: power-on defaults, adapter present, charging done.
     let mut chg = RegChip::new("BQ24193 charger");
+    for (reg, v) in [(0x00, 0x30), (0x01, 0x1b), (0x02, 0x60), (0x03, 0x03), (0x04, 0xb2), (0x05, 0x9a), (0x06, 0x03), (0x07, 0x4b)] {
+        chg.regs[reg] = v;
+    }
+    chg.regs[0x08] = 2 << 6 | 3 << 4 | 1 << 2; // system status: adapter, charge done, power good
     chg.regs[0x0a] = 0x2f; // vendor / part / revision
     i2c1.attach(BQ24193_ADDR, Box::new(chg));
+
+    // USB Power Delivery controller (16-bit registers); nothing attached.
+    let mut pd = WordChip::new("BM92T30MWV USB-PD");
+    pd.regs[0x4e] = 0x0001;
+    i2c1.attach(BM92T_ADDR, Box::new(pd));
 }
