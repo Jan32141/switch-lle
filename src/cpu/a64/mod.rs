@@ -593,10 +593,18 @@ impl Core {
     /// Read guest memory through the EL0 translation (best effort, for logs).
     pub fn read_el0_bytes(&mut self, bus: &mut Bus, va: u64, len: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(len);
-        for i in 0..len as u64 {
-            match self.translate_raw(bus, va + i, mmu::Access::Read, 0) {
-                Ok(pa) => out.push(bus.read(pa, 1, self.id) as u8),
-                Err(_) => break,
+        while out.len() < len {
+            let a = va.wrapping_add(out.len() as u64);
+            let n = (len - out.len()).min(0x1000 - (a & 0xfff) as usize);
+            let Ok(pa) = self.translate_raw(bus, a, mmu::Access::Read, 0) else { break };
+            let start = out.len();
+            out.resize(start + n, 0);
+            if bus.is_ram(pa) && bus.is_ram(pa + n as u64 - 1) {
+                bus.mem.read_bytes(pa, &mut out[start..]);
+            } else {
+                for i in 0..n {
+                    out[start + i] = bus.read(pa + i as u64, 1, self.id) as u8;
+                }
             }
         }
         out
