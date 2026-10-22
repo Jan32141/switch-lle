@@ -334,10 +334,25 @@ pub const BQ24193_ADDR: u8 = 0x6b;
 pub const TMP451_ADDR: u8 = 0x4c;
 
 const MAX77620_ONOFFCNFG1: u8 = 0x41;
+/// LDO0..LDO8 configuration pairs: CNFG1_Lx at 0x23 + 2x, CNFG2_Lx after it.
+const MAX77620_CNFG1_L0: u8 = 0x23;
+const MAX77620_CNFG2_L8: u8 = 0x34;
+/// CNFG1_Lx[7:6] power mode (0 = off).
+const CNFG1_PWR_MD_SHIFT: u8 = 6;
+/// CNFG2_Lx[3]: output above the power-OK threshold (read only).
+const CNFG2_POK: u8 = 1 << 3;
 const ONOFFCNFG1_PWR_OFF: u8 = 1 << 1;
 const ONOFFCNFG1_SFT_RST: u8 = 1 << 7;
 
 fn max77620_write(regs: &mut [u8; 256], reg: u8, v: u8, ctx: &mut Ctx) {
+    if (MAX77620_CNFG1_L0..=MAX77620_CNFG2_L8).contains(&reg) {
+        // Regulators settle at once: an LDO reports power OK while its
+        // power mode is anything but off.
+        let cnfg1 = reg - (reg - MAX77620_CNFG1_L0) % 2;
+        let on = regs[cnfg1 as usize] >> CNFG1_PWR_MD_SHIFT != 0;
+        let cnfg2 = &mut regs[cnfg1 as usize + 1];
+        *cnfg2 = if on { *cnfg2 | CNFG2_POK } else { *cnfg2 & !CNFG2_POK };
+    }
     if reg == MAX77620_ONOFFCNFG1 {
         if v & ONOFFCNFG1_PWR_OFF != 0 {
             crate::info!("MAX77620: power off requested");
