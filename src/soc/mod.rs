@@ -8,6 +8,7 @@
 pub mod apb_misc;
 pub mod bpmp_cache;
 pub mod car;
+pub mod cl_dvfs;
 pub mod display;
 pub mod dsi;
 pub mod evp;

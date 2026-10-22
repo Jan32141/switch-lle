@@ -76,6 +76,9 @@ pub enum Storage {
     File {
         file: File,
         len: u64,
+        /// Read-only images keep guest writes here (copy-on-write chunks)
+        /// so the guest reads back what it wrote; None when writable.
+        overlay: Option<std::collections::HashMap<u64, Box<[u8; SPARSE_CHUNK]>>>,
     },
     /// A large, mostly empty image: only chunks that were filled in or
     /// written exist (in memory); everything else reads as zero.
@@ -89,7 +92,8 @@ impl Storage {
     pub fn open(path: &std::path::Path, writable: bool) -> std::io::Result<Storage> {
         let file = std::fs::OpenOptions::new().read(true).write(writable).open(path)?;
         let len = file.metadata()?.len();
-        Ok(Storage::File { file, len })
+        let overlay = if writable { None } else { Some(Default::default()) };
+        Ok(Storage::File { file, len, overlay })
     }
 
     pub fn len(&self) -> u64 {
@@ -118,9 +122,21 @@ impl Storage {
         let n = ((len - off) as usize).min(buf.len());
         match self {
             Storage::Memory(v) => buf[..n].copy_from_slice(&v[off as usize..off as usize + n]),
-            Storage::File { file, .. } => {
+            Storage::File { file, overlay, .. } => {
                 if file.seek(SeekFrom::Start(off)).is_ok() {
                     let _ = file.read_exact(&mut buf[..n]);
+                }
+                if let Some(chunks) = overlay.as_ref().filter(|o| !o.is_empty()) {
+                    let mut done = 0;
+                    while done < n {
+                        let pos = off + done as u64;
+                        let in_chunk = (pos % SPARSE_CHUNK as u64) as usize;
+                        let k = (SPARSE_CHUNK - in_chunk).min(n - done);
+                        if let Some(c) = chunks.get(&(pos / SPARSE_CHUNK as u64)) {
+                            buf[done..done + k].copy_from_slice(&c[in_chunk..in_chunk + k]);
+                        }
+                        done += k;
+                    }
                 }
             }
             Storage::Sparse { chunks, .. } => {
@@ -174,11 +190,33 @@ impl Storage {
         let n = ((len - off) as usize).min(buf.len());
         match self {
             Storage::Memory(v) => v[off as usize..off as usize + n].copy_from_slice(&buf[..n]),
-            Storage::File { file, .. } => {
+            Storage::File { file, overlay: None, .. } => {
                 if file.seek(SeekFrom::Start(off)).is_ok() {
                     if let Err(e) = file.write_all(&buf[..n]) {
                         crate::warn!("SDMMC: image write failed: {}", e);
                     }
+                }
+            }
+            Storage::File { file, overlay: Some(chunks), len } => {
+                let mut done = 0;
+                while done < n {
+                    let pos = off + done as u64;
+                    let idx = pos / SPARSE_CHUNK as u64;
+                    let in_chunk = (pos % SPARSE_CHUNK as u64) as usize;
+                    let k = (SPARSE_CHUNK - in_chunk).min(n - done);
+                    let c = chunks.entry(idx).or_insert_with(|| {
+                        // First write to this chunk: start from the file's contents.
+                        let mut c: Box<[u8; SPARSE_CHUNK]> =
+                            vec![0u8; SPARSE_CHUNK].into_boxed_slice().try_into().unwrap();
+                        let start = idx * SPARSE_CHUNK as u64;
+                        let m = ((*len - start) as usize).min(SPARSE_CHUNK);
+                        if file.seek(SeekFrom::Start(start)).is_ok() {
+                            let _ = file.read_exact(&mut c[..m]);
+                        }
+                        c
+                    });
+                    c[in_chunk..in_chunk + k].copy_from_slice(&buf[done..done + k]);
+                    done += k;
                 }
             }
             Storage::Sparse { chunks, .. } => {
@@ -1214,5 +1252,23 @@ mod tests {
         let c_size = ((csd >> 48) & 0x3f_ffff) as u64;
         assert_eq!((c_size + 1) * 512 * 1024, 1 << 30);
         assert_eq!((csd >> 80) & 0xf, 9);
+    }
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+
+    #[test]
+    fn read_only_image_keeps_guest_writes_in_memory() {
+        let path = std::env::temp_dir().join(format!("sl-ro-{}.img", std::process::id()));
+        std::fs::write(&path, vec![0x11u8; 3 * SPARSE_CHUNK]).unwrap();
+        let mut s = Storage::open(&path, false).unwrap();
+        s.write_at(SPARSE_CHUNK as u64 - 2, &[1, 2, 3, 4]);
+        let mut b = [0u8; 6];
+        s.read_at(SPARSE_CHUNK as u64 - 3, &mut b);
+        assert_eq!(b, [0x11, 1, 2, 3, 4, 0x11]);
+        assert!(std::fs::read(&path).unwrap().iter().all(|&x| x == 0x11), "file must stay untouched");
+        let _ = std::fs::remove_file(&path);
     }
 }

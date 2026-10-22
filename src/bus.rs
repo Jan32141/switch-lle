@@ -38,6 +38,7 @@ pub struct Devices {
     pub se2: se::SecurityEngine,
     pub sdmmc: [sdmmc::Sdmmc; 4],
     pub xusb_padctl: xusb_padctl::XusbPadctl,
+    pub cl_dvfs: cl_dvfs::ClDvfs,
     /// Catch-all for MMIO that has no model yet.
     pub unknown: stub::Stub,
 }
@@ -83,6 +84,7 @@ impl Devices {
             se2: se::SecurityEngine::new("SE2"),
             sdmmc: [1u8, 2, 3, 4].map(sdmmc::Sdmmc::new),
             xusb_padctl: xusb_padctl::XusbPadctl::new(),
+            cl_dvfs: cl_dvfs::ClDvfs::new(mariko),
             unknown: stub::Stub::new("unmodelled", 0),
         }
     }
@@ -146,6 +148,7 @@ fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> 
         0x7001_f000..=0x7001_ffff => at!(&mut dev.emc_ch[1], 0x7001_f000),
         0x700f_0000..=0x700f_0fff => at!(&mut dev.sysctr, SYSCTR0_BASE),
         0x7009_f000..=0x7009_ffff => at!(&mut dev.xusb_padctl, XUSB_PADCTL_BASE),
+        0x7011_0000..=0x7011_03ff => at!(&mut dev.cl_dvfs, CL_DVFS_BASE),
         _ => {}
     }
     f(&mut dev.unknown, a as u32)

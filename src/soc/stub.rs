@@ -53,6 +53,8 @@ pub struct Stub {
     pub name: &'static str,
     pub base: u64,
     regs: RegFile,
+    /// Registers already reported by the poll breaker (warn once each).
+    reported: HashSet<u32>,
     last_read: u32,
     repeat: u32,
     touched_pages: HashSet<u32>,
@@ -68,6 +70,7 @@ impl Stub {
             last_read: u32::MAX,
             repeat: 0,
             touched_pages: HashSet::new(),
+            reported: HashSet::new(),
             poll_breaker: true,
         }
     }
@@ -90,13 +93,15 @@ impl Mmio for Stub {
         if off == self.last_read {
             self.repeat += 1;
             if self.poll_breaker && self.repeat == POLL_LIMIT {
-                crate::warn!(
-                    "stub {}: register {:#x} polled {} times (value {:#x}); returning inverted value",
-                    self.name,
-                    self.base + off as u64,
-                    POLL_LIMIT,
-                    v
-                );
+                if self.reported.insert(off) {
+                    crate::warn!(
+                        "stub {}: register {:#x} polled {} times (value {:#x}); returning inverted value (reported once)",
+                        self.name,
+                        self.base + off as u64,
+                        POLL_LIMIT,
+                        v
+                    );
+                }
                 self.repeat = 0;
                 return !v;
             }
