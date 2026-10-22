@@ -8,6 +8,13 @@
 
 use super::{Ctx, Mmio, RegFile};
 
+/// DC_CMD_GENERAL_INCR_SYNCPT: [15:8] condition, [7:0] host1x syncpoint.
+/// Every condition (register write safe, frame done, ...) has been met by
+/// the time the write lands, so the increment is immediate.
+const CMD_GENERAL_INCR_SYNCPT: u32 = 0x000;
+/// DC_CMD_CONT_SYNCPT_VSYNC: [8] enable, [7:0] syncpoint incremented at
+/// every vertical blank.
+const CMD_CONT_SYNCPT_VSYNC: u32 = 0x028 * 4;
 const CMD_STATE_CONTROL: u32 = 0x041 * 4;
 const CMD_DISPLAY_WINDOW_HEADER: u32 = 0x042 * 4;
 const WIN_FIRST: u32 = 0x700 * 4;
@@ -25,6 +32,8 @@ pub const WINBUF_START_ADDR: u32 = 0x800 * 4;
 pub struct Display {
     regs: RegFile,
     win: [RegFile; NUM_WINDOWS],
+    /// Syncpoint increments requested and not yet passed to host1x.
+    pub syncpt_incrs: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -38,7 +47,13 @@ pub struct FbInfo {
 
 impl Display {
     pub fn new() -> Display {
-        Display { regs: RegFile::default(), win: Default::default() }
+        Display { regs: RegFile::default(), win: Default::default(), syncpt_incrs: Vec::new() }
+    }
+
+    /// The syncpoint to increment at vertical blank, when enabled.
+    pub fn vsync_syncpt(&self) -> Option<usize> {
+        let v = self.regs.get(CMD_CONT_SYNCPT_VSYNC);
+        (v & (1 << 8) != 0).then_some((v & 0xff) as usize)
     }
 
     fn selected(&self) -> usize {
@@ -118,6 +133,9 @@ impl Mmio for Display {
                 crate::debug!("DC: window {} framebuffer at {:#x}", (b'A' + w as u8) as char, val);
             }
         } else {
+            if off == CMD_GENERAL_INCR_SYNCPT {
+                self.syncpt_incrs.push((val & 0xff) as usize);
+            }
             self.regs.set(off, val);
         }
     }

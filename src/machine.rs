@@ -28,12 +28,17 @@ pub enum StopReason {
     CoreStopped(usize),
 }
 
+/// Display refresh period (60 Hz).
+const VBLANK_PERIOD_US: u64 = 16_667;
+
 pub struct Machine {
     pub bus: Bus,
     pub bpmp: Arm7,
     pub cores: Vec<Core>,
     pub slice: u64,
     pub bpmp_started: bool,
+    /// Emulated time (µs) of the next display vertical blank (60 Hz).
+    next_vblank_us: u64,
     /// BPMP block translator (None = interpreter only).
     #[cfg(all(target_arch = "x86_64", unix))]
     pub jit: Option<crate::jit::Jit>,
@@ -53,6 +58,7 @@ impl Machine {
             cores: (0..4).map(Core::new).collect(),
             slice: 256,
             bpmp_started: false,
+            next_vblank_us: VBLANK_PERIOD_US,
             #[cfg(all(target_arch = "x86_64", unix))]
             jit: None,
             #[cfg(all(target_arch = "x86_64", unix))]
@@ -133,6 +139,11 @@ impl Machine {
     }
 
     fn update_interrupts(&mut self) {
+        let now = self.bus.clock.us();
+        if now >= self.next_vblank_us {
+            self.next_vblank_us = now + VBLANK_PERIOD_US;
+            self.bus.dev.vblank();
+        }
         let count = self.bus.clock.cntpct();
         for (i, core) in self.cores.iter().enumerate() {
             let t = core.timer_outputs(count);

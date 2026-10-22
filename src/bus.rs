@@ -31,6 +31,7 @@ pub struct Devices {
     pub bpmp_cache: bpmp_cache::BpmpCache,
     pub vic: vic::Vic,
     pub gpu: gpu::Gpu,
+    pub host1x: host1x::Host1x,
     /// Finger on the touchscreen (driven by the front end).
     pub touch: touch::SharedTouch,
     pub gic: Gic,
@@ -79,6 +80,7 @@ impl Devices {
             bpmp_cache: Default::default(),
             vic: Default::default(),
             gpu: Default::default(),
+            host1x: Default::default(),
             touch,
             gic: Gic::new(),
             i2c,
@@ -114,6 +116,7 @@ fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> 
         0x5700_0000..=0x57ff_ffff => at!(&mut dev.gpu, gpu::Gpu::BASE),
         0x5430_0000..=0x5433_ffff => at!(&mut dev.dsi[0], 0x5430_0000),
         0x5440_0000..=0x5443_ffff => at!(&mut dev.dsi[1], 0x5440_0000),
+        0x5000_0000..=0x5003_ffff => at!(&mut dev.host1x, host1x::Host1x::BASE),
         0x5420_0000..=0x5423_ffff => at!(&mut dev.display[0], DISPLAY_A_BASE),
         0x5424_0000..=0x5427_ffff => at!(&mut dev.display[1], DISPLAY_B_BASE),
         0x6000_4000..=0x6000_4fff => at!(&mut dev.ictlr, ICTLR_BASE),
@@ -174,6 +177,28 @@ impl Devices {
     pub fn update_sdmmc_irq(&mut self, i: usize) {
         let level = self.sdmmc[i].interrupt_line();
         self.gic.set_spi(SDMMC_IRQS[i], level);
+    }
+
+    /// Pass the display controllers' syncpoint increments to host1x and
+    /// drive the syncpoint interrupt.
+    pub fn update_syncpts(&mut self) {
+        for d in self.display.iter_mut() {
+            for id in d.syncpt_incrs.drain(..) {
+                self.host1x.incr(id);
+            }
+        }
+        self.gic.set_spi(host1x::SYNCPT_IRQ, self.host1x.interrupt_line());
+    }
+
+    /// Vertical blank of both display controllers: increment their vsync
+    /// syncpoints.
+    pub fn vblank(&mut self) {
+        for i in 0..self.display.len() {
+            if let Some(id) = self.display[i].vsync_syncpt() {
+                self.host1x.incr(id);
+            }
+        }
+        self.update_syncpts();
     }
 
     /// Drive the interrupt line of the I2C controller at `addr`, if any.
@@ -419,6 +444,9 @@ impl Bus {
         if size >= 4 && addr & 3 == 0 {
             route(&mut self.dev, addr, |d, off| d.write(off, val, &mut ctx));
             self.dev.update_i2c_irq(addr);
+            if (0x5000_0000..0x5004_0000).contains(&addr) || (DISPLAY_A_BASE..DISPLAY_B_BASE + 0x40000).contains(&addr) {
+                self.dev.update_syncpts();
+            }
             if (SE_BASE..SE_BASE + 0x2000).contains(&addr) {
                 let level = self.dev.se.interrupt_line();
                 self.dev.gic.set_spi(SE_IRQ, level);
