@@ -30,6 +30,15 @@ pub const FUSE_RESERVED_ODM0: u32 = 0x1c8;
 /// bit 2 alone = Icosa, the original Erista Switch) and the hardware state
 /// (bits 0, 1, 9; only bit 9 set = retail) here.
 pub const FUSE_RESERVED_ODM4: u32 = 0x1d8;
+/// Chip id (ECID) parts that the device id is derived from.
+pub const FUSE_OPT_FAB_CODE: u32 = 0x204;
+pub const FUSE_OPT_LOT_CODE_0: u32 = 0x208;
+pub const FUSE_OPT_WAFER_ID: u32 = 0x210;
+pub const FUSE_OPT_X_COORDINATE: u32 = 0x214;
+pub const FUSE_OPT_Y_COORDINATE: u32 = 0x218;
+/// RESERVED_ODM4 hardware state bits: [1:0] and [9] together read as
+/// 4 = production (retail), 3 = development.
+const ODM4_STATE_MASK: u32 = 0b11 | (1 << 9);
 
 const CTRL_STATE_IDLE: u32 = 4 << 16;
 const CTRL_CMD_READ: u32 = 1;
@@ -66,6 +75,42 @@ impl Fuse {
 
     pub fn set_cache(&mut self, off: u32, v: u32) {
         self.cache[((off - CACHE_START) / 4) as usize] = v;
+    }
+
+    /// Fuse the chip id so that the device id derived from it (as
+    /// exosphère's fuse::GetDeviceId does) is `id`:
+    /// y[8:0] | x[17:9] | wafer[23:18] | lot0 in base 36 [49:24] | fab[55:50].
+    pub fn set_device_id(&mut self, id: u64) {
+        let mut clot = ((id >> 24) & ((1 << 26) - 1)) as u32;
+        let mut lot0 = 0;
+        for i in 0..5 {
+            lot0 |= (clot % 36) << (6 * i);
+            clot /= 36;
+        }
+        self.set_cache(FUSE_OPT_Y_COORDINATE, (id & 0x1ff) as u32);
+        self.set_cache(FUSE_OPT_X_COORDINATE, ((id >> 9) & 0x1ff) as u32);
+        self.set_cache(FUSE_OPT_WAFER_ID, ((id >> 18) & 0x3f) as u32);
+        self.set_cache(FUSE_OPT_LOT_CODE_0, lot0);
+        self.set_cache(FUSE_OPT_FAB_CODE, ((id >> 50) & 0x3f) as u32);
+    }
+
+    /// The device id the chip id fuses encode.
+    pub fn device_id(&self) -> u64 {
+        let lot0 = self.get_cache(FUSE_OPT_LOT_CODE_0);
+        let clot = (0..5).rev().fold(0u64, |c, i| c * 36 + ((lot0 >> (6 * i)) & 0x3f) as u64) & ((1 << 26) - 1);
+        (self.get_cache(FUSE_OPT_Y_COORDINATE) as u64 & 0x1ff)
+            | ((self.get_cache(FUSE_OPT_X_COORDINATE) as u64 & 0x1ff) << 9)
+            | ((self.get_cache(FUSE_OPT_WAFER_ID) as u64 & 0x3f) << 18)
+            | (clot << 24)
+            | ((self.get_cache(FUSE_OPT_FAB_CODE) as u64 & 0x3f) << 50)
+    }
+
+    /// Hardware state in RESERVED_ODM4: development (dev kits such as an
+    /// EDEV, which use the dev key set) or production (retail).
+    pub fn set_development(&mut self, dev: bool) {
+        let state = if dev { 0b11 } else { 1 << 9 };
+        let odm4 = self.get_cache(FUSE_RESERVED_ODM4);
+        self.set_cache(FUSE_RESERVED_ODM4, (odm4 & !ODM4_STATE_MASK) | state);
     }
 
     pub fn get_cache(&self, off: u32) -> u32 {
@@ -133,5 +178,30 @@ impl Mmio for Fuse {
             o if o < CACHE_END => self.get_cache(o),
             _ => 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_id_round_trips_through_chip_id_fuses() {
+        let mut f = Fuse::new();
+        for id in [0x0065_1DB3_3410_1014u64, 0, 0x00ff_ffff_ffff_ffff & !(0b11 << 56)] {
+            // lot0 holds 5 base-36 digits: compressed values stay below 36^5.
+            let id = id & !(((1u64 << 26) - 1) << 24) | ((((id >> 24) & ((1 << 26) - 1)) % 60_466_176) << 24);
+            f.set_device_id(id);
+            assert_eq!(f.device_id(), id);
+        }
+    }
+
+    #[test]
+    fn hardware_state_bits() {
+        let mut f = Fuse::new();
+        f.set_development(true);
+        assert_eq!(f.get_cache(FUSE_RESERVED_ODM4), 0b111); // dev, Icosa
+        f.set_development(false);
+        assert_eq!(f.get_cache(FUSE_RESERVED_ODM4), (1 << 9) | (1 << 2));
     }
 }
