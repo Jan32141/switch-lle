@@ -156,8 +156,8 @@ void main(void)
            ((hidrev >> 4) & 0xf) >= 2 ? "T210B01/Mariko" : "T210/Erista");
     printf("[bpmp] fuse SKU %x, security mode %d\n", REG32(FUSE + 0x110), REG32(FUSE + 0x1a0));
 
-    int cid = i2c_read_reg(I2C5, 0x3c, 0x5d);
-    printf("[bpmp] MAX77620 PMIC CID1 = %x\n", cid);
+    int cid = i2c_read_reg(I2C5, 0x3c, 0x5c);
+    printf("[bpmp] MAX77620 PMIC CID4 = %x\n", cid);
 
     static const char msg[] = "abc";
     uint8_t digest[32];

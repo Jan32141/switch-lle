@@ -14,7 +14,7 @@ $ make -C fw && cargo run --release -- rcm fw/build/demo.bin
 [uartA] [bpmp] switch-lle demo payload
 [uartA] [bpmp] chip id 21 rev 1 (T210/Erista)
 [uartA] [bpmp] fuse SKU 83, security mode 1
-[uartA] [bpmp] MAX77620 PMIC CID1 = 35
+[uartA] [bpmp] MAX77620 PMIC CID4 = 35
 [uartA] [bpmp] SE SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
 [uartA] [bpmp] SE AES-128(FIPS-197) = 69c4e0d86a7b0430d8cdb78070b4c55a
 [uartA] [bpmp] eMMC BOOT0 LBA0: 00000000000000000000000000000000

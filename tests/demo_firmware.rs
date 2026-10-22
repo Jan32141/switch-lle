@@ -36,7 +36,7 @@ fn demo_payload_boots_all_cores_and_powers_off() {
     assert_eq!(reason, StopReason::PowerOff);
     for line in [
         "[bpmp] chip id 21 rev 1 (T210/Erista)",
-        "[bpmp] MAX77620 PMIC CID1 = 35",
+        "[bpmp] MAX77620 PMIC CID4 = 35",
         "SE SHA-256(\"abc\") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         "SE AES-128(FIPS-197) = 69c4e0d86a7b0430d8cdb78070b4c55a",
         "[a57] core 0 at EL3, MIDR 411fd071",
