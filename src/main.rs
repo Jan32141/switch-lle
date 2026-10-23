@@ -73,6 +73,7 @@ DISPLAY:
 DEBUG OUTPUT:
     --log <error|warn|info|debug|trace>
     --trace-bpmp  --trace-a64  --trace-mmio
+    --trace-adsp                   log every audio DSP (Cortex-A9) instruction
     --dump-emmc <file>             after the run, save the eMMC user area
                                    (sparse file)
     --trace-svc                    log Horizon system calls (SVC from EL0)
@@ -117,6 +118,7 @@ struct Options {
     max_instr: Option<u64>,
     slice: u64,
     trace_bpmp: bool,
+    trace_adsp: bool,
     trace_a64: bool,
     trace_mmio: bool,
     trace_from: u64,
@@ -159,6 +161,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         max_instr: None,
         slice: 256,
         trace_bpmp: false,
+        trace_adsp: false,
         trace_a64: false,
         trace_mmio: false,
         trace_from: 0,
@@ -251,6 +254,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             }
             "--stop-on-undef" => o.stop_on_undef = true,
             "--trace-bpmp" => o.trace_bpmp = true,
+            "--trace-adsp" => o.trace_adsp = true,
             "--trace-a64" => o.trace_a64 = true,
             "--trace-mmio" => o.trace_mmio = true,
             "--trace-range" => {
@@ -572,6 +576,7 @@ fn main() -> ExitCode {
     }
     let tracing_deferred = o.trace_from > 0;
     m.bpmp.trace = o.trace_bpmp && !tracing_deferred;
+    m.adsp.trace = o.trace_adsp && !tracing_deferred;
     m.bpmp.breakpoints = o.break_bpmp.clone();
     m.bus.trace_mmio = o.trace_mmio && !tracing_deferred;
     m.bus.trace_range = o.trace_range;
@@ -604,6 +609,7 @@ fn main() -> ExitCode {
             reason = Some(r);
         }
         m.bpmp.trace = o.trace_bpmp;
+        m.adsp.trace = o.trace_adsp;
         m.bus.trace_mmio = o.trace_mmio;
         for c in m.cores.iter_mut() {
             c.trace = o.trace_a64;
