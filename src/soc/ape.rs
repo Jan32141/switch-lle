@@ -13,12 +13,32 @@
 //! The DSP firmware is not run. When the host releases the ADSP from reset
 //! a stand-in answers like NVIDIA's ADSP OS does once booted: a boot
 //! complete message on the OS mailbox (id 2). Messages the host sends are
-//! taken and acknowledged (mailbox empty). The audio service's setup
-//! mailbox (id 70) gets three words (1, then the shared buffer's device
-//! address high and low halves) and is answered with 0xb, the reply the
-//! service expects; the shared buffer is left as the host wrote it.
+//! taken and acknowledged (mailbox empty). The audio service talks to
+//! its DSP app on mailbox 70 in commands of a word and its arguments:
+//!   1, addr >> 16, addr & 0xffff  shared buffer (a 4 KiB device address)
+//!                                 -> 0xb, status word at +0xfc0 = 0
+//!   2                             -> 0xc
+//!   0x15, n                       open n -> 0x29, a handle at +0xfc0
+//!   0x16..0x1e                    -> cmd + 0x14; arguments and results
+//!                                 are in the shared buffer
+//! Results start at +0xfc0: a status (0 = success, negative = error) or,
+//! for 0x15 and 0x1b, a nonzero handle; words after it stay zero.
 //! Replies wait while the host has not yet taken the previous message
 //! (it writes 0 to the receive mailbox once it has).
+//!
+//! The ADSP OS's app service shares memory with the host at device
+//! address 0x80300000: two nvadsp message queues ({size, write index,
+//! read index, words}; a message is its length in words, then the words),
+//! host to DSP at +0 and DSP to host at +0x1000. Before it reports booted
+//! the OS announces each static app of its image (which the host copied to
+//! 0x80500000) with a 0x30-word message, then an empty one:
+//!   +0x08 name (0x80 bytes)   +0x88 app descriptor +0x28 (0x28 bytes)
+//!   +0xb0 descriptor address  +0xb4 descriptor +0x54, +0xb8..+0xc0
+//!                             descriptor +0xc, +0x10, +0x14
+//! Host commands are 0x99 words: [1] descriptor or [4] instance, [2..3]
+//! a host cookie, [0x98] the command (1, 2 = create an instance, 3 = start
+//! it). The reply is [5, 4, cookie, instance, status] on the queue and a
+//! message with data 4 on the mailbox the command came in on.
 
 use super::{Ctx, Mmio, RegFile};
 use std::collections::VecDeque;
@@ -41,9 +61,28 @@ const INT_MBOX_EMPTY1: usize = 37;
 const ADSP_COM_MBOX_ID: u32 = 2;
 const ADSP_OS_BOOT_COMPLETE: u32 = 0;
 /// The audio service's setup mailbox and the reply it waits for.
-const AUDIO_SETUP_MBOX_ID: u32 = 70;
-const AUDIO_SETUP_WORDS: u32 = 3;
-const AUDIO_SETUP_REPLY: u32 = 0xb;
+const AUDIO_MBOX_ID: u32 = 70;
+const AUDIO_CMD_SETUP: u32 = 1;
+const AUDIO_CMD_OPEN: u32 = 0x15;
+/// Commands whose result is a handle.
+const AUDIO_HANDLE_CMDS: [u32; 2] = [AUDIO_CMD_OPEN, 0x1b];
+/// Where the app leaves a command's result in the shared buffer.
+const AUDIO_RESULT_OFF: u64 = 0xfc0;
+
+/// The app service's message queues (device addresses).
+const APP_TO_DSP_QUEUE: u64 = 0x8030_0000;
+const APP_TO_HOST_QUEUE: u64 = 0x8030_1000;
+const MSGQ_WORDS: u32 = 0x3fd;
+/// The static app table of the ADSP OS image in the audio sysmodule
+/// (gmix, AudioRenderer, OpusDecoder).
+const APP_TABLE: u64 = 0x8055_22f0;
+const APP_DESC_SIZE: u64 = 0x68;
+const APP_COUNT: u64 = 3;
+const APP_ANNOUNCE_WORDS: usize = 0x30;
+const APP_CMD_WORDS: usize = 0x99;
+const APP_REPLY: u32 = 4;
+/// Where the stand-in places app instances (opaque to the host).
+const APP_INSTANCE_BASE: u32 = 0x807c_0000;
 
 const NUM_IRQS: usize = 192;
 const SPURIOUS: u32 = 1023;
@@ -71,7 +110,12 @@ pub struct Ape {
     targets: [u8; NUM_IRQS],
     /// DSP messages waiting for the host to take the previous one.
     outbox: VecDeque<u32>,
-    setup_words: u32,
+    /// Words of the audio command being received.
+    audio_cmd: Vec<u32>,
+    /// The audio app's shared buffer (device address).
+    audio_buf: Option<u64>,
+    handles: u32,
+    instances: u32,
     pub booted: bool,
 }
 
@@ -86,7 +130,10 @@ impl Default for Ape {
             active: [false; NUM_IRQS],
             targets: [0; NUM_IRQS],
             outbox: VecDeque::new(),
-            setup_words: 0,
+            audio_cmd: Vec::new(),
+            audio_buf: None,
+            handles: 0,
+            instances: 0,
             booted: false,
         }
     }
@@ -94,12 +141,65 @@ impl Default for Ape {
 
 impl Ape {
     /// The host released the ADSP from reset: its OS reports booted.
-    pub fn adsp_released(&mut self) {
+    pub fn adsp_released(&mut self, ctx: &mut Ctx) {
         if !self.booted {
             self.booted = true;
             crate::info!("ADSP: released from reset, stand-in reports boot complete");
         }
+        for q in [APP_TO_DSP_QUEUE, APP_TO_HOST_QUEUE] {
+            write_words(ctx, q, &[MSGQ_WORDS, 0, 0]);
+        }
+        self.announce_apps(ctx);
         self.post(ADSP_COM_MBOX_ID, ADSP_OS_BOOT_COMPLETE);
+    }
+
+    fn announce_apps(&mut self, ctx: &mut Ctx) {
+        for i in 0..APP_COUNT {
+            let desc = APP_TABLE + i * APP_DESC_SIZE;
+            let d = read_words(ctx, desc, APP_DESC_SIZE as usize / 4);
+            let mut msg = vec![0u32; APP_ANNOUNCE_WORDS + 1];
+            msg[0] = APP_ANNOUNCE_WORDS as u32;
+            let mut name = [0u8; 0x80];
+            ctx.dma_read(d[0] as u64, &mut name);
+            name[0x7f] = 0;
+            for (w, c) in msg[2..0x22].iter_mut().zip(name.chunks(4)) {
+                *w = u32::from_le_bytes(c.try_into().unwrap());
+            }
+            msg[0x22..0x2c].copy_from_slice(&d[10..20]);
+            msg[0x2c] = desc as u32;
+            msg[0x2d] = d[0x15];
+            msg[0x2e..0x31].copy_from_slice(&d[3..6]);
+            let len = name.iter().position(|&c| c == 0).unwrap_or(0);
+            crate::info!("ADSP: app {}", String::from_utf8_lossy(&name[..len]));
+            msgq_enqueue(ctx, APP_TO_HOST_QUEUE, &msg);
+        }
+        let mut end = vec![0u32; APP_ANNOUNCE_WORDS + 1];
+        end[0] = APP_ANNOUNCE_WORDS as u32;
+        msgq_enqueue(ctx, APP_TO_HOST_QUEUE, &end);
+    }
+
+    /// Commands the host queued for the app service.
+    fn app_commands(&mut self, mbox: u32, ctx: &mut Ctx) {
+        while let Some(cmd) = msgq_dequeue(ctx, APP_TO_DSP_QUEUE) {
+            if cmd.len() < APP_CMD_WORDS {
+                crate::warn!("ADSP: short app service message ({} words)", cmd.len());
+                continue;
+            }
+            let instance = match cmd[0x98] {
+                1 | 2 => {
+                    self.instances += 1;
+                    APP_INSTANCE_BASE + self.instances * 0x1000
+                }
+                3 => cmd[4],
+                c => {
+                    crate::warn!("ADSP: unknown app service command {}", c);
+                    continue;
+                }
+            };
+            crate::info!("ADSP: app service command {} (app {:#x}) -> instance {:#x}", cmd[0x98], cmd[1], instance);
+            msgq_enqueue(ctx, APP_TO_HOST_QUEUE, &[5, APP_REPLY, cmd[2], cmd[3], instance, 0]);
+            self.post(mbox, APP_REPLY);
+        }
     }
 
     /// A short message from the DSP to the host.
@@ -113,15 +213,40 @@ impl Ape {
     }
 
     /// What the stand-in DSP does with a host message.
-    fn handle(&mut self, mbox: u32, data: u32) {
-        if mbox == AUDIO_SETUP_MBOX_ID {
-            self.setup_words += 1;
-            if self.setup_words == AUDIO_SETUP_WORDS {
-                self.setup_words = 0;
-                self.post(AUDIO_SETUP_MBOX_ID, AUDIO_SETUP_REPLY);
-            }
+    fn handle(&mut self, mbox: u32, data: u32, ctx: &mut Ctx) {
+        if mbox != AUDIO_MBOX_ID {
+            self.app_commands(mbox, ctx);
+            return;
         }
-        let _ = data;
+        self.audio_cmd.push(data);
+        let args = match self.audio_cmd[0] {
+            AUDIO_CMD_SETUP => 2,
+            AUDIO_CMD_OPEN => 1,
+            2 | 0x16..=0x1e => 0,
+            cmd => {
+                crate::warn!("ADSP: unknown audio command {:#x}", cmd);
+                self.audio_cmd.clear();
+                return;
+            }
+        };
+        if self.audio_cmd.len() <= args {
+            return;
+        }
+        let cmd = std::mem::take(&mut self.audio_cmd);
+        if cmd[0] == AUDIO_CMD_SETUP {
+            self.audio_buf = Some((cmd[1] as u64) << 16 | cmd[2] as u64);
+        }
+        let reply = if cmd[0] < AUDIO_CMD_OPEN { cmd[0] + 10 } else { cmd[0] + 0x14 };
+        // Any nonzero handle will do; the host only hands it back.
+        self.handles += AUDIO_HANDLE_CMDS.contains(&cmd[0]) as u32;
+        let status = if AUDIO_HANDLE_CMDS.contains(&cmd[0]) { self.handles } else { 0 };
+        if let Some(buf) = self.audio_buf {
+            let mut result = [0u8; 0x40];
+            result[..4].copy_from_slice(&status.to_le_bytes());
+            ctx.dma_write(buf + AUDIO_RESULT_OFF, &result);
+        }
+        crate::info!("ADSP: audio command {:x?} -> {:#x}", cmd, reply);
+        self.post(AUDIO_MBOX_ID, reply);
     }
 
     fn is_pending(&self, id: usize) -> bool {
@@ -141,14 +266,14 @@ impl Ape {
         self.host_pending().is_some()
     }
 
-    fn amisc_write(&mut self, off: u32, val: u32) {
+    fn amisc_write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
         self.amisc.set(off, val);
         if off == MBOX_SEND && val & MBOX_VALID != 0 {
             // The DSP takes the message at once.
             crate::info!("ADSP: host message {:#x} (mailbox {}, data {:#x})", val, val >> 20 & 0x3ff, val & 0xfffff);
             self.amisc.set(MBOX_SEND, 0);
             self.pending[INT_MBOX_EMPTY1] = true;
-            self.handle(val >> 20 & 0x3ff, val & 0xfffff);
+            self.handle(val >> 20 & 0x3ff, val & 0xfffff, ctx);
         } else if off == MBOX_RECV && val & MBOX_VALID == 0 {
             if let Some(next) = self.outbox.pop_front() {
                 self.amisc.set(MBOX_RECV, next);
@@ -233,6 +358,44 @@ impl Ape {
     }
 }
 
+fn read_words(ctx: &mut Ctx, addr: u64, n: usize) -> Vec<u32> {
+    let mut b = vec![0u8; n * 4];
+    ctx.dma_read(addr, &mut b);
+    b.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+fn write_words(ctx: &mut Ctx, addr: u64, w: &[u32]) {
+    let b: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+    ctx.dma_write(addr, &b);
+}
+
+/// nvadsp msgq_queue: `msg` is the length word and the message words.
+fn msgq_enqueue(ctx: &mut Ctx, q: u64, msg: &[u32]) {
+    let [size, write, read] = read_words(ctx, q, 3)[..] else { unreachable!() };
+    let free = if write >= read { size - write + read } else { read - write };
+    if size == 0 || msg.len() as u32 >= free {
+        crate::warn!("ADSP: message queue {:#x} full", q);
+        return;
+    }
+    for (i, &w) in msg.iter().enumerate() {
+        write_words(ctx, q + 12 + ((write + i as u32) % size) as u64 * 4, &[w]);
+    }
+    write_words(ctx, q + 4, &[(write + msg.len() as u32) % size]);
+}
+
+/// nvadsp msgq_dequeue: the length word and the message words.
+fn msgq_dequeue(ctx: &mut Ctx, q: u64) -> Option<Vec<u32>> {
+    let [size, write, read] = read_words(ctx, q, 3)[..] else { unreachable!() };
+    if size == 0 || write == read || read >= size {
+        return None;
+    }
+    let len = read_words(ctx, q + 12 + read as u64 * 4, 1)[0];
+    let msg: Vec<u32> =
+        (0..=len).map(|i| read_words(ctx, q + 12 + ((read + i) % size) as u64 * 4, 1)[0]).collect();
+    write_words(ctx, q + 8, &[(read + len + 1) % size]);
+    Some(msg)
+}
+
 /// Register offsets are relative to AMISC_BASE; the AGIC lives further up.
 const AGIC_DIST_OFF: u32 = (AGIC_DIST_BASE - AMISC_BASE) as u32;
 const AGIC_CPU_OFF: u32 = (AGIC_CPU_BASE - AMISC_BASE) as u32;
@@ -245,13 +408,13 @@ impl Mmio for Ape {
         self.peek(off)
     }
 
-    fn write(&mut self, off: u32, val: u32, _ctx: &mut Ctx) {
+    fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
         if (AGIC_CPU_OFF..AGIC_CPU_OFF + 0x1000).contains(&off) {
             self.cpu_write(off - AGIC_CPU_OFF, val);
         } else if (AGIC_DIST_OFF..AGIC_CPU_OFF).contains(&off) {
             self.dist_write(off - AGIC_DIST_OFF, val);
         } else {
-            self.amisc_write(off, val);
+            self.amisc_write(off, val, ctx);
         }
     }
 
@@ -270,9 +433,22 @@ impl Mmio for Ape {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::soc::{Clock, PhysMem, Ram, Signals, SparseRam};
 
     #[test]
-    fn boot_complete_reaches_the_host_and_messages_are_taken() {
+    fn boots_and_answers_the_audio_app() {
+        let mut mem = PhysMem {
+            irom: Ram::new(0x100),
+            iram: Ram::new(0x100),
+            dram: SparseRam::new(0x1000_0000),
+            tzram: Ram::new(0x100),
+            irom_enabled: false,
+            code_pages: Default::default(),
+            code_pages_a64: Default::default(),
+        };
+        let clock = Clock { ticks: 0, ticks_per_us: 1 };
+        let mut sig = Signals::default();
+        let mut ctx = Ctx { mem: &mut mem, clock: &clock, sig: &mut sig, cpu: 3, iommu: None };
         let mut a = Ape::default();
         let d = |a: &mut Ape, off: u32, v: u32| a.dist_write(off, v);
         // What audio enables: 32 and 37.
@@ -281,21 +457,63 @@ mod tests {
         d(&mut a, GICD_CTLR, 3);
         a.cpu_write(GICC_CTLR, 0x1f);
         assert!(!a.host_irq_line());
-        a.adsp_released();
+        // A static app descriptor: its name and fields at +0x28.
+        let desc = APP_TABLE;
+        let dw = |ctx: &mut Ctx, a: u64, v: u32| assert!(ctx.mem.write_bytes(a, &v.to_le_bytes()));
+        dw(&mut ctx, desc, 0x8050_1000);
+        assert!(ctx.mem.write_bytes(0x8050_1000, b"gmix\0"));
+        dw(&mut ctx, desc + 0x30, 0x2edc8);
+        a.adsp_released(&mut ctx);
+        let first = msgq_dequeue(&mut ctx, APP_TO_HOST_QUEUE).unwrap();
+        assert_eq!(first.len(), 0x31);
+        assert_eq!(&first[2..4], &[u32::from_le_bytes(*b"gmix"), 0]);
+        assert_eq!((first[0x24], first[0x2c]), (0x2edc8, desc as u32));
+        for _ in 1..APP_COUNT {
+            assert_ne!(msgq_dequeue(&mut ctx, APP_TO_HOST_QUEUE).unwrap()[0x2c], 0);
+        }
+        assert_eq!(msgq_dequeue(&mut ctx, APP_TO_HOST_QUEUE).unwrap()[0x2c], 0);
+        assert_eq!(msgq_dequeue(&mut ctx, APP_TO_HOST_QUEUE), None);
         assert!(a.host_irq_line());
         assert_eq!(a.cpu_read(GICC_IAR), 32);
         assert_eq!(a.amisc.get(MBOX_RECV), 0x8020_0000);
-        a.amisc_write(MBOX_RECV, 0);
+        a.amisc_write(MBOX_RECV, 0, &mut ctx);
         a.cpu_write(GICC_EOIR, 32);
         assert!(!a.host_irq_line());
-        a.amisc_write(MBOX_SEND, 0x8030_0001);
-        assert_eq!(a.amisc.get(MBOX_SEND), 0);
-        assert_eq!(a.cpu_read(GICC_IAR), 37);
-        a.cpu_write(GICC_EOIR, 37);
-        // Audio setup: three words on mailbox 70, answered with 0xb.
-        for w in [1, 0xf020, 0] {
-            a.amisc_write(MBOX_SEND, MBOX_VALID | 70 << 20 | w);
+
+        let send = |a: &mut Ape, ctx: &mut Ctx, w: u32| a.amisc_write(MBOX_SEND, MBOX_VALID | 70 << 20 | w, ctx);
+        let result = |ctx: &mut Ctx| {
+            let mut b = [0u8; 4];
+            ctx.mem.read_bytes(0x8002_0fc0, &mut b);
+            u32::from_le_bytes(b)
+        };
+        assert!(ctx.mem.write_bytes(0x8002_0fc0, &[0xff; 4]));
+        for w in [1, 0x8002, 0] {
+            send(&mut a, &mut ctx, w);
         }
+        assert_eq!(a.amisc.get(MBOX_SEND), 0);
+        assert_eq!(a.cpu_read(GICC_IAR), 32);
         assert_eq!(a.amisc.get(MBOX_RECV), MBOX_VALID | 70 << 20 | 0xb);
+        assert_eq!(result(&mut ctx), 0);
+        // The next reply waits until the host has taken this one.
+        send(&mut a, &mut ctx, 0x15);
+        send(&mut a, &mut ctx, 2);
+        assert_eq!(a.amisc.get(MBOX_RECV), MBOX_VALID | 70 << 20 | 0xb);
+        a.amisc_write(MBOX_RECV, 0, &mut ctx);
+        assert_eq!(a.amisc.get(MBOX_RECV), MBOX_VALID | 70 << 20 | 0x29);
+        assert_ne!(result(&mut ctx), 0);
+        a.amisc_write(MBOX_RECV, 0, &mut ctx);
+
+        // The app service creates an instance and answers on the
+        // mailbox the command came in on.
+        let mut cmd = vec![0u32; APP_CMD_WORDS];
+        cmd[0] = APP_CMD_WORDS as u32 - 1;
+        (cmd[1], cmd[2], cmd[3], cmd[0x98]) = (desc as u32, 0x1234, 0x7b, 1);
+        msgq_enqueue(&mut ctx, APP_TO_DSP_QUEUE, &cmd);
+        a.amisc_write(MBOX_SEND, MBOX_VALID | 1 << 20, &mut ctx);
+        assert_eq!(a.amisc.get(MBOX_RECV), MBOX_VALID | 1 << 20 | APP_REPLY);
+        let reply = msgq_dequeue(&mut ctx, APP_TO_HOST_QUEUE).unwrap();
+        assert_eq!(&reply[..4], &[5, APP_REPLY, 0x1234, 0x7b]);
+        assert_ne!(reply[4], 0);
+        assert_eq!(reply[5], 0);
     }
 }

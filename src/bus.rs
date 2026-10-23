@@ -309,6 +309,8 @@ impl Bus {
             self.dev.mc.smmu_client_pd(mc::MC_SMMU_GPU_ASID)
         } else if (pcie::BASE..pcie::END).contains(&addr) {
             self.dev.mc.smmu_client_pd(mc::MC_SMMU_AFI_ASID)
+        } else if (ape::AMISC_BASE..ape::AGIC_END).contains(&addr) {
+            self.dev.mc.smmu_client_pd(mc::MC_SMMU_APE_ASID)
         } else {
             None
         }
@@ -479,7 +481,9 @@ impl Bus {
             self.dev.update_i2c_irq(addr);
             // CAR RST_DEV_Y_CLR bit 7 releases the audio DSP.
             if addr == CAR_BASE + 0x2ac && val & 0x80 != 0 {
-                self.dev.ape.adsp_released();
+                let iommu = self.dev.mc.smmu_client_pd(mc::MC_SMMU_APE_ASID);
+                let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu, iommu };
+                self.dev.ape.adsp_released(&mut ctx);
             }
             if (ape::AMISC_BASE..ape::AGIC_END).contains(&addr) || addr == CAR_BASE + 0x2ac {
                 self.dev.gic.set_spi(ape::HOST_IRQ, self.dev.ape.host_irq_line());

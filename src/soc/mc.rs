@@ -20,6 +20,8 @@ pub const MC_SMMU_SDMMC_ASID: [u32; 4] = [0xa94, 0xa98, 0xa9c, 0xaa0];
 pub const MC_SMMU_SE_ASID: u32 = 0xabc;
 /// MC_SMMU_AFI_ASID: the PCIe controller's DMA (AFI).
 pub const MC_SMMU_AFI_ASID: u32 = 0x238;
+/// MC_SMMU_APE_ASID: the audio processing engine (the ADSP's DMA).
+pub const MC_SMMU_APE_ASID: u32 = 0xab8;
 /// MC_SMMU_GPU_ASID: the GPU (swgroup "gpu", Horizon's device GPUB).
 pub const MC_SMMU_GPU_ASID: u32 = 0xaac;
 /// Memory client flush ("hot reset") requests and their status. A client
