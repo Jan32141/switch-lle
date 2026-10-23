@@ -210,11 +210,7 @@ pub fn firmware_contents(fw: &Path, saves: Vec<(u64, Vec<u8>)>) -> Result<Vec<No
             "save",
             saves
                 .into_iter()
-                .map(|(id, img)| Node::File {
-                    name: format!("{:016x}", id),
-                    len: img.len() as u64,
-                    source: fat::Source::Bytes(img),
-                })
+                .map(|(id, img)| Node::File { name: format!("{:016x}", id), len: img.len() as u64, source: fat::Source::Bytes(img) })
                 .collect(),
         ),
     ])
@@ -247,11 +243,7 @@ const SAVE_INDEXER_BLOCKS: usize = 48;
 /// System saves for the firmware in `fw`: (save id, image). These are the
 /// content meta database as ncm keeps it (meta/imkvdb.arc) and FS's save
 /// data index listing it, without which FS does not find the save.
-fn system_saves(
-    fw: &Path,
-    keys: &HashMap<String, Vec<u8>>,
-    search: Option<&[u8]>,
-) -> Result<Vec<(u64, Vec<u8>)>, String> {
+fn system_saves(fw: &Path, keys: &HashMap<String, Vec<u8>>, search: Option<&[u8]>) -> Result<Vec<(u64, Vec<u8>)>, String> {
     let mut nca_keys = crate::nca::Keys::new(keys, search);
     let entries = crate::ncmdb::entries(fw, &mut nca_keys)?;
     let arc = crate::ncmdb::archive(&entries);
@@ -441,10 +433,9 @@ mod tests {
         let name: Vec<u16> = e[128 + 56..128 + 56 + 18].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         assert_eq!(String::from_utf16(&name).unwrap(), "PRODINFOF");
         // SYSTEM's type GUID, in on-disk byte order.
-        assert_eq!(
-            e[9 * 128..9 * 128 + 16],
-            [0xf0, 0xcd, 0xb0, 0xac, 0x72, 0x4f, 0x2d, 0x43, 0xaa, 0x0d, 0x53, 0x88, 0xc7, 0x33, 0xb2, 0x24]
-        );
+        assert_eq!(e[9 * 128..9 * 128 + 16], [
+            0xf0, 0xcd, 0xb0, 0xac, 0x72, 0x4f, 0x2d, 0x43, 0xaa, 0x0d, 0x53, 0x88, 0xc7, 0x33, 0xb2, 0x24
+        ]);
         let mut b = [0u8; 4];
         s.read_at(0x80_0000 + PACKAGE2_OFFSET, &mut b);
         assert_eq!(b, [0xAB; 4]);
@@ -476,3 +467,4 @@ mod fat12_tests {
         assert!((total - 1 - 32 - 2 * fat_sectors as u64) / 8 < 4085);
     }
 }
+

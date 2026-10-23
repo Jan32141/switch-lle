@@ -270,35 +270,12 @@ fn random_a64_mem(rng: &mut Rng) -> u32 {
     };
     match rng.below(4) {
         0 => size << 30 | 0x3900_0000 | opc << 22 | rng.below(64) << 10 | rn << 5 | rt,
-        1 => {
-            size << 30
-                | 0x3800_0000
-                | opc << 22
-                | rng.below(512) << 12
-                | [0, 1, 3][rng.below(3) as usize] << 10
-                | rn << 5
-                | rt
-        }
-        2 => {
-            size << 30
-                | 0x3820_0800
-                | opc << 22
-                | (4 + rng.below(4)) << 16
-                | [2, 3, 6, 7][rng.below(4) as usize] << 13
-                | rng.below(2) << 12
-                | rn << 5
-                | rt
-        }
-        _ => {
-            [0, 2][rng.below(2) as usize] << 30
-                | 0x2800_0000
-                | rng.below(4) << 23
-                | rng.below(2) << 22
-                | rng.below(128) << 15
-                | rt2 << 10
-                | rn << 5
-                | rt
-        }
+        1 => size << 30 | 0x3800_0000 | opc << 22 | rng.below(512) << 12 | [0, 1, 3][rng.below(3) as usize] << 10
+            | rn << 5 | rt,
+        2 => size << 30 | 0x3820_0800 | opc << 22 | (4 + rng.below(4)) << 16 | [2, 3, 6, 7][rng.below(4) as usize] << 13
+            | rng.below(2) << 12 | rn << 5 | rt,
+        _ => [0, 2][rng.below(2) as usize] << 30 | 0x2800_0000 | rng.below(4) << 23 | rng.below(2) << 22
+            | rng.below(128) << 15 | rt2 << 10 | rn << 5 | rt,
     }
 }
 
@@ -310,34 +287,17 @@ fn random_a64(rng: &mut Rng, remaining: u32, mem: bool) -> u32 {
             return random_a64_mem(rng);
         }
         let i = match rng.below(14) {
-            0 => {
-                sf | rng.below(8) << 29 & 0x6000_0000
-                    | 0x1100_0000
-                    | rng.below(2) << 22
-                    | rng.below(0x1000) << 10
-                    | r(rng) << 5
-                    | r(rng)
-            }
+            0 => sf | rng.below(8) << 29 & 0x6000_0000 | 0x1100_0000 | rng.below(2) << 22 | rng.below(0x1000) << 10
+                | r(rng) << 5 | r(rng),
             1 => {
                 let amount = if sf != 0 { rng.below(64) } else { rng.below(32) };
-                sf | rng.below(4) << 29
-                    | 0x0b00_0000
-                    | rng.below(3) << 22
-                    | r(rng) << 16
-                    | amount << 10
-                    | r(rng) << 5
+                sf | rng.below(4) << 29 | 0x0b00_0000 | rng.below(3) << 22 | r(rng) << 16 | amount << 10 | r(rng) << 5
                     | r(rng)
             }
             2 | 3 => {
                 let amount = if sf != 0 { rng.below(64) } else { rng.below(32) };
-                sf | rng.below(4) << 29
-                    | 0x0a00_0000
-                    | rng.below(4) << 22
-                    | rng.below(2) << 21
-                    | r(rng) << 16
-                    | amount << 10
-                    | r(rng) << 5
-                    | r(rng)
+                sf | rng.below(4) << 29 | 0x0a00_0000 | rng.below(4) << 22 | rng.below(2) << 21 | r(rng) << 16
+                    | amount << 10 | r(rng) << 5 | r(rng)
             }
             4 => {
                 let n = if sf != 0 { rng.below(2) } else { 0 };
@@ -356,23 +316,11 @@ fn random_a64(rng: &mut Rng, remaining: u32, mem: bool) -> u32 {
             6 => rng.below(2) << 31 | rng.below(4) << 29 | 0x1000_0000 | rng.below(0x80000) << 5 | r(rng),
             7 => {
                 let ds = if sf != 0 { 64 } else { 32 };
-                sf | [0, 2][rng.below(2) as usize] << 29
-                    | 0x1300_0000
-                    | (sf >> 31) << 22
-                    | rng.below(ds) << 16
-                    | rng.below(ds) << 10
-                    | r(rng) << 5
-                    | r(rng)
+                sf | [0, 2][rng.below(2) as usize] << 29 | 0x1300_0000 | (sf >> 31) << 22 | rng.below(ds) << 16
+                    | rng.below(ds) << 10 | r(rng) << 5 | r(rng)
             }
-            8 => {
-                sf | rng.below(2) << 30
-                    | 0x1a80_0000
-                    | r(rng) << 16
-                    | rng.below(16) << 12
-                    | rng.below(2) << 10
-                    | r(rng) << 5
-                    | r(rng)
-            }
+            8 => sf | rng.below(2) << 30 | 0x1a80_0000 | r(rng) << 16 | rng.below(16) << 12 | rng.below(2) << 10
+                | r(rng) << 5 | r(rng),
             // interpreted: MADD/MSUB, ADC/SBC
             9 => sf | 0x1b00_0000 | r(rng) << 16 | rng.below(2) << 15 | r(rng) << 10 | r(rng) << 5 | r(rng),
             10 => sf | rng.below(4) << 29 | 0x1a00_0000 | r(rng) << 16 | r(rng) << 5 | r(rng),
@@ -428,14 +376,7 @@ fn a64_setup(code: &[u32], seed: u64, jit: bool, mem: bool) -> Machine {
 fn a64_compare(code: &[u32], seed: u64, mem: bool) {
     let mut a = a64_setup(code, seed, false, mem);
     let mut b = a64_setup(code, seed, true, mem);
-    assert_eq!(
-        a.run(Some(100_000)),
-        StopReason::CoreStopped(0),
-        "seed {}: pc {:#x} code {:08x?}",
-        seed,
-        a.cores[0].pc,
-        code
-    );
+    assert_eq!(a.run(Some(100_000)), StopReason::CoreStopped(0), "seed {}: pc {:#x} code {:08x?}", seed, a.cores[0].pc, code);
     assert_eq!(b.run(Some(100_000)), StopReason::CoreStopped(0), "seed {} (jit)", seed);
     let (ca, cb) = (&a.cores[0], &b.cores[0]);
     for n in 0..31 {

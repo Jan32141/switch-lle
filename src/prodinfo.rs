@@ -109,8 +109,8 @@ const fn nib(c: u8) -> u8 {
 /// CAL0's CRC16 (reflected 0xA001 polynomial, nibble table, init 0x55AA).
 pub fn crc16(data: &[u8]) -> u16 {
     const T: [u16; 16] = [
-        0x0000, 0xcc01, 0xd801, 0x1400, 0xf001, 0x3c00, 0x2800, 0xe401, 0xa001, 0x6c00, 0x7800, 0xb401, 0x5000, 0x9c01,
-        0x8801, 0x4400,
+        0x0000, 0xcc01, 0xd801, 0x1400, 0xf001, 0x3c00, 0x2800, 0xe401, 0xa001, 0x6c00, 0x7800, 0xb401, 0x5000,
+        0x9c01, 0x8801, 0x4400,
     ];
     let mut crc: u16 = 0x55aa;
     for &b in data {
@@ -236,8 +236,7 @@ pub fn build(keys: &HashMap<String, Vec<u8>>, device_id: u64) -> Result<Vec<u8>,
             return Err("derived eTicket KEK does not match eticket_rsa_kek (wrong master_key_00?)".into());
         }
     }
-    let ssl_source_x =
-        keys.get("ssl_rsa_kekek_source").filter(|v| v.len() == 16).map(|v| &v[..]).unwrap_or(&SSL_RSA_KEK_SOURCE_X[..]);
+    let ssl_source_x = keys.get("ssl_rsa_kekek_source").filter(|v| v.len() == 16).map(|v| &v[..]).unwrap_or(&SSL_RSA_KEK_SOURCE_X[..]);
     let device_kek = unseal(&master_key, gen_source, &AES_KEK_SEED_01, ssl_source_x, &ES_KEK_SOURCE_Y);
 
     let mut cal = vec![0u8; CAL0_SIZE];

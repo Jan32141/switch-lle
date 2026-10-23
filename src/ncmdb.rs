@@ -127,8 +127,7 @@ pub fn entries(fw: &Path, keys: &mut Keys) -> Result<Vec<Entry>, String> {
             return Err(format!("{}: not a meta NCA", name));
         }
         let files = nca.pfs0_files(keys).map_err(|e| format!("{}: {}", name, e))?;
-        let (_, cnmt) =
-            files.iter().find(|(n, _)| n.ends_with(".cnmt")).ok_or_else(|| format!("{}: no .cnmt", name))?;
+        let (_, cnmt) = files.iter().find(|(n, _)| n.ends_with(".cnmt")).ok_or_else(|| format!("{}: no .cnmt", name))?;
         out.push(convert(cnmt, meta_id, size).map_err(|e| format!("{}: {}", name, e))?);
     }
     out.sort_by(|a, b| (a.id, a.version, a.meta_type).cmp(&(b.id, b.version, b.meta_type)));

@@ -170,8 +170,8 @@ impl Car {
         regs.set(0x2a4, 0xffff_ffff);
         regs.set(0x010, 0x8000_0130); // CPU, COP, ... clocks
         regs.set(0x050, 0x5000_0071); // OSC_CTRL: 38.4 MHz class oscillator
-                                      // PLLU set up for USB (480 MHz from 38.4 MHz: M 2, N 25, P 1),
-                                      // enabled and locked; Horizon's boot checks this configuration.
+        // PLLU set up for USB (480 MHz from 38.4 MHz: M 2, N 25, P 1),
+        // enabled and locked; Horizon's boot checks this configuration.
         regs.set(0x0c0, 0x4801_1902);
         // UTMIP_PLL_CFG0 as the BootROM leaves it for USB: M 1, N 25.
         regs.set(0x480, 0x0019_0100);

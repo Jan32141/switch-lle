@@ -25,10 +25,10 @@ pub use imp::{A64Jit, Jit};
 mod imp {
     use super::a64::{self, A64BlockFn, A64Ctx, HEntry, HostTlb, HTLB_ENTRIES};
     use super::arm7::{cache_index, compile, BlockFn, CacheEntry, JitCtx, CACHE_BITS, CACHE_EMPTY};
-    use super::exec_mem::ExecMem;
-    use crate::bus::Bus;
     use crate::cpu::a64::mmu::Access;
     use crate::cpu::a64::Core;
+    use super::exec_mem::ExecMem;
+    use crate::bus::Bus;
     use crate::cpu::arm7::Arm7;
     use crate::soc::map::{DRAM_BASE, IRAM_BASE, IRAM_SIZE, TZRAM_BASE, TZRAM_SIZE};
     use crate::soc::IntMap;
@@ -289,13 +289,7 @@ mod imp {
         /// Run up to about `n` instructions (blocks run to their end), with
         /// the same contract as `Core::run`.
         pub fn run(&mut self, core: &mut Core, bus: &mut Bus, n: u64) -> u64 {
-            if core.trace
-                || core.trace_el0.is_some()
-                || !core.breakpoints.is_empty()
-                || !core.watch.is_empty()
-                || !core.tracepoints.is_empty()
-                || !core.dumps.is_empty()
-            {
+            if core.trace || core.trace_el0.is_some() || !core.breakpoints.is_empty() || !core.watch.is_empty() || !core.tracepoints.is_empty() || !core.dumps.is_empty() {
                 return core.run(bus, n);
             }
             let mut done = 0;

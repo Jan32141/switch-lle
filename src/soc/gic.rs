@@ -165,7 +165,9 @@ impl Gic {
         }
         match self.highest_pending(cpu) {
             Some((_, prio, group1))
-                if prio < self.pmr[cpu] && prio < self.running_priority(cpu) && ctlr & (1 << group1 as u32) != 0 =>
+                if prio < self.pmr[cpu]
+                    && prio < self.running_priority(cpu)
+                    && ctlr & (1 << group1 as u32) != 0 =>
             {
                 let fiq_en = ctlr & (1 << 3) != 0;
                 if !group1 && fiq_en {
@@ -387,13 +389,7 @@ impl Gic {
         match off {
             0x00 if self.ns[cpu] => (self.cpu_ctlr[cpu] >> 1) & 1,
             0x00 => self.cpu_ctlr[cpu],
-            0x04 if self.ns[cpu] => {
-                if self.pmr[cpu] & 0x80 != 0 {
-                    ((self.pmr[cpu] as u32) << 1) & 0xff
-                } else {
-                    0
-                }
-            }
+            0x04 if self.ns[cpu] => if self.pmr[cpu] & 0x80 != 0 { ((self.pmr[cpu] as u32) << 1) & 0xff } else { 0 },
             0x04 => self.pmr[cpu] as u32,
             0x08 => self.bpr[cpu],
             0x0c => self.acknowledge(cpu, false),

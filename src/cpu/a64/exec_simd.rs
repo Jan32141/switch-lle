@@ -758,8 +758,7 @@ impl Core {
                 // SABD/UABD, SABA/UABA
                 let acc = opcode == 0b01111;
                 self.vmap2(rd, rn, rm, q, eb, |a, b, d| {
-                    let diff =
-                        if u { (a as i128 - b as i128).abs() } else { (sx(a, eb) as i128 - sx(b, eb) as i128).abs() };
+                    let diff = if u { (a as i128 - b as i128).abs() } else { (sx(a, eb) as i128 - sx(b, eb) as i128).abs() };
                     let r = diff as u64 & m;
                     if acc {
                         d.wrapping_add(r) & m
@@ -1614,10 +1613,7 @@ impl Core {
         };
         let b = self.velem(rm, index, eb);
         let bits_e = (eb * 8) as u32;
-        if matches!(
-            (u, opcode),
-            (_, 0b1010) | (_, 0b0010) | (_, 0b0110) | (false, 0b1011) | (false, 0b0011) | (false, 0b0111)
-        ) {
+        if matches!((u, opcode), (_, 0b1010) | (_, 0b0010) | (_, 0b0110) | (false, 0b1011) | (false, 0b0011) | (false, 0b0111)) {
             // Long forms: [SU]MULL/[SU]MLAL/[SU]MLSL, SQDMULL/SQDMLAL/SQDMLSL
             // by element; Q selects the upper half of Vn.
             if eb == 8 {
