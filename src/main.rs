@@ -678,6 +678,22 @@ fn main() -> ExitCode {
             }
         }
     }
+    if m.adsp_running {
+        let a = &m.adsp;
+        eprintln!(
+            "     ADSP pc {:#010x} cpsr {:#010x}{} instr {}",
+            a.r[15],
+            a.cpsr,
+            if a.waiting { " wfi" } else { "" },
+            a.instructions
+        );
+        // The ADSP OS's log buffer in the memory it shares with the host.
+        let log = m.bus.adsp_dump(0x8030_2000, 0x1000);
+        let text: String = log.iter().map(|&b| b as char).filter(|c| *c == '\n' || (' '..='~').contains(c)).collect();
+        for line in text.lines().filter(|l| l.trim().len() > 2) {
+            eprintln!("     [adsp] {}", line.trim());
+        }
+    }
     eprintln!("     SE operations: {}, MMIO accesses: {}", m.bus.dev.se.ops, m.bus.mmio_accesses);
     if !m.bus.unmapped_report().is_empty() {
         eprintln!("     unmapped pages touched: {}", m.bus.unmapped_report().len());

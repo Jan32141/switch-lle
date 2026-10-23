@@ -210,6 +210,7 @@ impl Machine {
             ran_any |= n > 0;
         }
         if self.adsp_running && !self.adsp.halted {
+            self.bus.dev.ape.update_timers(&self.bus.clock);
             self.adsp.irq_line = self.bus.dev.ape.adsp_irq_line();
             let n = self.adsp.run(&mut AdspMem(&mut self.bus), self.slice);
             ran_any |= n > 0;
@@ -271,7 +272,9 @@ impl Machine {
         // A storage transfer finishing also wakes things up.
         let storage = self.bus.dev.sdmmc.iter().filter_map(|s| s.next_event()).min();
         let storage = storage.map(|t| t.saturating_sub(self.bus.clock.ticks));
-        match [timer, storage].into_iter().flatten().min() {
+        let adsp = if self.adsp_running { self.bus.dev.ape.next_timer_tick(&self.bus.clock) } else { None };
+        let adsp = adsp.map(|t| t.saturating_sub(self.bus.clock.ticks));
+        match [timer, storage, adsp].into_iter().flatten().min() {
             Some(wait) => {
                 self.bus.clock.ticks += wait.max(1);
                 true
@@ -311,7 +314,10 @@ impl Machine {
             if !ran {
                 self.handle_signals();
                 self.update_interrupts();
-                let any_runnable = !self.bpmp.halted || self.cores.iter().any(Self::core_runnable);
+                self.bus.dev.ape.update_timers(&self.bus.clock);
+                self.adsp.irq_line = self.bus.dev.ape.adsp_irq_line();
+                let adsp_runnable = self.adsp_running && !self.adsp.halted && (!self.adsp.waiting || self.adsp.irq_line);
+                let any_runnable = !self.bpmp.halted || self.cores.iter().any(Self::core_runnable) || adsp_runnable;
                 if any_runnable {
                     continue;
                 }

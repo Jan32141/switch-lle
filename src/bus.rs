@@ -566,8 +566,19 @@ impl Bus {
         mc::smmu_translate(&self.mem, pd[0], ipa as u64)
     }
 
+    /// The ADSP sees its private region and AGIC at 0x00c00000; the host at
+    /// 0x702f8000.
+    fn adsp_alias(ipa: u32) -> u32 {
+        if (ape::ADSP_PERIPH_BASE..ape::ADSP_PERIPH_BASE + 0x3000).contains(&ipa) {
+            ipa - ape::ADSP_PERIPH_BASE + ape::A9_PRIV_BASE as u32
+        } else {
+            ipa
+        }
+    }
+
     /// A read issued by the ADSP core (post its own ARM MMU).
     pub fn adsp_read(&mut self, ipa: u32, size: u32) -> u32 {
+        let ipa = Self::adsp_alias(ipa);
         if (ape::AMISC_BASE as u32..ape::AGIC_END as u32).contains(&ipa) {
             let off = ipa - ape::AMISC_BASE as u32;
             let iommu = None;
@@ -585,6 +596,7 @@ impl Bus {
 
     /// A write issued by the ADSP core.
     pub fn adsp_write(&mut self, ipa: u32, size: u32, val: u32) {
+        let ipa = Self::adsp_alias(ipa);
         if (ape::AMISC_BASE as u32..ape::AGIC_END as u32).contains(&ipa) {
             let off = ipa - ape::AMISC_BASE as u32;
             let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu: REQ_ADSP, iommu: None };
@@ -596,6 +608,16 @@ impl Bus {
             Some(pa) => self.write(pa, size as usize, val as u64, REQ_ADSP),
             None => self.note_adsp_unmapped(ipa),
         }
+    }
+
+    /// Bytes of ADSP memory (for diagnostics; unmapped pages read as zero).
+    pub fn adsp_dump(&mut self, ipa: u32, len: u32) -> Vec<u8> {
+        (0..len)
+            .map(|i| match self.adsp_translate(ipa + i) {
+                Some(pa) => self.read(pa, 1, REQ_ADSP) as u8,
+                None => 0,
+            })
+            .collect()
     }
 
     fn note_adsp_unmapped(&mut self, ipa: u32) {

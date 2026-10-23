@@ -45,6 +45,10 @@ use std::collections::VecDeque;
 
 pub const AMISC_BASE: u64 = 0x702e_c000;
 pub const AMISC_END: u64 = 0x702e_e000;
+/// The ADSP's Cortex-A9 private region (SCU, timers) and its GIC-400
+/// (the AGIC): the host sees them here, the ADSP at `ADSP_PERIPH_BASE`.
+pub const A9_PRIV_BASE: u64 = 0x702f_8000;
+pub const ADSP_PERIPH_BASE: u32 = 0x00c0_0000;
 pub const AGIC_DIST_BASE: u64 = 0x702f_9000;
 pub const AGIC_CPU_BASE: u64 = 0x702f_a000;
 pub const AGIC_END: u64 = 0x702f_b000;
@@ -90,6 +94,12 @@ const APP_REPLY: u32 = 4;
 const APP_INSTANCE_BASE: u32 = 0x807c_0000;
 
 const NUM_IRQS: usize = 192;
+/// A9 private peripheral interrupts (PPIs) to the ADSP.
+const PPI_GLOBAL_TIMER: usize = 27;
+const PPI_PRIVATE_TIMER: usize = 29;
+const PPI_WATCHDOG: usize = 30;
+/// PERIPHCLK of the ADSP's private timers (assumed: half a 600 MHz core).
+const PERIPH_MHZ: u64 = 300;
 const SPURIOUS: u32 = 1023;
 
 // Distributor registers.
@@ -125,6 +135,193 @@ pub struct Ape {
     pub booted: bool,
     /// Run the real ADSP firmware (true) instead of the HLE stand-in.
     pub lle: bool,
+    scu: RegFile,
+    ptimer: DownTimer,
+    wdt: DownTimer,
+    gtimer: GlobalTimer,
+}
+
+/// A9 private timer / watchdog: counts down at PERIPHCLK / (prescaler + 1).
+#[derive(Default)]
+struct DownTimer {
+    load: u32,
+    ctrl: u32,
+    status: u32,
+    /// Counter value at `base` (prescaled cycles).
+    start: u32,
+    base: u64,
+    expired: bool,
+}
+
+impl DownTimer {
+    fn scale(&self) -> u64 {
+        (self.ctrl >> 8 & 0xff) as u64 + 1
+    }
+
+    fn update(&mut self, cycles: u64) {
+        let now = cycles / self.scale();
+        if self.ctrl & 1 == 0 || self.expired {
+            return;
+        }
+        let elapsed = now.saturating_sub(self.base);
+        if elapsed > self.start as u64 {
+            self.status |= 1;
+            if self.ctrl & 2 != 0 {
+                let period = self.load as u64 + 1;
+                let k = (elapsed - self.start as u64 - 1) / period;
+                self.base += self.start as u64 + 1 + k * period;
+                self.start = self.load;
+            } else {
+                self.start = 0;
+                self.base = now;
+                self.expired = true;
+            }
+        }
+    }
+
+    fn counter(&self, cycles: u64) -> u32 {
+        if self.ctrl & 1 == 0 || self.expired {
+            return self.start;
+        }
+        let elapsed = (cycles / self.scale()).saturating_sub(self.base);
+        self.start.saturating_sub(elapsed as u32)
+    }
+
+    fn set_counter(&mut self, cycles: u64, v: u32) {
+        self.start = v;
+        self.base = cycles / self.scale();
+        self.expired = false;
+    }
+
+    fn irq(&self) -> bool {
+        self.status & 1 != 0 && self.ctrl & 4 != 0
+    }
+
+    /// PERIPHCLK cycle of the next event, if counting.
+    fn deadline(&self) -> Option<u64> {
+        if self.ctrl & 1 == 0 || self.expired || self.irq() {
+            return None;
+        }
+        Some((self.base + self.start as u64 + 1) * self.scale())
+    }
+
+    fn read(&self, off: u32, cycles: u64) -> u32 {
+        match off {
+            0x0 => self.load,
+            0x4 => self.counter(cycles),
+            0x8 => self.ctrl,
+            0xc => self.status,
+            _ => 0,
+        }
+    }
+
+    fn write(&mut self, off: u32, v: u32, cycles: u64) {
+        self.update(cycles);
+        match off {
+            0x0 => {
+                self.load = v;
+                self.set_counter(cycles, v);
+            }
+            0x4 => self.set_counter(cycles, v),
+            0x8 => {
+                let cur = self.counter(cycles);
+                self.ctrl = v;
+                self.set_counter(cycles, cur);
+            }
+            0xc => self.status &= !v,
+            _ => {}
+        }
+    }
+}
+
+/// A9 global timer: a 64-bit up-counter with a comparator.
+#[derive(Default)]
+struct GlobalTimer {
+    ctrl: u32,
+    status: u32,
+    comparator: u64,
+    increment: u32,
+    /// Counter value at `base` (prescaled cycles).
+    start: u64,
+    base: u64,
+}
+
+impl GlobalTimer {
+    fn scale(&self) -> u64 {
+        (self.ctrl >> 8 & 0xff) as u64 + 1
+    }
+
+    fn counter(&self, cycles: u64) -> u64 {
+        if self.ctrl & 1 == 0 {
+            return self.start;
+        }
+        self.start + (cycles / self.scale()).saturating_sub(self.base)
+    }
+
+    fn update(&mut self, cycles: u64) {
+        if self.ctrl & 3 != 3 {
+            return;
+        }
+        let c = self.counter(cycles);
+        if c >= self.comparator {
+            self.status |= 1;
+            if self.ctrl & 8 != 0 && self.increment != 0 {
+                let k = (c - self.comparator) / self.increment as u64 + 1;
+                self.comparator += k * self.increment as u64;
+            }
+        }
+    }
+
+    fn irq(&self) -> bool {
+        self.status & 1 != 0 && self.ctrl & 4 != 0
+    }
+
+    fn deadline(&self) -> Option<u64> {
+        if self.ctrl & 3 != 3 || self.irq() {
+            return None;
+        }
+        Some((self.comparator.saturating_sub(self.start) + self.base) * self.scale())
+    }
+
+    fn read(&self, off: u32, cycles: u64) -> u32 {
+        match off {
+            0x00 => self.counter(cycles) as u32,
+            0x04 => (self.counter(cycles) >> 32) as u32,
+            0x08 => self.ctrl,
+            0x0c => self.status,
+            0x10 => self.comparator as u32,
+            0x14 => (self.comparator >> 32) as u32,
+            0x18 => self.increment,
+            _ => 0,
+        }
+    }
+
+    fn write(&mut self, off: u32, v: u32, cycles: u64) {
+        let c = self.counter(cycles);
+        let rebase = |t: &mut Self, value: u64| {
+            t.start = value;
+            t.base = cycles / t.scale();
+        };
+        match off {
+            0x00 => rebase(self, (c & !0xffff_ffff) | v as u64),
+            0x04 => rebase(self, (c & 0xffff_ffff) | (v as u64) << 32),
+            0x08 => {
+                self.ctrl = v;
+                rebase(self, c);
+            }
+            0x0c => self.status &= !v,
+            0x10 => self.comparator = (self.comparator & !0xffff_ffff) | v as u64,
+            0x14 => self.comparator = (self.comparator & 0xffff_ffff) | (v as u64) << 32,
+            0x18 => self.increment = v,
+            _ => {}
+        }
+        self.update(cycles);
+    }
+}
+
+/// PERIPHCLK cycles at emulated time `clock`.
+fn periph_cycles(clock: &crate::soc::Clock) -> u64 {
+    (clock.ticks as u128 * PERIPH_MHZ as u128 / clock.ticks_per_us as u128) as u64
 }
 
 impl Default for Ape {
@@ -144,6 +341,10 @@ impl Default for Ape {
             instances: 0,
             booted: false,
             lle: true,
+            scu: RegFile::default(),
+            ptimer: DownTimer::default(),
+            wdt: DownTimer::default(),
+            gtimer: GlobalTimer::default(),
         }
     }
 }
@@ -265,6 +466,9 @@ impl Ape {
 
     fn is_pending(&self, id: usize) -> bool {
         self.pending[id]
+            || (id == PPI_PRIVATE_TIMER && self.ptimer.irq())
+            || (id == PPI_WATCHDOG && self.wdt.irq())
+            || (id == PPI_GLOBAL_TIMER && self.gtimer.irq())
             || (id == INT_MBOX_FULL0 && self.amisc.get(MBOX_RECV) & MBOX_VALID != 0)
             || (id == INT_MBOX_FULL1 && self.amisc.get(MBOX_SEND) & MBOX_VALID != 0)
     }
@@ -272,6 +476,10 @@ impl Ape {
     /// Whether SPI `id` goes to CPU interface `cpu` (an unset target mask
     /// means the host).
     fn routed_to(&self, id: usize, cpu: usize) -> bool {
+        if id < 32 {
+            // Private interrupts are the ADSP's own.
+            return cpu == CPU_ADSP;
+        }
         match self.targets[id] {
             0 => cpu == CPU_HOST,
             t => t >> cpu & 1 != 0,
@@ -292,6 +500,20 @@ impl Ape {
         self.pending_for(CPU_HOST).is_some()
     }
 
+    /// Bring the private timers up to emulated time `clock`.
+    pub fn update_timers(&mut self, clock: &crate::soc::Clock) {
+        let c = periph_cycles(clock);
+        self.ptimer.update(c);
+        self.wdt.update(c);
+        self.gtimer.update(c);
+    }
+
+    /// Emulated tick of the next private timer event (for idle skipping).
+    pub fn next_timer_tick(&self, clock: &crate::soc::Clock) -> Option<u64> {
+        let next = [self.ptimer.deadline(), self.wdt.deadline(), self.gtimer.deadline()].into_iter().flatten().min()?;
+        Some((next as u128 * clock.ticks_per_us as u128 / PERIPH_MHZ as u128) as u64 + 1)
+    }
+
     /// The ADSP's IRQ input.
     pub fn adsp_irq_line(&self) -> bool {
         self.pending_for(CPU_ADSP).is_some()
@@ -301,6 +523,16 @@ impl Ape {
         let was = self.amisc.get(off);
         self.amisc.set(off, val);
         if self.lle {
+            if (off == MBOX_RECV || off == MBOX_SEND) && val & MBOX_VALID != 0 {
+                crate::debug!(
+                    "ADSP: {} -> mailbox {} ({:#x}: id {}, data {:#x})",
+                    if cpu_of(ctx) == CPU_ADSP { "DSP" } else { "host" },
+                    if off == MBOX_RECV { 0 } else { 1 },
+                    val,
+                    val >> 20 & 0x3ff,
+                    val & 0xfffff
+                );
+            }
             // Hardware mailboxes: taking a message (valid -> empty) raises
             // that mailbox's EMPTY interrupt.
             if (off == MBOX_RECV || off == MBOX_SEND) && was & MBOX_VALID != 0 && val & MBOX_VALID == 0 {
@@ -449,8 +681,52 @@ fn cpu_of(ctx: &Ctx) -> usize {
     }
 }
 
+const A9_PRIV_OFF: u32 = (A9_PRIV_BASE - AMISC_BASE) as u32;
+
+impl Ape {
+    /// SCU, global timer, private timer and watchdog (offsets in the region).
+    fn priv_read(&mut self, off: u32, clock: &crate::soc::Clock) -> u32 {
+        let c = periph_cycles(clock);
+        match off {
+            0x200..=0x21c => {
+                self.gtimer.update(c);
+                self.gtimer.read(off - 0x200, c)
+            }
+            0x600..=0x60c => {
+                self.ptimer.update(c);
+                self.ptimer.read(off - 0x600, c)
+            }
+            0x620..=0x62c => {
+                self.wdt.update(c);
+                self.wdt.read(off - 0x620, c)
+            }
+            // SCU configuration: one Cortex-A9, 4-way 32 KiB caches.
+            0x004 => 0x30,
+            _ => self.scu.get(off),
+        }
+    }
+
+    fn priv_write(&mut self, off: u32, val: u32, clock: &crate::soc::Clock) {
+        let c = periph_cycles(clock);
+        match off {
+            0x200..=0x21c => self.gtimer.write(off - 0x200, val, c),
+            0x600..=0x60c => {
+                if off == 0x600 || off == 0x608 {
+                    crate::debug!("ADSP: private timer {:#x} <- {:#x}", off, val);
+                }
+                self.ptimer.write(off - 0x600, val, c)
+            }
+            0x620..=0x62c => self.wdt.write(off - 0x620, val, c),
+            _ => self.scu.set(off, val),
+        }
+    }
+}
+
 impl Mmio for Ape {
     fn read(&mut self, off: u32, ctx: &mut Ctx) -> u32 {
+        if (A9_PRIV_OFF..A9_PRIV_OFF + 0x1000).contains(&off) {
+            return self.priv_read(off - A9_PRIV_OFF, ctx.clock);
+        }
         if (AGIC_CPU_OFF..AGIC_CPU_OFF + 0x1000).contains(&off) {
             return self.cpu_read(cpu_of(ctx), off - AGIC_CPU_OFF);
         }
@@ -458,6 +734,9 @@ impl Mmio for Ape {
     }
 
     fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
+        if (A9_PRIV_OFF..A9_PRIV_OFF + 0x1000).contains(&off) {
+            return self.priv_write(off - A9_PRIV_OFF, val, ctx.clock);
+        }
         if (AGIC_CPU_OFF..AGIC_CPU_OFF + 0x1000).contains(&off) {
             self.cpu_write(cpu_of(ctx), off - AGIC_CPU_OFF, val);
         } else if (AGIC_DIST_OFF..AGIC_CPU_OFF).contains(&off) {
@@ -564,5 +843,29 @@ mod tests {
         assert_eq!(&reply[..4], &[5, APP_REPLY, 0x1234, 0x7b]);
         assert_ne!(reply[4], 0);
         assert_eq!(reply[5], 0);
+    }
+
+    #[test]
+    fn private_timer_interrupts_the_adsp() {
+        let mut a = Ape::default();
+        let mut clock = Clock { ticks: 0, ticks_per_us: 1000 };
+        // GIC on, PPI 29 enabled, ADSP CPU interface on
+        a.dist_write(GICD_CTLR, 1);
+        a.dist_write(GICD_ISENABLER, 1 << PPI_PRIVATE_TIMER);
+        a.cpu_write(CPU_ADSP, GICC_CTLR, 1);
+        // 300 cycles (1 us) period, auto-reload, IRQ enabled
+        a.priv_write(0x600, 299, &clock);
+        a.priv_write(0x608, 0x7, &clock);
+        clock.ticks = 500; // 0.5 us
+        a.update_timers(&clock);
+        assert!(!a.adsp_irq_line());
+        assert!(a.priv_read(0x604, &clock) < 160);
+        clock.ticks = 1100;
+        a.update_timers(&clock);
+        assert!(a.adsp_irq_line() && !a.host_irq_line());
+        a.priv_write(0x60c, 1, &clock);
+        assert!(!a.adsp_irq_line());
+        let next = a.next_timer_tick(&clock).unwrap();
+        assert!((1900..=2100).contains(&next), "{}", next);
     }
 }
