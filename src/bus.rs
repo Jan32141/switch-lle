@@ -39,6 +39,7 @@ pub struct Devices {
     pub se: se::SecurityEngine,
     pub se2: se::SecurityEngine,
     pub sdmmc: [sdmmc::Sdmmc; 4],
+    pub spi: [spi::Spi; 4],
     pub xusb_padctl: xusb_padctl::XusbPadctl,
     pub cl_dvfs: cl_dvfs::ClDvfs,
     /// Catch-all for MMIO that has no model yet.
@@ -87,6 +88,7 @@ impl Devices {
             se: se::SecurityEngine::new("SE"),
             se2: se::SecurityEngine::new("SE2"),
             sdmmc: [1u8, 2, 3, 4].map(sdmmc::Sdmmc::new),
+            spi: Default::default(),
             xusb_padctl: xusb_padctl::XusbPadctl::new(),
             cl_dvfs: cl_dvfs::ClDvfs::new(mariko),
             unknown: stub::Stub::new("unmodelled", 0),
@@ -141,6 +143,10 @@ fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> 
                     return f(&mut dev.i2c[i], (a - base) as u32);
                 }
             }
+        }
+        0x7000_d400..=0x7000_dbff => {
+            let i = ((a - spi::Spi::BASE) / spi::Spi::STRIDE) as usize;
+            return f(&mut dev.spi[i], ((a - spi::Spi::BASE) % spi::Spi::STRIDE) as u32);
         }
         0x7000_e000..=0x7000_efff => at!(&mut dev.pmc, RTC_BASE),
         0x7000_f800..=0x7000_fbff => at!(&mut dev.fuse, FUSE_BASE),
@@ -459,6 +465,10 @@ impl Bus {
         if size >= 4 && addr & 3 == 0 {
             route(&mut self.dev, addr, |d, off| d.write(off, val, &mut ctx));
             self.dev.update_i2c_irq(addr);
+            if (spi::Spi::BASE..spi::Spi::BASE + 4 * spi::Spi::STRIDE).contains(&addr) {
+                let i = ((addr - spi::Spi::BASE) / spi::Spi::STRIDE) as usize;
+                self.dev.gic.set_spi(spi::SPI_IRQS[i], self.dev.spi[i].interrupt_line());
+            }
             if (GPIO_BASE..GPIO_BASE + 0x1000).contains(&addr) || (I2C_BASES[0]..I2C_BASES[0] + 0x100).contains(&addr) {
                 self.dev.update_pd();
             }

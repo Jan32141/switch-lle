@@ -308,7 +308,7 @@ mod imp {
                         break;
                     }
                 }
-                if core.irq_line || core.fiq_line {
+                if core.irq_line || core.fiq_line || bus.dev.gic.changes() != core.gic_seen {
                     core.refresh_irq_lines(bus);
                     if core.check_interrupts() {
                         continue;

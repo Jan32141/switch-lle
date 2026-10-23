@@ -133,6 +133,8 @@ pub struct Core {
     /// Instructions executed per exception level (diagnostics).
     pub el_instructions: [u64; 4],
     pub irq_line: bool,
+    /// `Gic::changes()` when the lines were last sampled.
+    pub gic_seen: u64,
     pub fiq_line: bool,
     pub instructions: u64,
     pub trace: bool,
@@ -222,6 +224,7 @@ impl Core {
             event_register: false,
             el_instructions: [0; 4],
             irq_line: false,
+            gic_seen: 0,
             fiq_line: false,
             instructions: 0,
             trace: false,
@@ -678,9 +681,10 @@ impl Core {
                     break;
                 }
             }
-            if self.irq_line || self.fiq_line {
+            if self.irq_line || self.fiq_line || bus.dev.gic.changes() != self.gic_seen {
                 // The lines were sampled at the start of the slice; resample
-                // before acting on them (the handler may have acked/EOId).
+                // before acting on them (the handler may have acked/EOId, or
+                // a device may have raised one since).
                 self.refresh_irq_lines(bus);
                 if self.check_interrupts() {
                     continue;
@@ -805,6 +809,7 @@ impl Core {
         g.set_ppi(self.id, gic::PPI_HYP_TIMER, t[2]);
         g.set_ppi(self.id, gic::PPI_SEC_PHYS_TIMER, t[3]);
         let (irq, fiq) = g.outputs(self.id);
+        self.gic_seen = g.changes();
         self.irq_line = irq;
         self.fiq_line = fiq;
     }

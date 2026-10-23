@@ -27,6 +27,7 @@ pub mod mc;
 pub mod pmc;
 pub mod sdmmc;
 pub mod se;
+pub mod spi;
 pub mod stub;
 pub mod sysctr;
 pub mod sysreg;

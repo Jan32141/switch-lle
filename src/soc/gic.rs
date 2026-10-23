@@ -50,6 +50,11 @@ pub struct Gic {
     /// Cached `highest_pending` per CPU (None = recompute); every state
     /// change clears it.
     hp_cache: [std::cell::Cell<Option<Option<(u32, u8, bool)>>>; NUM_CPUS],
+    /// Bumped on every change that can move the outputs, so cores can
+    /// resample their lines as soon as a device raises an interrupt instead
+    /// of at the next scheduling slice (a level interrupt can be raised and
+    /// masked again within one slice).
+    changes: std::cell::Cell<u64>,
 }
 
 pub enum GicRegion {
@@ -69,10 +74,17 @@ impl Gic {
             active_stack: Default::default(),
             ns: [false; NUM_CPUS],
             hp_cache: Default::default(),
+            changes: Default::default(),
         }
     }
 
+    /// Counter of output-affecting changes (see `changes`).
+    pub fn changes(&self) -> u64 {
+        self.changes.get()
+    }
+
     fn invalidate(&self) {
+        self.changes.set(self.changes.get().wrapping_add(1));
         for c in &self.hp_cache {
             c.set(None);
         }
