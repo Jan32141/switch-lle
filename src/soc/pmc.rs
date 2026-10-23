@@ -30,10 +30,15 @@ pub struct Pmc {
     pub rtc_base_seconds: u64,
 }
 
+const GPU_RG_CNTRL: u32 = 0x2d4;
+
 impl Pmc {
     pub fn new() -> Pmc {
         let mut regs = RegFile::default();
         regs.set(0x0, 0);
+        // GPU_RG_CNTRL [0]: GPU rail clamp, enabled at power-on (the GPU
+        // rail is off); pcv only powers the GPU up from the clamped state.
+        regs.set(GPU_RG_CNTRL, 1);
         Pmc {
             regs,
             pwrgate_status: DEFAULT_POWERED,

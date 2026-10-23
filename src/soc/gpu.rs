@@ -31,9 +31,14 @@ const GPCPLL_CFG_LOCK: u32 = 1 << 17;
 const GPCPLL_DVFS1: u32 = 0x13_7014;
 const DVFS1_EN_DFS_CAL: u32 = 1 << 30;
 const DVFS1_DFS_CAL_DONE: u32 = 1 << 31;
-/// TOP: chip topology (read-only). The Tegra X1 has 1 GPC with 2 TPCs
-/// (2 SMs), 1 FBP and 1 LTC with 2 slices.
+/// Chip topology (read-only), from TOP and from the PRI ring master's
+/// enumeration. The Tegra X1 has 1 GPC with 2 TPCs (2 SMs), 1 FBP and 1 LTC
+/// with 2 slices; the PRI ring has started with connectivity passed.
 const TOPOLOGY: &[(u32, u32)] = &[
+    (0x12_0050, 1), // PRI_RINGMASTER_START_RESULTS: connectivity pass
+    (0x12_006c, 1), // PRI_RINGMASTER_ENUM_LTC
+    (0x12_0074, 1), // PRI_RINGMASTER_ENUM_FBP
+    (0x12_0078, 1), // PRI_RINGMASTER_ENUM_GPC
     (0x2_2430, 1), // NUM_GPCS
     (0x2_2434, 2), // TPC_PER_GPC
     (0x2_2438, 1), // NUM_FBPS
@@ -59,6 +64,9 @@ const fn engine_enum(engine: u32, runlist: u32, intr: u32, reset: u32) -> u32 {
 }
 const DEVICES: [u32; 4] = [engine_type(0), engine_enum(0, 0, 12, 12), engine_type(3), engine_enum(1, 0, 7, 21)];
 
+/// PRI_RINGMASTER_COMMAND: [5:0] command, cleared once executed.
+const PRI_RINGMASTER_COMMAND: u32 = 0x12_004c;
+
 /// FIFO_PBDMA_MAP(i): the runlists PBDMA i serves. GM20B's single PBDMA
 /// serves runlist 0.
 const FIFO_PBDMA_MAP0: u32 = 0x2390;
@@ -75,6 +83,30 @@ const MMU_CTRL_FIFO_MASK: u32 = (1 << 15) | (0xff << 16);
 const FLUSH_FIRST: u32 = 0x07_0000;
 const FLUSH_LAST: u32 = 0x07_0010;
 const FLUSH_BUSY: u32 = 0b11;
+
+/// Falcon microcontrollers. Their firmware is not run; the model answers
+/// the protocol nvgpu speaks with it instead.
+/// CPUCTL: [1] start the CPU, [4] halted.
+const FALCON_CPUCTL_START: u32 = 1 << 1;
+const FALCON_CPUCTL_HALTED: u32 = 1 << 4;
+/// PMU falcon: started to run the ACR secure-boot binary; it halts with
+/// MAILBOX0 = 0 (no error) once done.
+const PMU_CPUCTL: u32 = 0x10_a100;
+/// FECS (graphics context switch) falcon: 16 mailboxes with set / clear
+/// registers, the method interface (METHOD_DATA, then the method number
+/// written to METHOD_PUSH) and the CPU start registers.
+const FECS_CPUCTL: u32 = 0x40_9100;
+const FECS_CPUCTL_ALIAS: u32 = 0x40_9130;
+const FECS_METHOD_PUSH: u32 = 0x40_9504;
+const FECS_MAILBOX: u32 = 0x40_9800;
+const FECS_MAILBOX_CLEAR: u32 = 0x40_9840;
+const FECS_MAILBOX_SET: u32 = 0x40_98c0;
+/// Context image sizes the FECS firmware reports (discover_*_image_size):
+/// generous enough for the context the driver allocates and patches.
+const GOLDEN_IMAGE_SIZE: u32 = 0x2_0000;
+const ZCULL_IMAGE_SIZE: u32 = 0x1000;
+const PM_IMAGE_SIZE: u32 = 0x1000;
+const REGLIST_IMAGE_SIZE: u32 = 0x1000;
 
 /// BAR1 accesses arrive at offsets from 16 MiB up (BAR0 is 16 MiB).
 pub const BAR1: u32 = 0x100_0000;
@@ -166,13 +198,15 @@ pub struct Gpu {
     polls: PollBreaker,
     /// Registers accessed so far (each is logged on its first access).
     seen: HashSet<u32>,
+    /// FECS methods seen so far (each is logged on its first use).
+    fecs_methods: HashSet<u32>,
 }
 
 impl Gpu {
     pub const BASE: u64 = 0x5700_0000;
 
     pub fn new() -> Gpu {
-        Gpu { regs: RegFile::default(), polls: PollBreaker::default(), seen: HashSet::new() }
+        Gpu { regs: RegFile::default(), polls: PollBreaker::default(), seen: HashSet::new(), fecs_methods: HashSet::new() }
     }
 
     fn note(&mut self, off: u32, what: &str, v: u32) {
@@ -191,6 +225,70 @@ impl Default for Gpu {
 }
 
 impl Gpu {
+    fn fecs_mailbox(&self, i: u32) -> u32 {
+        self.regs.get(FECS_MAILBOX + 4 * i)
+    }
+
+    fn set_fecs_mailbox(&mut self, i: u32, v: u32) {
+        self.regs.set(FECS_MAILBOX + 4 * i, v);
+    }
+
+    /// The FECS firmware's answer to a method (nvgpu's
+    /// gr_gk20a_submit_fecs_method_op and the waits that follow it).
+    fn fecs_method(&mut self, method: u32) {
+        if self.fecs_methods.insert(method) {
+            crate::debug!("GPU: FECS method {:#x} (data {:#x})", method, self.regs.get(FECS_METHOD_PUSH - 4));
+        }
+        match method {
+            // discover golden / zcull / pm / reglist image size
+            0x10 => self.set_fecs_mailbox(0, GOLDEN_IMAGE_SIZE),
+            0x16 => self.set_fecs_mailbox(0, ZCULL_IMAGE_SIZE),
+            0x25 => self.set_fecs_mailbox(0, PM_IMAGE_SIZE),
+            0x30 => self.set_fecs_mailbox(0, REGLIST_IMAGE_SIZE),
+            // set reglist bind instance / virtual address
+            0x31 | 0x32 => self.set_fecs_mailbox(0, 1),
+            // bind pointer: done
+            0x03 => self.set_fecs_mailbox(0, self.fecs_mailbox(0) | 0x10),
+            // golden context save / restore: pass
+            0x09 | 0x15 => self.set_fecs_mailbox(0, self.fecs_mailbox(0) | 1),
+            // stop / start context switching, halt pipeline: pass (mailbox 1)
+            0x38 | 0x39 | 0x04 => self.set_fecs_mailbox(1, 1),
+            // set watchdog timeout: no answer
+            0x21 => {}
+            _ => self.set_fecs_mailbox(0, 1),
+        }
+    }
+
+    /// A BAR0 register write (no memory access needed).
+    fn store(&mut self, off: u32, val: u32) {
+        self.note(off, "w", val);
+        self.polls.write();
+        let read_only = off == NV_PMC_BOOT_0
+            || off == FIFO_PBDMA_MAP0
+            || (DEVICE_INFO..DEVICE_INFO + 4 * DEVICE_INFO_ENTRIES).contains(&off)
+            || TOPOLOGY.iter().any(|t| t.0 == off);
+        if !read_only {
+            self.regs.set(off, val);
+        }
+        match off {
+            FECS_CPUCTL | FECS_CPUCTL_ALIAS if val & FALCON_CPUCTL_START != 0 => {
+                // The context switch firmware has initialised.
+                crate::debug!("GPU: FECS started");
+                self.set_fecs_mailbox(0, 1);
+            }
+            FECS_METHOD_PUSH => self.fecs_method(val & 0xfff),
+            o if (FECS_MAILBOX_CLEAR..FECS_MAILBOX_CLEAR + 0x40).contains(&o) => {
+                let i = (o - FECS_MAILBOX_CLEAR) / 4;
+                self.set_fecs_mailbox(i, self.fecs_mailbox(i) & !val);
+            }
+            o if (FECS_MAILBOX_SET..FECS_MAILBOX_SET + 0x40).contains(&o) => {
+                let i = (o - FECS_MAILBOX_SET) / 4;
+                self.set_fecs_mailbox(i, self.fecs_mailbox(i) | val);
+            }
+            _ => {}
+        }
+    }
+
     /// The memory address behind BAR1 offset `off`, if mapped.
     fn bar1_address(&mut self, off: u32, ctx: &mut Ctx) -> Option<u64> {
         let block = self.regs.get(BUS_BAR1_BLOCK);
@@ -227,20 +325,17 @@ impl Mmio for Gpu {
             }
             return;
         }
-        self.note(off, "w", val);
-        self.polls.write();
-        let read_only = off == NV_PMC_BOOT_0
-            || off == FIFO_PBDMA_MAP0
-            || (DEVICE_INFO..DEVICE_INFO + 4 * DEVICE_INFO_ENTRIES).contains(&off)
-            || TOPOLOGY.iter().any(|t| t.0 == off);
-        if !read_only {
-            self.regs.set(off, val);
-        }
+        self.store(off, val);
     }
 
     fn peek(&self, off: u32) -> u32 {
         match off {
             NV_PMC_BOOT_0 => GM20B_BOOT_0,
+            // The ACR binary has run to completion as soon as it starts.
+            PMU_CPUCTL => {
+                let v = self.regs.get(off);
+                if v & FALCON_CPUCTL_START != 0 { (v & !FALCON_CPUCTL_START) | FALCON_CPUCTL_HALTED } else { v }
+            }
             GPCPLL_CFG => {
                 let v = self.regs.get(off) & !GPCPLL_CFG_LOCK;
                 if v & GPCPLL_CFG_ENABLE != 0 { v | GPCPLL_CFG_LOCK } else { v }
@@ -250,6 +345,7 @@ impl Mmio for Gpu {
                 if v & DVFS1_EN_DFS_CAL != 0 { v | DVFS1_DFS_CAL_DONE } else { v }
             }
             FIFO_PBDMA_MAP0 => 1,
+            PRI_RINGMASTER_COMMAND => self.regs.get(off) & !0x3f,
             FB_MMU_CTRL => (self.regs.get(off) & !MMU_CTRL_FIFO_MASK) | MMU_CTRL_FIFO_IDLE,
             FLUSH_FIRST..=FLUSH_LAST => self.regs.get(off) & !FLUSH_BUSY,
             DEVICE_INFO..=0x2_27fc => DEVICES.get(((off - DEVICE_INFO) / 4) as usize).copied().unwrap_or(0),
@@ -338,6 +434,25 @@ mod tests {
             (Some(3), (Some(1), Some(0), Some(7), Some(21))),
         ]);
         assert_eq!(g.peek(0x2_2434), 2);
+    }
+
+    #[test]
+    fn falcons_answer_the_driver() {
+        let mut g = Gpu::new();
+        // PMU: halts with mailbox 0 = 0 after being started.
+        g.regs.set(PMU_CPUCTL, FALCON_CPUCTL_START);
+        assert_eq!(g.peek(PMU_CPUCTL) & FALCON_CPUCTL_HALTED, FALCON_CPUCTL_HALTED);
+        // FECS: ready after start, then answers a size query and a bind.
+        let store = |g: &mut Gpu, off: u32, val: u32| g.store(off, val);
+        store(&mut g, FECS_MAILBOX_CLEAR, !0);
+        store(&mut g, FECS_CPUCTL_ALIAS, FALCON_CPUCTL_START);
+        assert_eq!(g.fecs_mailbox(0), 1);
+        store(&mut g, FECS_MAILBOX_CLEAR, !0);
+        store(&mut g, FECS_METHOD_PUSH, 0x10);
+        assert_eq!(g.fecs_mailbox(0), GOLDEN_IMAGE_SIZE);
+        store(&mut g, FECS_MAILBOX_CLEAR, 0x30);
+        store(&mut g, FECS_METHOD_PUSH, 0x03);
+        assert_eq!(g.fecs_mailbox(0) & 0x30, 0x10);
     }
 
     #[test]
