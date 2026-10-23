@@ -6,7 +6,8 @@
 //! the "time master" and advances the global clock per instruction so that
 //! busy-wait loops on TIMERUS / CNTPCT see time move smoothly.
 
-use crate::bus::Bus;
+use crate::bus::{AdspMem, Bus};
+use crate::cpu::a9::A9;
 use crate::cpu::a64::Core;
 use crate::cpu::arm7::Arm7;
 use crate::soc::evp;
@@ -35,6 +36,9 @@ pub struct Machine {
     pub bus: Bus,
     pub bpmp: Arm7,
     pub cores: Vec<Core>,
+    /// The audio DSP (Cortex-A9), running once the host releases it.
+    pub adsp: A9,
+    pub adsp_running: bool,
     pub slice: u64,
     pub bpmp_started: bool,
     /// Emulated time (µs) of the next display vertical blank (60 Hz).
@@ -56,6 +60,8 @@ impl Machine {
             bus,
             bpmp,
             cores: (0..4).map(Core::new).collect(),
+            adsp: A9::new(),
+            adsp_running: false,
             slice: 256,
             bpmp_started: false,
             next_vblank_us: VBLANK_PERIOD_US,
@@ -115,6 +121,12 @@ impl Machine {
             self.bpmp_started = true;
         }
         self.bpmp.halted = !self.bpmp_started || self.bus.sig.bpmp_in_reset || self.bus.sig.bpmp_halted;
+        if std::mem::take(&mut self.bus.sig.adsp_reset_released) {
+            let pc = self.bus.sig.adsp_reset_pc;
+            crate::info!("ADSP: Cortex-A9 starting at {:#x}", pc);
+            self.adsp.reset(pc);
+            self.adsp_running = true;
+        }
 
         // SEV / broadcast TLBI
         let sev = self.cores.iter_mut().any(|c| std::mem::take(&mut c.sev_request));
@@ -195,6 +207,11 @@ impl Machine {
             } else {
                 self.run_core(i, self.slice)
             };
+            ran_any |= n > 0;
+        }
+        if self.adsp_running && !self.adsp.halted {
+            self.adsp.irq_line = self.bus.dev.ape.adsp_irq_line();
+            let n = self.adsp.run(&mut AdspMem(&mut self.bus), self.slice);
             ran_any |= n > 0;
         }
         // Keep time moving at one slice per round even if the master stopped early.

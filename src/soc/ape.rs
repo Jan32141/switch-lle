@@ -56,7 +56,12 @@ const MBOX_RECV: u32 = 0x58;
 const MBOX_SEND: u32 = 0x5c;
 const MBOX_VALID: u32 = 1 << 31;
 const INT_MBOX_FULL0: usize = 32;
+const INT_MBOX_FULL1: usize = 33;
+const INT_MBOX_EMPTY0: usize = 36;
 const INT_MBOX_EMPTY1: usize = 37;
+/// AGIC CPU interfaces: the host is 0, the ADSP is 1 (target mask bits).
+const CPU_HOST: usize = 0;
+const CPU_ADSP: usize = 1;
 /// NVIDIA ADSP OS: OS mailbox id and its boot complete message.
 const ADSP_COM_MBOX_ID: u32 = 2;
 const ADSP_OS_BOOT_COMPLETE: u32 = 0;
@@ -102,11 +107,12 @@ const GICC_EOIR: u32 = 0x10;
 pub struct Ape {
     amisc: RegFile,
     dist: RegFile,
-    cpu: RegFile,
+    /// Banked CPU interface registers (host, ADSP).
+    cpu: [RegFile; 2],
     enabled: [bool; NUM_IRQS],
     /// Edge interrupts latched pending.
     pending: [bool; NUM_IRQS],
-    active: [bool; NUM_IRQS],
+    active: [[bool; NUM_IRQS]; 2],
     targets: [u8; NUM_IRQS],
     /// DSP messages waiting for the host to take the previous one.
     outbox: VecDeque<u32>,
@@ -117,6 +123,8 @@ pub struct Ape {
     handles: u32,
     instances: u32,
     pub booted: bool,
+    /// Run the real ADSP firmware (true) instead of the HLE stand-in.
+    pub lle: bool,
 }
 
 impl Default for Ape {
@@ -124,10 +132,10 @@ impl Default for Ape {
         Ape {
             amisc: RegFile::default(),
             dist: RegFile::default(),
-            cpu: RegFile::default(),
+            cpu: Default::default(),
             enabled: [false; NUM_IRQS],
             pending: [false; NUM_IRQS],
-            active: [false; NUM_IRQS],
+            active: [[false; NUM_IRQS]; 2],
             targets: [0; NUM_IRQS],
             outbox: VecDeque::new(),
             audio_cmd: Vec::new(),
@@ -135,12 +143,18 @@ impl Default for Ape {
             handles: 0,
             instances: 0,
             booted: false,
+            lle: true,
         }
     }
 }
 
 impl Ape {
-    /// The host released the ADSP from reset: its OS reports booted.
+    /// The ADSP reset handler address the host programmed into AMC_EVP.
+    pub fn reset_addr(&self) -> u32 {
+        self.amisc.get(0x3720)
+    }
+
+    /// The host released the ADSP from reset: its OS reports booted (HLE).
     pub fn adsp_released(&mut self, ctx: &mut Ctx) {
         if !self.booted {
             self.booted = true;
@@ -250,24 +264,50 @@ impl Ape {
     }
 
     fn is_pending(&self, id: usize) -> bool {
-        self.pending[id] || (id == INT_MBOX_FULL0 && self.amisc.get(MBOX_RECV) & MBOX_VALID != 0)
+        self.pending[id]
+            || (id == INT_MBOX_FULL0 && self.amisc.get(MBOX_RECV) & MBOX_VALID != 0)
+            || (id == INT_MBOX_FULL1 && self.amisc.get(MBOX_SEND) & MBOX_VALID != 0)
     }
 
-    /// Highest priority (lowest numbered) interrupt for the host.
-    fn host_pending(&self) -> Option<usize> {
-        if self.dist.get(GICD_CTLR) & 1 == 0 || self.cpu.get(GICC_CTLR) & 1 == 0 {
+    /// Whether SPI `id` goes to CPU interface `cpu` (an unset target mask
+    /// means the host).
+    fn routed_to(&self, id: usize, cpu: usize) -> bool {
+        match self.targets[id] {
+            0 => cpu == CPU_HOST,
+            t => t >> cpu & 1 != 0,
+        }
+    }
+
+    /// Highest priority (lowest numbered) interrupt for a CPU interface.
+    fn pending_for(&self, cpu: usize) -> Option<usize> {
+        if self.dist.get(GICD_CTLR) & 1 == 0 || self.cpu[cpu].get(GICC_CTLR) & 1 == 0 {
             return None;
         }
-        (0..NUM_IRQS)
-            .find(|&id| self.enabled[id] && !self.active[id] && self.is_pending(id))
+        (0..NUM_IRQS).find(|&id| {
+            self.enabled[id] && !self.active[cpu][id] && self.routed_to(id, cpu) && self.is_pending(id)
+        })
     }
 
     pub fn host_irq_line(&self) -> bool {
-        self.host_pending().is_some()
+        self.pending_for(CPU_HOST).is_some()
+    }
+
+    /// The ADSP's IRQ input.
+    pub fn adsp_irq_line(&self) -> bool {
+        self.pending_for(CPU_ADSP).is_some()
     }
 
     fn amisc_write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
+        let was = self.amisc.get(off);
         self.amisc.set(off, val);
+        if self.lle {
+            // Hardware mailboxes: taking a message (valid -> empty) raises
+            // that mailbox's EMPTY interrupt.
+            if (off == MBOX_RECV || off == MBOX_SEND) && was & MBOX_VALID != 0 && val & MBOX_VALID == 0 {
+                self.pending[if off == MBOX_RECV { INT_MBOX_EMPTY0 } else { INT_MBOX_EMPTY1 }] = true;
+            }
+            return;
+        }
         if off == MBOX_SEND && val & MBOX_VALID != 0 {
             // The DSP takes the message at once.
             crate::info!("ADSP: host message {:#x} (mailbox {}, data {:#x})", val, val >> 20 & 0x3ff, val & 0xfffff);
@@ -332,28 +372,28 @@ impl Ape {
         }
     }
 
-    fn cpu_read(&mut self, off: u32) -> u32 {
+    fn cpu_read(&mut self, cpu: usize, off: u32) -> u32 {
         match off {
-            GICC_IAR => match self.host_pending() {
+            GICC_IAR => match self.pending_for(cpu) {
                 Some(id) => {
-                    self.active[id] = true;
+                    self.active[cpu][id] = true;
                     self.pending[id] = false;
                     id as u32
                 }
                 None => SPURIOUS,
             },
-            _ => self.cpu.get(off),
+            _ => self.cpu[cpu].get(off),
         }
     }
 
-    fn cpu_write(&mut self, off: u32, val: u32) {
+    fn cpu_write(&mut self, cpu: usize, off: u32, val: u32) {
         match off {
             GICC_EOIR => {
-                if let Some(a) = self.active.get_mut((val & 0x3ff) as usize) {
+                if let Some(a) = self.active[cpu].get_mut((val & 0x3ff) as usize) {
                     *a = false;
                 }
             }
-            _ => self.cpu.set(off, val),
+            _ => self.cpu[cpu].set(off, val),
         }
     }
 }
@@ -400,17 +440,26 @@ fn msgq_dequeue(ctx: &mut Ctx, q: u64) -> Option<Vec<u32>> {
 const AGIC_DIST_OFF: u32 = (AGIC_DIST_BASE - AMISC_BASE) as u32;
 const AGIC_CPU_OFF: u32 = (AGIC_CPU_BASE - AMISC_BASE) as u32;
 
+/// The AGIC CPU interface an access goes to.
+fn cpu_of(ctx: &Ctx) -> usize {
+    if ctx.cpu == crate::soc::REQ_ADSP {
+        CPU_ADSP
+    } else {
+        CPU_HOST
+    }
+}
+
 impl Mmio for Ape {
-    fn read(&mut self, off: u32, _ctx: &mut Ctx) -> u32 {
+    fn read(&mut self, off: u32, ctx: &mut Ctx) -> u32 {
         if (AGIC_CPU_OFF..AGIC_CPU_OFF + 0x1000).contains(&off) {
-            return self.cpu_read(off - AGIC_CPU_OFF);
+            return self.cpu_read(cpu_of(ctx), off - AGIC_CPU_OFF);
         }
         self.peek(off)
     }
 
     fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
         if (AGIC_CPU_OFF..AGIC_CPU_OFF + 0x1000).contains(&off) {
-            self.cpu_write(off - AGIC_CPU_OFF, val);
+            self.cpu_write(cpu_of(ctx), off - AGIC_CPU_OFF, val);
         } else if (AGIC_DIST_OFF..AGIC_CPU_OFF).contains(&off) {
             self.dist_write(off - AGIC_DIST_OFF, val);
         } else {
@@ -421,7 +470,7 @@ impl Mmio for Ape {
     fn peek(&self, off: u32) -> u32 {
         if (AGIC_CPU_OFF..AGIC_CPU_OFF + 0x1000).contains(&off) {
             let o = off - AGIC_CPU_OFF;
-            return if o == GICC_IAR { self.host_pending().map_or(SPURIOUS, |id| id as u32) } else { self.cpu.get(o) };
+            return if o == GICC_IAR { self.pending_for(CPU_HOST).map_or(SPURIOUS, |id| id as u32) } else { self.cpu[CPU_HOST].get(o) };
         }
         if (AGIC_DIST_OFF..AGIC_CPU_OFF).contains(&off) {
             return self.dist_read(off - AGIC_DIST_OFF);
@@ -449,13 +498,13 @@ mod tests {
         let clock = Clock { ticks: 0, ticks_per_us: 1 };
         let mut sig = Signals::default();
         let mut ctx = Ctx { mem: &mut mem, clock: &clock, sig: &mut sig, cpu: 3, iommu: None };
-        let mut a = Ape::default();
+        let mut a = Ape { lle: false, ..Default::default() };
         let d = |a: &mut Ape, off: u32, v: u32| a.dist_write(off, v);
         // What audio enables: 32 and 37.
         d(&mut a, GICD_ISENABLER + 4, 1 << 5);
         d(&mut a, GICD_ISENABLER + 4, 1);
         d(&mut a, GICD_CTLR, 3);
-        a.cpu_write(GICC_CTLR, 0x1f);
+        a.cpu_write(CPU_HOST, GICC_CTLR, 0x1f);
         assert!(!a.host_irq_line());
         // A static app descriptor: its name and fields at +0x28.
         let desc = APP_TABLE;
@@ -474,10 +523,10 @@ mod tests {
         assert_eq!(msgq_dequeue(&mut ctx, APP_TO_HOST_QUEUE).unwrap()[0x2c], 0);
         assert_eq!(msgq_dequeue(&mut ctx, APP_TO_HOST_QUEUE), None);
         assert!(a.host_irq_line());
-        assert_eq!(a.cpu_read(GICC_IAR), 32);
+        assert_eq!(a.cpu_read(CPU_HOST, GICC_IAR), 32);
         assert_eq!(a.amisc.get(MBOX_RECV), 0x8020_0000);
         a.amisc_write(MBOX_RECV, 0, &mut ctx);
-        a.cpu_write(GICC_EOIR, 32);
+        a.cpu_write(CPU_HOST, GICC_EOIR, 32);
         assert!(!a.host_irq_line());
 
         let send = |a: &mut Ape, ctx: &mut Ctx, w: u32| a.amisc_write(MBOX_SEND, MBOX_VALID | 70 << 20 | w, ctx);
@@ -491,7 +540,7 @@ mod tests {
             send(&mut a, &mut ctx, w);
         }
         assert_eq!(a.amisc.get(MBOX_SEND), 0);
-        assert_eq!(a.cpu_read(GICC_IAR), 32);
+        assert_eq!(a.cpu_read(CPU_HOST, GICC_IAR), 32);
         assert_eq!(a.amisc.get(MBOX_RECV), MBOX_VALID | 70 << 20 | 0xb);
         assert_eq!(result(&mut ctx), 0);
         // The next reply waits until the host has taken this one.

@@ -93,6 +93,10 @@ pub struct Signals {
     /// Pending IRQ lines for the BPMP coming out of the legacy ICTLR.
     pub bpmp_irq: bool,
     pub bpmp_fiq: bool,
+    /// The audio DSP (ADSP) was just released from reset by CAR; the
+    /// machine resets the Cortex-A9 at `adsp_reset_pc`.
+    pub adsp_reset_released: bool,
+    pub adsp_reset_pc: u32,
 }
 
 /// RAM-backed physical memory regions (everything that is not MMIO).
@@ -218,6 +222,8 @@ impl Ctx<'_> {
 
 pub const REQ_BPMP: usize = 4;
 pub const REQ_DMA: usize = 5;
+/// The audio DSP (Cortex-A9 in the APE).
+pub const REQ_ADSP: usize = 6;
 
 /// Word-oriented MMIO device. Sub-word accesses are synthesised by the bus
 /// (reads extract, writes merge with `peek`).

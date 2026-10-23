@@ -481,9 +481,19 @@ impl Bus {
             self.dev.update_i2c_irq(addr);
             // CAR RST_DEV_Y_CLR bit 7 releases the audio DSP.
             if addr == CAR_BASE + 0x2ac && val & 0x80 != 0 {
-                let iommu = self.dev.mc.smmu_client_pd(mc::MC_SMMU_APE_ASID);
-                let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu, iommu };
-                self.dev.ape.adsp_released(&mut ctx);
+                if self.dev.ape.lle {
+                    // Boot the real ADSP firmware: the machine resets the
+                    // Cortex-A9 at the handler the host wrote to AMC_EVP.
+                    if !self.dev.ape.booted {
+                        self.dev.ape.booted = true;
+                        self.sig.adsp_reset_released = true;
+                        self.sig.adsp_reset_pc = self.dev.ape.reset_addr();
+                    }
+                } else {
+                    let iommu = self.dev.mc.smmu_client_pd(mc::MC_SMMU_APE_ASID);
+                    let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu, iommu };
+                    self.dev.ape.adsp_released(&mut ctx);
+                }
             }
             if (ape::AMISC_BASE..ape::AGIC_END).contains(&addr) || addr == CAR_BASE + 0x2ac {
                 self.dev.gic.set_spi(ape::HOST_IRQ, self.dev.ape.host_irq_line());
@@ -545,5 +555,67 @@ impl Bus {
     /// Pages of MMIO/unmapped space that were touched without a model.
     pub fn unmapped_report(&self) -> &BTreeMap<u64, u64> {
         &self.unmapped
+    }
+
+    // ---- ADSP (Cortex-A9) memory view ----
+
+    /// Translate an ADSP intermediate-physical address through the APE
+    /// SMMU. The ADSP sees DRAM at 0x80000000+; APE MMIO is not translated.
+    fn adsp_translate(&self, ipa: u32) -> Option<u64> {
+        let pd = self.dev.mc.smmu_client_pd(mc::MC_SMMU_APE_ASID)?;
+        mc::smmu_translate(&self.mem, pd[0], ipa as u64)
+    }
+
+    /// A read issued by the ADSP core (post its own ARM MMU).
+    pub fn adsp_read(&mut self, ipa: u32, size: u32) -> u32 {
+        if (ape::AMISC_BASE as u32..ape::AGIC_END as u32).contains(&ipa) {
+            let off = ipa - ape::AMISC_BASE as u32;
+            let iommu = None;
+            let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu: REQ_ADSP, iommu };
+            return self.dev.ape.read(off, &mut ctx);
+        }
+        match self.adsp_translate(ipa) {
+            Some(pa) => self.read(pa, size as usize, REQ_ADSP) as u32,
+            None => {
+                self.note_adsp_unmapped(ipa);
+                0
+            }
+        }
+    }
+
+    /// A write issued by the ADSP core.
+    pub fn adsp_write(&mut self, ipa: u32, size: u32, val: u32) {
+        if (ape::AMISC_BASE as u32..ape::AGIC_END as u32).contains(&ipa) {
+            let off = ipa - ape::AMISC_BASE as u32;
+            let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu: REQ_ADSP, iommu: None };
+            self.dev.ape.write(off, val, &mut ctx);
+            self.dev.gic.set_spi(ape::HOST_IRQ, self.dev.ape.host_irq_line());
+            return;
+        }
+        match self.adsp_translate(ipa) {
+            Some(pa) => self.write(pa, size as usize, val as u64, REQ_ADSP),
+            None => self.note_adsp_unmapped(ipa),
+        }
+    }
+
+    fn note_adsp_unmapped(&mut self, ipa: u32) {
+        let page = ipa as u64 & !0xfff;
+        let n = self.unmapped.entry(page).or_insert(0);
+        if *n == 0 {
+            crate::warn!("ADSP: access to unmapped IPA {:#x}", ipa);
+        }
+        *n += 1;
+    }
+}
+
+/// The ADSP core's memory, implementing `cpu::a9::A9Mem` over the bus.
+pub struct AdspMem<'a>(pub &'a mut Bus);
+
+impl crate::cpu::a9::A9Mem for AdspMem<'_> {
+    fn read(&mut self, addr: u32, size: u32) -> u32 {
+        self.0.adsp_read(addr, size)
+    }
+    fn write(&mut self, addr: u32, size: u32, val: u32) {
+        self.0.adsp_write(addr, size, val);
     }
 }

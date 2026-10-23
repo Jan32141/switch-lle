@@ -431,9 +431,6 @@ impl A9 {
         self.itstate() & 0xf != 0
     }
 
-    fn last_in_it_block(&self) -> bool {
-        self.itstate() & 0xf == 0x8
-    }
 
     fn it_condition_passed(&self) -> bool {
         let it = self.itstate();
@@ -586,10 +583,6 @@ impl A9 {
         }
     }
 
-    /// BranchWritePC: stays in the current instruction set.
-    fn branch_write_pc(&mut self, v: u32) {
-        self.r[15] = if self.thumb() { v & !1 } else { v & !3 };
-    }
 
     /// LoadWritePC and, in ARM state, ALUWritePC: interworking.
     fn load_write_pc(&mut self, v: u32) {
