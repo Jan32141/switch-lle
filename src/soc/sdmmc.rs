@@ -698,6 +698,16 @@ pub struct Sdmmc {
     pio_read_pos: usize,
     /// Pending PIO write: (part, addr, buffer, filled).
     pio_write: Option<(usize, u64, Vec<u8>, usize)>,
+    /// Clock tick at which the DMA transfer in flight completes.
+    xfer_done_at: Option<u64>,
+}
+
+/// Time a DMA transfer takes on the card, in microseconds: a command
+/// overhead plus the bytes at the card's bus speed (eMMC HS400-ish reads,
+/// flash programming for writes).
+fn transfer_us(bytes: usize, write: bool) -> u64 {
+    let (base, mb_per_s) = if write { (500, 50) } else { (100, 200) };
+    base + bytes as u64 / mb_per_s
 }
 
 impl Sdmmc {
@@ -711,6 +721,7 @@ impl Sdmmc {
             pio_read: Vec::new(),
             pio_read_pos: 0,
             pio_write: None,
+            xfer_done_at: None,
         };
         s.reset_regs();
         s
@@ -761,6 +772,9 @@ impl Sdmmc {
         }
         if self.pio_write.is_some() {
             v |= (1 << 10) | (1 << 8); // buffer write enable, write active
+        }
+        if self.xfer_done_at.is_some() {
+            v |= 1 << 1; // DAT line busy
         }
         v
     }
@@ -853,6 +867,7 @@ impl Sdmmc {
                 if dma {
                     self.dma_to_memory(ctx, &buf);
                     self.finish_data(ctx, tm);
+                    self.delay_completion(ctx, buf.len(), false);
                 } else {
                     self.pio_read = buf;
                     self.pio_read_pos = 0;
@@ -868,6 +883,7 @@ impl Sdmmc {
                         }
                     }
                     self.finish_data(ctx, tm);
+                    self.delay_completion(ctx, len, true);
                 } else {
                     self.pio_write = Some((part, addr, vec![0; len], 0));
                     self.norm_int |= INT_BUF_WRITE_READY;
@@ -887,6 +903,31 @@ impl Sdmmc {
             let st = self.card.as_ref().map(|c| c.status()).unwrap_or(0);
             self.w32(RESPONSE + 12, st);
         }
+    }
+
+    /// Hold back the transfer-complete interrupt of a DMA transfer for as
+    /// long as the card would take.
+    fn delay_completion(&mut self, ctx: &mut Ctx, bytes: usize, write: bool) {
+        self.norm_int &= !INT_XFER_COMPLETE;
+        self.xfer_done_at = Some(ctx.clock.ticks + transfer_us(bytes, write) * ctx.clock.ticks_per_us);
+    }
+
+    /// Raise the transfer-complete interrupt once its time has come.
+    /// Returns whether it was raised.
+    pub fn tick(&mut self, now: u64) -> bool {
+        match self.xfer_done_at {
+            Some(t) if now >= t => {
+                self.xfer_done_at = None;
+                self.norm_int |= INT_XFER_COMPLETE;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Clock tick of the next transfer completion, if one is in flight.
+    pub fn next_event(&self) -> Option<u64> {
+        self.xfer_done_at
     }
 
     /// Host Control 1 bits 4:3 select the DMA engine: 0 SDMA, 2 ADMA2 (32-bit), 3 ADMA2 64-bit.
@@ -1129,6 +1170,7 @@ impl Sdmmc {
     }
 
     fn read_bytes(&mut self, off: u32, len: usize, ctx: &mut Ctx) -> u32 {
+        self.tick(ctx.clock.ticks);
         if off == BUFFER_DATA_PORT {
             return self.pio_read_word(ctx);
         }

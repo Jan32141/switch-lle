@@ -139,6 +139,11 @@ impl Machine {
     }
 
     fn update_interrupts(&mut self) {
+        for i in 0..self.bus.dev.sdmmc.len() {
+            if self.bus.dev.sdmmc[i].tick(self.bus.clock.ticks) {
+                self.bus.dev.update_sdmmc_irq(i);
+            }
+        }
         let now = self.bus.clock.us();
         if now >= self.next_vblank_us {
             self.next_vblank_us = now + VBLANK_PERIOD_US;
@@ -245,10 +250,13 @@ impl Machine {
         }
         let deadline =
             self.cores.iter().filter(|c| !c.halted && !c.stopped).filter_map(|c| c.next_timer_deadline()).min();
-        match deadline {
-            Some(d) => {
-                let wait = self.bus.clock.ticks_until_cnt(d).max(1);
-                self.bus.clock.ticks += wait;
+        let timer = deadline.map(|d| self.bus.clock.ticks_until_cnt(d));
+        // A storage transfer finishing also wakes things up.
+        let storage = self.bus.dev.sdmmc.iter().filter_map(|s| s.next_event()).min();
+        let storage = storage.map(|t| t.saturating_sub(self.bus.clock.ticks));
+        match [timer, storage].into_iter().flatten().min() {
+            Some(wait) => {
+                self.bus.clock.ticks += wait.max(1);
                 true
             }
             None => false,

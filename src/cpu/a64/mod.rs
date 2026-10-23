@@ -708,9 +708,10 @@ impl Core {
             if !self.tracepoints.is_empty() && self.tracepoints.contains(&self.pc) {
                 let regs: Vec<String> = (0..31).map(|i| format!("x{}={:#x}", i, self.x[i])).collect();
                 crate::info!(
-                    "tracepoint core{} (instr {}) EL{} asid {:#x} pc {:#x} sp {:#x} {}",
+                    "tracepoint core{} (instr {}, {} us) EL{} asid {:#x} pc {:#x} sp {:#x} {}",
                     self.id,
                     self.instructions,
+                    bus.clock.us(),
                     self.el,
                     self.ttbr0[1] >> 48,
                     self.pc,
