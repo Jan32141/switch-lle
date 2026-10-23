@@ -1311,9 +1311,12 @@ impl Core {
         let opcode = bits(i, 15, 11);
         let rn = bits(i, 9, 5);
         let rd = bits(i, 4, 0);
+        if opcode >= 0b11000 {
+            return self.scalar_fp_three_same(i);
+        }
         let a = self.velem(rn, 0, 8);
         let b = self.velem(rm, 0, 8);
-        if size != 3 && opcode < 0b11000 {
+        if size != 3 {
             return Err(self.undefined());
         }
         let r = match (u, opcode) {
@@ -1378,6 +1381,46 @@ impl Core {
             _ => return Err(self.undefined()),
         };
         self.set_vscalar(rd, 8, r as u128);
+        Ok(())
+    }
+
+    /// Scalar FP three-same: FABD, FMULX, FCMEQ/GE/GT, FACGE/GT, FRECPS,
+    /// FRSQRTS on S or D registers.
+    fn scalar_fp_three_same(&mut self, i: u32) -> Exec {
+        let u = bit(i, 29);
+        let a_bit = bit(i, 23);
+        let sz = bit(i, 22);
+        let opcode = bits(i, 15, 11);
+        let (rm, rn, rd) = (bits(i, 20, 16), bits(i, 9, 5), bits(i, 4, 0));
+        let eb = if sz { 8 } else { 4 };
+        let to = |v: u64| if sz { f64::from_bits(v) } else { f32::from_bits(v as u32) as f64 };
+        let (a, b) = (to(self.velem(rn, 0, eb)), to(self.velem(rm, 0, eb)));
+        let mask = if sz { u64::MAX } else { u32::MAX as u64 };
+        let cmp = |c: bool| if c { mask } else { 0 };
+        let r = match (u, a_bit, opcode) {
+            (true, true, 0b11010) => Some((a - b).abs()),
+            (false, false, 0b11011) if a.is_infinite() && b == 0.0 || a == 0.0 && b.is_infinite() => {
+                // FMULX: 0 * inf is 2 with the product's sign.
+                Some(if a.is_sign_negative() != b.is_sign_negative() { -2.0 } else { 2.0 })
+            }
+            (false, false, 0b11011) => Some(a * b),
+            (false, false, 0b11111) => Some(2.0 - a * b),
+            (false, true, 0b11111) => Some((3.0 - a * b) / 2.0),
+            _ => None,
+        };
+        let r = match r {
+            Some(f) if sz => f.to_bits(),
+            Some(f) => (f as f32).to_bits() as u64,
+            None => match (u, a_bit, opcode) {
+                (false, false, 0b11100) => cmp(a == b),
+                (true, false, 0b11100) => cmp(a >= b),
+                (true, true, 0b11100) => cmp(a > b),
+                (true, false, 0b11101) => cmp(a.abs() >= b.abs()),
+                (true, true, 0b11101) => cmp(a.abs() > b.abs()),
+                _ => return Err(self.undefined()),
+            },
+        };
+        self.set_vscalar(rd, eb, r as u128);
         Ok(())
     }
 
@@ -2052,5 +2095,21 @@ mod tests {
         assert_eq!(f16_to_f32(0x3c00), 1.0);
         assert_eq!(f32_to_f16(1.0), 0x3c00);
         assert_eq!(f32_to_f16(-2.5), 0xc100);
+    }
+
+    #[test]
+    fn scalar_fp_three_same() {
+        let mut c = Core::new(0);
+        let s = |v: f32| v.to_bits() as u128;
+        c.vreg[4] = s(1.5);
+        c.vreg[5] = s(4.0) | 0xffff_0000_0000_0000;
+        // fabd s4, s4, s5 (hid's controller filtering)
+        c.exec_simd_fp(0x7ea5d484).unwrap();
+        assert_eq!(c.vreg[4], s(2.5));
+        // fcmgt s0, s4, s5: 2.5 > 4.0 is false; facge s0, s5, s4 is true.
+        c.exec_simd_fp(0x7ea5e480).unwrap();
+        assert_eq!(c.vreg[0], 0);
+        c.exec_simd_fp(0x7e24eca0).unwrap();
+        assert_eq!(c.vreg[0], 0xffff_ffff);
     }
 }
