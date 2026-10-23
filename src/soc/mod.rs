@@ -24,6 +24,7 @@ pub mod kfuse;
 pub mod map;
 pub mod max77620_rtc;
 pub mod mc;
+pub mod pcie;
 pub mod pmc;
 pub mod sdmmc;
 pub mod se;
