@@ -35,20 +35,12 @@ impl Vfp {
 }
 
 impl A9 {
-    fn vfp_enabled(&mut self) -> bool {
+    pub(super) fn vfp_enabled(&mut self) -> bool {
         if self.cpacr >> 20 & 0xf == 0 {
             return false;
         }
         self.vfp.fpexc |= 1 << 30;
         true
-    }
-
-    fn report_simd(&mut self, op: u32, what: &str) {
-        let first = *self.reported.get(&op).unwrap_or(&0) == 0;
-        *self.reported.entry(op).or_insert(0) += 1;
-        if first {
-            crate::warn!("ADSP: unimplemented {} {:#010x} at {:#x}", what, op, self.cur_pc);
-        }
     }
 
     fn fp_ctl(&self) -> fp::Ctl {
@@ -463,195 +455,10 @@ impl A9 {
         }
     }
 
-    // ---- NEON ----
-
-    /// NEON data processing (ARM 0xf2.., Thumb 0xef../0xff..).
-    pub(super) fn neon_dp(&mut self, op: u32) {
-        if !self.vfp_enabled() {
-            return self.undefined(op);
-        }
-        let q = op & (1 << 6) != 0;
-        let regs = if q { 2 } else { 1 };
-        let (d, n, m) = (
-            ((op >> 22 & 1) << 4 | (op >> 12 & 0xf)) as usize,
-            ((op >> 7 & 1) << 4 | (op >> 16 & 0xf)) as usize,
-            ((op >> 5 & 1) << 4 | (op & 0xf)) as usize,
-        );
-        let u = op & (1 << 24) != 0;
-        let a = op >> 8 & 0xf;
-        let b4 = op & (1 << 4) != 0;
-        let size = op >> 20 & 3;
-        if q && (d | n | m) & 1 != 0 {
-            // Q registers must use even D indices.
-            return self.undefined(op);
-        }
-
-        // One register and modified immediate (bit 23 set, low fields zero).
-        if op & 0x0fb8_0090 == 0x0f80_0010 {
-            return self.neon_imm(op, d, q);
-        }
-
-        // Three registers of the same length.
-        match (a, b4) {
-            (0x1, true) => {
-                // Bitwise: VAND/VBIC/VORR/VORN/VEOR/VBSL/VBIT/VBIF.
-                for i in 0..regs {
-                    let (x, y) = (self.vfp.d[n + i], self.vfp.d[m + i]);
-                    let dd = self.vfp.d[d + i];
-                    self.vfp.d[d + i] = match (u, size) {
-                        (false, 0) => x & y,
-                        (false, 1) => x & !y,
-                        (false, 2) => x | y,
-                        (false, 3) => x | !y,
-                        (true, 0) => x ^ y,
-                        (true, 1) => (dd & y) | (x & !y), // VBSL (d holds select mask)
-                        (true, 2) => dd ^ ((dd ^ x) & y), // VBIT
-                        _ => dd ^ ((dd ^ x) & !y),         // VBIF
-                    };
-                }
-            }
-            (0x8, false) => {
-                // VADD / VSUB (integer).
-                for i in 0..regs {
-                    let (x, y) = (self.vfp.d[n + i], self.vfp.d[m + i]);
-                    self.vfp.d[d + i] = if u { lane_sub(x, y, size) } else { lane_add(x, y, size) };
-                }
-            }
-            (0x8, true) => {
-                // VTST / VCEQ.
-                for i in 0..regs {
-                    let (x, y) = (self.vfp.d[n + i], self.vfp.d[m + i]);
-                    self.vfp.d[d + i] = if u { lane_ceq(x, y, size) } else { lane_tst(x, y, size) };
-                }
-            }
-            (0x9, true) => {
-                // VMUL (integer, poly not modelled).
-                for i in 0..regs {
-                    let (x, y) = (self.vfp.d[n + i], self.vfp.d[m + i]);
-                    self.vfp.d[d + i] = lane_mul(x, y, size);
-                }
-            }
-            (0xd, false) if !u => {
-                // VADD/VSUB.f32 (bit21 selects sub).
-                let sub = op & (1 << 21) != 0;
-                for i in 0..regs {
-                    let (x, y) = (self.vfp.d[n + i], self.vfp.d[m + i]);
-                    self.vfp.d[d + i] = lane_fop(x, y, |a, b| if sub { a - b } else { a + b });
-                }
-            }
-            (0xd, true) if !u => {
-                // VMUL.f32.
-                for i in 0..regs {
-                    let (x, y) = (self.vfp.d[n + i], self.vfp.d[m + i]);
-                    self.vfp.d[d + i] = lane_fop(x, y, |a, b| a * b);
-                }
-            }
-            _ => self.report_simd(op, "NEON data op"),
-        }
-    }
-
-    fn neon_imm(&mut self, op: u32, d: usize, q: bool) {
-        let cmode = op >> 8 & 0xf;
-        let opbit = op >> 5 & 1;
-        let imm8 = (op >> 24 & 1) << 7 | (op >> 16 & 0x70) | (op & 0xf);
-        let imm = adv_simd_expand_imm(cmode, opbit, imm8);
-        let regs = if q { 2 } else { 1 };
-        for i in 0..regs {
-            let cur = self.vfp.d[d + i];
-            self.vfp.d[d + i] = match (cmode, opbit) {
-                (c, 1) if c & 1 != 0 && c < 0xc => cur & imm, // VBIC imm
-                (c, 0) if c & 1 != 0 && c < 0xc => cur | imm, // VORR imm
-                (c, 1) if c < 0xe => !imm,                     // VMVN imm
-                _ => imm,                                      // VMOV imm
-            };
-        }
-    }
-
-    /// NEON load/store. The contiguous VLD1/VST1 "multiple single element"
-    /// forms are modelled; other structure forms fall back to a plain copy
-    /// of the register count, which is correct for the 1-register cases.
-    pub(super) fn neon_ldst(&mut self, mem: &mut impl A9Mem, op: u32) {
-        if !self.vfp_enabled() {
-            return self.undefined(op);
-        }
-        let rn = (op >> 16 & 0xf) as usize;
-        let rm = (op & 0xf) as usize;
-        let d = ((op >> 22 & 1) << 4 | (op >> 12 & 0xf)) as usize;
-        let load = op & (1 << 21) != 0;
-        let type_ = op >> 8 & 0xf;
-        let regs = match type_ {
-            0x7 => 1,
-            0xa => 2,
-            0x6 => 3,
-            0x2 => 4,
-            _ => {
-                self.report_simd(op, "NEON structured ld/st");
-                1
-            }
-        };
-        let mut addr = self.r[rn];
-        let bytes = (regs * 8) as u32;
-        for i in 0..regs {
-            if load {
-                let Ok(lo) = self.read_mem(mem, addr, 4) else { return };
-                let Ok(hi) = self.read_mem(mem, addr.wrapping_add(4), 4) else { return };
-                self.vfp.d[(d + i) & 31] = lo as u64 | (hi as u64) << 32;
-            } else {
-                let v = self.vfp.d[(d + i) & 31];
-                if self.write_mem(mem, addr, 4, v as u32).is_err() {
-                    return;
-                }
-                let _ = self.write_mem(mem, addr.wrapping_add(4), 4, (v >> 32) as u32);
-            }
-            addr = addr.wrapping_add(8);
-        }
-        // Writeback: Rm = 15 none, Rm = 13 advance by size, else by Rm.
-        if rm == 13 {
-            self.r[rn] = self.r[rn].wrapping_add(bytes);
-        } else if rm != 15 {
-            self.r[rn] = self.r[rn].wrapping_add(self.r[rm]);
-        }
-    }
-}
-
-// ---- lanewise NEON helpers ----
-
-/// Apply `f` to each `bits`-wide lane of two doublewords.
-fn lanewise(x: u64, y: u64, bits: u32, f: impl Fn(u64, u64) -> u64) -> u64 {
-    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
-    let mut out = 0u64;
-    let mut sh = 0;
-    while sh < 64 {
-        let r = f(x >> sh & mask, y >> sh & mask) & mask;
-        out |= r << sh;
-        sh += bits as u64;
-    }
-    out
-}
-
-fn lane_add(x: u64, y: u64, size: u32) -> u64 {
-    lanewise(x, y, 8 << size, |a, b| a.wrapping_add(b))
-}
-fn lane_sub(x: u64, y: u64, size: u32) -> u64 {
-    lanewise(x, y, 8 << size, |a, b| a.wrapping_sub(b))
-}
-fn lane_mul(x: u64, y: u64, size: u32) -> u64 {
-    lanewise(x, y, 8 << size, |a, b| a.wrapping_mul(b))
-}
-fn lane_ceq(x: u64, y: u64, size: u32) -> u64 {
-    // lanewise masks the result to the lane width, so return all-ones.
-    lanewise(x, y, 8 << size, |a, b| if a == b { u64::MAX } else { 0 })
-}
-fn lane_tst(x: u64, y: u64, size: u32) -> u64 {
-    let bits = 8 << size;
-    lanewise(x, y, bits, move |a, b| if a & b != 0 { u64::MAX } else { 0 })
-}
-fn lane_fop(x: u64, y: u64, f: impl Fn(f32, f32) -> f32) -> u64 {
-    lanewise(x, y, 32, move |a, b| f(f32::from_bits(a as u32), f32::from_bits(b as u32)).to_bits() as u64)
 }
 
 /// VFPExpandImm (VMOV immediate) for single or double precision.
-fn vfp_expand_imm(imm8: u32, dp: bool) -> u64 {
+pub(super) fn vfp_expand_imm(imm8: u32, dp: bool) -> u64 {
     let sign = (imm8 >> 7 & 1) as u64;
     let b6 = (imm8 >> 6 & 1) as u64;
     let exp_lo = (imm8 >> 4 & 3) as u64;
@@ -664,27 +471,5 @@ fn vfp_expand_imm(imm8: u32, dp: bool) -> u64 {
         // sign : NOT(b6) : Replicate(b6, 5) : imm8<5:4> : Zeros(19)
         let exp = (b6 ^ 1) << 7 | (if b6 == 1 { 0x1f } else { 0 }) << 2 | exp_lo;
         sign << 31 | exp << 23 | frac << 19
-    }
-}
-
-/// AdvSIMDExpandImm for one 64-bit doubleword.
-fn adv_simd_expand_imm(cmode: u32, op: u32, imm8: u32) -> u64 {
-    let b = imm8 as u64;
-    let rep32 = |v: u64| v << 32 | v;
-    match cmode {
-        0x0 | 0x1 => rep32(b),
-        0x2 | 0x3 => rep32(b << 8),
-        0x4 | 0x5 => rep32(b << 16),
-        0x6 | 0x7 => rep32(b << 24),
-        0x8 | 0x9 => rep32(b << 16 | b),
-        0xa | 0xb => rep32(b << 24 | b << 8),
-        0xc => rep32(b << 8 | 0xff),
-        0xd => rep32(b << 16 | 0xffff),
-        0xe if op == 0 => (0..8).fold(0u64, |a, i| a | b << (8 * i)),
-        0xf if op == 0 => {
-            let f = vfp_expand_imm(imm8, false);
-            f << 32 | f
-        }
-        _ => (0..8).fold(0u64, |a, i| a | if imm8 >> i & 1 != 0 { 0xffu64 << (8 * i) } else { 0 }),
     }
 }

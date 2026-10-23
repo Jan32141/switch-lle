@@ -147,6 +147,9 @@ def main():
                 if neon != ("--simd" in sys.argv):
                     continue
                 code = hw1.to_bytes(2, "little") + rng.getrandbits(16).to_bytes(2, "little") + b"\x00\xbf"
+        elif "--simd" in sys.argv:
+            top = rng.choice([0xf2, 0xf3, 0xf4])
+            code = (top << 24 | rng.getrandbits(24)).to_bytes(4, "little")
         else:
             code = (rng.getrandbits(28) | 0xe0000000).to_bytes(4, "little")
         regs = random_regs(rng)

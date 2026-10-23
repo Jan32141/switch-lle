@@ -13,6 +13,7 @@
 
 mod arm;
 mod fp;
+mod neon;
 mod thumb;
 mod vfp;
 
