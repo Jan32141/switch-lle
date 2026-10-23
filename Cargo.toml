@@ -12,6 +12,11 @@ path = "src/lib.rs"
 name = "switch-lle"
 path = "src/main.rs"
 
+# Runs the Cortex-A9 core on a flat RAM image (differential testing).
+[[bin]]
+name = "a9run"
+path = "src/bin/a9run.rs"
+
 [profile.release]
 opt-level = 3
 debug = 1

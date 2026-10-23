@@ -7,6 +7,7 @@
 //! skipped (the mixer's heavier NEON is not needed to boot the ADSP OS).
 //! FPSCR keeps the compare flags (for VMRS to APSR) and the enable bits.
 
+use super::fp;
 use super::*;
 
 #[derive(Clone)]
@@ -31,18 +32,6 @@ impl Vfp {
         let sh = 32 * (n & 1) as u64;
         self.d[n / 2] = (self.d[n / 2] & !(0xffff_ffffu64 << sh)) | ((v as u64) << sh);
     }
-    fn f32(&self, n: usize) -> f32 {
-        f32::from_bits(self.s(n))
-    }
-    fn set_f32(&mut self, n: usize, v: f32) {
-        self.set_s(n, v.to_bits());
-    }
-    fn f64(&self, n: usize) -> f64 {
-        f64::from_bits(self.d[n])
-    }
-    fn set_f64(&mut self, n: usize, v: f64) {
-        self.d[n] = v.to_bits();
-    }
 }
 
 impl A9 {
@@ -62,24 +51,53 @@ impl A9 {
         }
     }
 
-    /// VMSR/VMRS, VMOV between core and VFP registers, and VFP data ops.
+    fn fp_ctl(&self) -> fp::Ctl {
+        fp::Ctl::from_fpscr(self.vfp.fpscr)
+    }
+
+    /// A VFP register as raw bits (S registers in the low 32 bits).
+    fn fget(&self, dp: bool, i: usize) -> u64 {
+        if dp {
+            self.vfp.d[i]
+        } else {
+            self.vfp.s(i) as u64
+        }
+    }
+
+    fn fset(&mut self, dp: bool, i: usize, v: u64) {
+        if dp {
+            self.vfp.d[i] = v;
+        } else {
+            self.vfp.set_s(i, v as u32);
+        }
+    }
+
+    /// Register transfers (MRC/MCR and MRRC/MCRR forms) and VFP data
+    /// processing (CDP form) on CP10/11.
     pub(super) fn vfp_op(&mut self, op: u32) {
         if !self.vfp_enabled() {
             return self.undefined(op);
         }
-        if op >> 24 & 0xf == 0xe && op & 0x10 != 0 {
-            if op >> 21 & 7 == 7 && op & 0x0010_0000 == 0x0010_0000 && op & 0x000f_0000 != 0x000f_0000 {
-                // coarse: fall through to register transfer
+        match op >> 24 & 0xf {
+            0xc => self.vfp_double_transfer(op),
+            0xe if op & 0x10 != 0 => {
+                if op & 0x100 == 0 {
+                    match op >> 21 & 7 {
+                        0 => self.vfp_vmov_single(op),
+                        7 => self.vfp_sysreg(op),
+                        _ => self.undefined(op),
+                    }
+                } else if op & (1 << 20) != 0 {
+                    self.vfp_scalar_to_core(op);
+                } else if op & (1 << 23) == 0 {
+                    self.vfp_core_to_scalar(op);
+                } else {
+                    self.vfp_vdup(op);
+                }
             }
-            if op & 0x0f00_0010 == 0x0e00_0010 && (op >> 21 & 7 == 7) {
-                return self.vfp_sysreg(op);
-            }
-            return self.vfp_single_transfer(op);
+            0xe => self.vfp_data(op),
+            _ => self.undefined(op),
         }
-        if op >> 24 & 0xf == 0xc {
-            return self.vfp_double_transfer(op);
-        }
-        self.vfp_data(op);
     }
 
     fn vfp_sysreg(&mut self, op: u32) {
@@ -87,52 +105,111 @@ impl A9 {
         let reg = op >> 16 & 0xf;
         if op & (1 << 20) != 0 {
             let v = match reg {
-                0 => 0x4100_0000, // FPSID
+                0 => 0x4103_3094, // FPSID: Cortex-A9 VFPv3
                 1 => self.vfp.fpscr,
-                6 => 0x0001_0000, // MVFR1 (D registers present)
-                7 => 0x1011_1111, // MVFR0
+                6 => 0x0111_1111, // MVFR1
+                7 => 0x1011_0222, // MVFR0
                 8 => self.vfp.fpexc,
-                _ => 0,
+                _ => return self.undefined(op),
             };
-            if rt == 15 && reg == 1 {
+            if rt == 15 {
+                // VMRS APSR_nzcv, FPSCR
                 self.cpsr = (self.cpsr & 0x0fff_ffff) | (v & 0xf000_0000);
             } else {
                 self.r[rt] = v;
             }
         } else {
+            let v = self.r[rt];
             match reg {
-                1 => self.vfp.fpscr = self.r[rt],
-                8 => self.vfp.fpexc = self.r[rt],
-                _ => {}
+                1 => {
+                    if v >> 16 & 0x37 != 0 {
+                        crate::warn!("ADSP: VFP short vectors (FPSCR {:#x}) are not supported", v);
+                    }
+                    self.vfp.fpscr = v & 0xfff7_009f;
+                }
+                8 => self.vfp.fpexc = v & 0xe000_0000 | (self.vfp.fpexc & 0x1fff_ffff),
+                0 | 6 | 7 => {}
+                _ => self.undefined(op),
             }
         }
     }
 
-    fn vfp_single_transfer(&mut self, op: u32) {
+    /// VMOV between a core register and a single precision register.
+    fn vfp_vmov_single(&mut self, op: u32) {
         let rt = (op >> 12 & 0xf) as usize;
-        let to_core = op & (1 << 20) != 0;
-        if op & 0x100 == 0 {
-            // VMOV single <-> core (A1: op bits 6:5 = 00, cp 1010).
-            let n = ((op >> 16 & 0xf) << 1 | (op >> 7 & 1)) as usize;
-            if to_core {
-                self.r[rt] = self.vfp.s(n);
-            } else {
-                let v = self.r[rt];
-                self.vfp.set_s(n, v);
-            }
+        let n = ((op >> 16 & 0xf) << 1 | (op >> 7 & 1)) as usize;
+        if op & (1 << 20) != 0 {
+            self.r[rt] = self.vfp.s(n);
         } else {
-            // VMOV.32 Dn[x] <-> core.
-            let d = ((op >> 7 & 0x10) | (op >> 16 & 0xf)) as usize;
-            let x = (op >> 21 & 1) as u64;
-            if to_core {
-                self.r[rt] = (self.vfp.d[d] >> (32 * x)) as u32;
-            } else {
-                let v = self.r[rt] as u64;
-                self.vfp.d[d] = (self.vfp.d[d] & !(0xffff_ffffu64 << (32 * x))) | (v << (32 * x));
-            }
+            let v = self.r[rt];
+            self.vfp.set_s(n, v);
         }
     }
 
+    /// Element size and bit offset of a VMOV scalar (opc1:opc2).
+    fn scalar_lane(op: u32) -> Option<(u32, u32)> {
+        let opc1 = op >> 21 & 3;
+        let opc2 = op >> 5 & 3;
+        if opc1 & 2 != 0 {
+            Some((8, ((opc1 & 1) << 2 | opc2) * 8))
+        } else if opc2 & 1 != 0 {
+            Some((16, ((opc1 & 1) << 1 | opc2 >> 1) * 16))
+        } else if opc2 == 0 {
+            Some((32, (opc1 & 1) * 32))
+        } else {
+            None
+        }
+    }
+
+    /// VMOV.<size> Rt, Dn[x] (sign or zero extended).
+    fn vfp_scalar_to_core(&mut self, op: u32) {
+        let Some((size, shift)) = Self::scalar_lane(op) else { return self.undefined(op) };
+        let unsigned = op & (1 << 23) != 0;
+        if size == 32 && unsigned {
+            return self.undefined(op);
+        }
+        let n = ((op >> 3 & 0x10) | (op >> 16 & 0xf)) as usize;
+        let v = (self.vfp.d[n] >> shift) as u32;
+        let v = match (size, unsigned) {
+            (8, true) => v & 0xff,
+            (8, false) => v as i8 as i32 as u32,
+            (16, true) => v & 0xffff,
+            (16, false) => v as i16 as i32 as u32,
+            _ => v,
+        };
+        self.r[(op >> 12 & 0xf) as usize] = v;
+    }
+
+    /// VMOV.<size> Dd[x], Rt.
+    fn vfp_core_to_scalar(&mut self, op: u32) {
+        let Some((size, shift)) = Self::scalar_lane(op) else { return self.undefined(op) };
+        let d = ((op >> 3 & 0x10) | (op >> 16 & 0xf)) as usize;
+        let mask = ((1u64 << size) - 1) << shift;
+        let v = (self.r[(op >> 12 & 0xf) as usize] as u64) << shift & mask;
+        self.vfp.d[d] = (self.vfp.d[d] & !mask) | v;
+    }
+
+    /// VDUP (ARM core register): fill a D or Q register.
+    fn vfp_vdup(&mut self, op: u32) {
+        let q = op & (1 << 21) != 0;
+        let d = ((op >> 3 & 0x10) | (op >> 16 & 0xf)) as usize;
+        if q && d & 1 != 0 {
+            return self.undefined(op);
+        }
+        let v = self.r[(op >> 12 & 0xf) as usize] as u64;
+        let pattern = match (op >> 22 & 1, op >> 5 & 1) {
+            (0, 0) => (v & 0xffff_ffff) * 0x0000_0001_0000_0001,
+            (0, 1) => (v & 0xffff) * 0x0001_0001_0001_0001,
+            (1, 0) => (v & 0xff) * 0x0101_0101_0101_0101,
+            _ => return self.undefined(op),
+        };
+        self.vfp.d[d] = pattern;
+        if q {
+            self.vfp.d[d + 1] = pattern;
+        }
+    }
+
+    /// VMOV between two core registers and a D register or two S registers.
     fn vfp_double_transfer(&mut self, op: u32) {
         let rt = (op >> 12 & 0xf) as usize;
         let rt2 = (op >> 16 & 0xf) as usize;
@@ -147,6 +224,9 @@ impl A9 {
             }
         } else {
             let m = ((op & 0xf) << 1 | (op >> 5 & 1)) as usize;
+            if m == 31 {
+                return self.undefined(op);
+            }
             if to_core {
                 self.r[rt] = self.vfp.s(m);
                 self.r[rt2] = self.vfp.s(m + 1);
@@ -170,240 +250,216 @@ impl A9 {
         let w = op & (1 << 21) != 0;
         let load = op & (1 << 20) != 0;
         let imm = (op & 0xff) << 2;
-        if p && !w {
-            // VLDR / VSTR.
-            let base = if rn == 15 {
-                self.cur_pc.wrapping_add(if self.thumb() { 4 } else { 8 }) & !3
-            } else {
-                self.r[rn]
-            };
-            let addr = if u { base.wrapping_add(imm) } else { base.wrapping_sub(imm) };
-            if single {
-                let s = ((op >> 12 & 0xf) << 1 | (op >> 22 & 1)) as usize;
-                if load {
-                    if let Ok(v) = self.read_mem(mem, addr, 4) {
-                        self.vfp.set_s(s, v);
-                    }
-                } else {
-                    let v = self.vfp.s(s);
-                    let _ = self.write_mem(mem, addr, 4, v);
-                }
-            } else {
-                let d = ((op >> 22 & 1) << 4 | (op >> 12 & 0xf)) as usize;
-                self.vfp_mem_double(mem, addr, d, load);
-            }
-            return;
-        }
-        // VLDM / VSTM.
-        let count = op & 0xff;
-        let regs = if single { count } else { count / 2 };
-        let base = self.r[rn];
-        let bytes = count * 4;
-        let start = if u { base } else { base.wrapping_sub(bytes) };
-        let mut addr = start;
         let first = if single {
             ((op >> 12 & 0xf) << 1 | (op >> 22 & 1)) as usize
         } else {
             ((op >> 22 & 1) << 4 | (op >> 12 & 0xf)) as usize
         };
-        for i in 0..regs as usize {
+        if p && !w {
+            // VLDR / VSTR
+            let base = if rn == 15 { self.reg(15) & !3 } else { self.r[rn] };
+            let addr = if u { base.wrapping_add(imm) } else { base.wrapping_sub(imm) };
             if single {
-                let s = first + i;
                 if load {
                     if let Ok(v) = self.read_mem(mem, addr, 4) {
-                        self.vfp.set_s(s, v);
+                        self.vfp.set_s(first, v);
                     }
                 } else {
-                    let v = self.vfp.s(s);
+                    let v = self.vfp.s(first);
                     let _ = self.write_mem(mem, addr, 4, v);
+                }
+            } else {
+                self.vfp_mem_double(mem, addr, first, load);
+            }
+            return;
+        }
+        if p == u {
+            // P=1 U=1, or P=0 U=0 without writeback: not VLDM/VSTM.
+            return self.undefined(op);
+        }
+        // VLDM / VSTM (IA, or DB with writeback)
+        let words = op & 0xff;
+        let regs = if single { words } else { words / 2 } as usize;
+        if regs == 0 || first + regs > if single { 32 } else { 32 } {
+            return self.undefined(op);
+        }
+        let base = self.r[rn];
+        let start = if u { base } else { base.wrapping_sub(words * 4) };
+        let mut addr = start;
+        for i in 0..regs {
+            if single {
+                if load {
+                    let Ok(v) = self.read_mem(mem, addr, 4) else { return };
+                    self.vfp.set_s(first + i, v);
+                } else {
+                    let v = self.vfp.s(first + i);
+                    if self.write_mem(mem, addr, 4, v).is_err() {
+                        return;
+                    }
                 }
                 addr = addr.wrapping_add(4);
             } else {
-                self.vfp_mem_double(mem, addr, first + i, load);
+                if !self.vfp_mem_double(mem, addr, first + i, load) {
+                    return;
+                }
                 addr = addr.wrapping_add(8);
             }
         }
         if w {
-            self.r[rn] = if u { base.wrapping_add(bytes) } else { start };
+            self.r[rn] = if u { base.wrapping_add(words * 4) } else { start };
         }
     }
 
-    fn vfp_mem_double(&mut self, mem: &mut impl A9Mem, addr: u32, d: usize, load: bool) {
+    fn vfp_mem_double(&mut self, mem: &mut impl A9Mem, addr: u32, d: usize, load: bool) -> bool {
         if load {
-            let Ok(lo) = self.read_mem(mem, addr, 4) else { return };
-            let Ok(hi) = self.read_mem(mem, addr.wrapping_add(4), 4) else { return };
+            let Ok(lo) = self.read_mem(mem, addr, 4) else { return false };
+            let Ok(hi) = self.read_mem(mem, addr.wrapping_add(4), 4) else { return false };
             self.vfp.d[d] = lo as u64 | (hi as u64) << 32;
+            true
         } else {
             let v = self.vfp.d[d];
-            let _ = self.write_mem(mem, addr, 4, v as u32);
-            let _ = self.write_mem(mem, addr.wrapping_add(4), 4, (v >> 32) as u32);
+            self.write_mem(mem, addr, 4, v as u32).is_ok() && self.write_mem(mem, addr.wrapping_add(4), 4, (v >> 32) as u32).is_ok()
         }
     }
 
-    /// VFP data processing (coproc 10/11 CDP space).
+    /// VFP data processing.
     fn vfp_data(&mut self, op: u32) {
         let dp = op & (1 << 8) != 0;
-        let (d, n, m) = if dp {
-            (
-                ((op >> 22 & 1) << 4 | (op >> 12 & 0xf)) as usize,
-                ((op >> 7 & 1) << 4 | (op >> 16 & 0xf)) as usize,
-                ((op >> 5 & 1) << 4 | (op & 0xf)) as usize,
-            )
-        } else {
-            (
-                ((op >> 12 & 0xf) << 1 | (op >> 22 & 1)) as usize,
-                ((op >> 16 & 0xf) << 1 | (op >> 7 & 1)) as usize,
-                ((op & 0xf) << 1 | (op >> 5 & 1)) as usize,
-            )
-        };
-        if op >> 20 & 3 == 3 && op & 0x0080_0000 != 0 {
-            return self.vfp_other(op, dp, d, m);
-        }
-        let opc = (op >> 23 & 1) << 2 | (op >> 20 & 3);
-        let o4 = op & (1 << 6) != 0;
-        match (opc, o4) {
-            (0x0, false) => self.vfp_fma(dp, d, n, m, true, false),  // VMLA
-            (0x0, true) => self.vfp_fma(dp, d, n, m, false, false),  // VMLS
-            (0x1, false) => self.vfp_fma(dp, d, n, m, true, true),   // VNMLS
-            (0x1, true) => self.vfp_fma(dp, d, n, m, false, true),   // VNMLA
-            (0x2, false) => self.vfp_bin(dp, d, n, m, |a, b| a * b),       // VMUL
-            (0x2, true) => self.vfp_bin(dp, d, n, m, |a, b| -(a * b)),     // VNMUL
-            (0x3, false) => self.vfp_bin(dp, d, n, m, |a, b| a + b),       // VADD
-            (0x3, true) => self.vfp_bin(dp, d, n, m, |a, b| a - b),        // VSUB
-            (0x4, false) => self.vfp_bin(dp, d, n, m, |a, b| a / b),       // VDIV
-            (0x5, _) | (0x6, _) => {
-                // VFNMA/VFNMS/VFMA/VFMS (fusion not modelled).
-                self.vfp_fma(dp, d, n, m, !o4, opc == 0x5)
+        let reg = |hi: u32, lo: u32| -> usize {
+            if dp {
+                (lo << 4 | hi) as usize
+            } else {
+                (hi << 1 | lo) as usize
             }
-            _ => self.undefined(op),
+        };
+        let d = reg(op >> 12 & 0xf, op >> 22 & 1);
+        let n = reg(op >> 16 & 0xf, op >> 7 & 1);
+        let m = reg(op & 0xf, op >> 5 & 1);
+        let c = self.fp_ctl();
+        if c.rmode != 0 {
+            let first = *self.reported.get(&0xffff_fffe).unwrap_or(&0) == 0;
+            *self.reported.entry(0xffff_fffe).or_insert(0) += 1;
+            if first {
+                crate::warn!("ADSP: VFP rounding mode {} only applies to conversions", c.rmode);
+            }
         }
+        let negate = op & (1 << 6) != 0;
+        let (fd, fn_, fm) = (self.fget(dp, d), self.fget(dp, n), self.fget(dp, m));
+        let r = match (op >> 23 & 1) << 2 | (op >> 20 & 3) {
+            0 => {
+                // VMLA / VMLS
+                let p = fp::mul(c, dp, fn_, fm);
+                fp::add(c, dp, fd, if negate { fp::neg(dp, p) } else { p })
+            }
+            1 => {
+                // VNMLS / VNMLA
+                let p = fp::mul(c, dp, fn_, fm);
+                fp::add(c, dp, fp::neg(dp, fd), if negate { fp::neg(dp, p) } else { p })
+            }
+            2 => {
+                // VMUL / VNMUL
+                let p = fp::mul(c, dp, fn_, fm);
+                if negate {
+                    fp::neg(dp, p)
+                } else {
+                    p
+                }
+            }
+            3 if negate => fp::sub(c, dp, fn_, fm),
+            3 => fp::add(c, dp, fn_, fm),
+            4 if !negate => fp::div(c, dp, fn_, fm),
+            7 => return self.vfp_other(op, dp, d, m),
+            // VFMA and friends are VFPv4: not on the Cortex-A9.
+            _ => return self.undefined(op),
+        };
+        self.fset(dp, d, r);
     }
 
-    fn vfp_bin(&mut self, dp: bool, d: usize, n: usize, m: usize, f: impl Fn(f64, f64) -> f64) {
-        if dp {
-            let r = f(self.vfp.f64(n), self.vfp.f64(m));
-            self.vfp.set_f64(d, r);
-        } else {
-            let r = f(self.vfp.f32(n) as f64, self.vfp.f32(m) as f64);
-            self.vfp.set_f32(d, r as f32);
-        }
-    }
-
-    /// d = (negate_d ? -d : d) +/- n*m.
-    fn vfp_fma(&mut self, dp: bool, d: usize, n: usize, m: usize, add: bool, negate_d: bool) {
-        if dp {
-            let acc = if negate_d { -self.vfp.f64(d) } else { self.vfp.f64(d) };
-            let p = self.vfp.f64(n) * self.vfp.f64(m);
-            self.vfp.set_f64(d, if add { acc + p } else { acc - p });
-        } else {
-            let acc = if negate_d { -self.vfp.f32(d) } else { self.vfp.f32(d) };
-            let p = self.vfp.f32(n) * self.vfp.f32(m);
-            self.vfp.set_f32(d, if add { acc + p } else { acc - p });
-        }
-    }
-
-    /// opc = 0b11 VFP operations (VMOV imm/reg, VABS, VNEG, VSQRT, VCMP, VCVT).
+    /// The opc1 = 1x11 operations: VMOV (immediate, register), VABS, VNEG,
+    /// VSQRT, VCVTB/VCVTT, VCMP, and the conversions.
     fn vfp_other(&mut self, op: u32, dp: bool, d: usize, m: usize) {
+        let c = self.fp_ctl();
         let opc2 = op >> 16 & 0xf;
-        let op3 = op >> 6 & 3;
-        if op & 0x40 == 0 && op & 0x20 == 0 {
-            // VMOV (immediate): bits 7:4 of the second nibble are 0.
+        let o7 = op & (1 << 7) != 0;
+        // Single precision register numbers for the mixed conversions.
+        let sd = ((op >> 12 & 0xf) << 1 | (op >> 22 & 1)) as usize;
+        let sm = ((op & 0xf) << 1 | (op >> 5 & 1)) as usize;
+        let dd = ((op >> 22 & 1) << 4 | (op >> 12 & 0xf)) as usize;
+        if op & (1 << 6) == 0 {
+            // VMOV (immediate)
+            if op & 0xb0 != 0 {
+                return self.undefined(op);
+            }
             let imm8 = (op >> 12 & 0xf0) | (op & 0xf);
             let v = vfp_expand_imm(imm8, dp);
-            if dp {
-                self.vfp.d[d] = v;
-            } else {
-                self.vfp.set_s(d, v as u32);
-            }
-            return;
+            return self.fset(dp, d, v);
         }
-        match (opc2, op3) {
-            (0x0, 0x1) => {
+        let fm = self.fget(dp, m);
+        match (opc2, o7) {
+            (0x0, false) => self.fset(dp, d, fm),
+            (0x0, true) => self.fset(dp, d, fp::abs(dp, fm)),
+            (0x1, false) => self.fset(dp, d, fp::neg(dp, fm)),
+            (0x1, true) => self.fset(dp, d, fp::sqrt(c, dp, fm)),
+            (0x2, _) if !dp => {
+                // VCVTB/VCVTT: half (bottom/top of Sm) to single
+                let h = (self.vfp.s(sm) >> if o7 { 16 } else { 0 }) as u16;
+                self.vfp.set_s(sd, fp::f16_to_f32(c, h));
+            }
+            (0x3, _) if !dp => {
+                // VCVTB/VCVTT: single to half (bottom/top of Sd, other half kept)
+                let h = fp::f32_to_f16(c, self.vfp.s(sm)) as u32;
+                let old = self.vfp.s(sd);
+                self.vfp.set_s(sd, if o7 { (old & 0xffff) | h << 16 } else { (old & 0xffff_0000) | h });
+            }
+            (0x4 | 0x5, _) => {
+                let fd = self.fget(dp, d);
+                if opc2 == 5 && op & 0x2f != 0 {
+                    return self.undefined(op);
+                }
+                let b = if opc2 == 5 { 0 } else { fm };
+                self.vfp.fpscr = (self.vfp.fpscr & 0x0fff_ffff) | fp::compare(c, dp, fd, b);
+            }
+            (0x7, true) => {
+                // VCVT between double and single precision
                 if dp {
-                    self.vfp.d[d] = self.vfp.d[m];
+                    self.vfp.set_s(sd, fp::convert(c, false, self.vfp.d[m]) as u32);
                 } else {
-                    let v = self.vfp.s(m);
-                    self.vfp.set_s(d, v);
+                    self.vfp.d[dd] = fp::convert(c, true, self.vfp.s(sm) as u64);
                 }
             }
-            (0x0, 0x3) => self.vfp_unary(dp, d, m, |x| x.abs()),
-            (0x1, 0x1) => self.vfp_unary(dp, d, m, |x| -x),
-            (0x1, 0x3) => self.vfp_unary(dp, d, m, |x| x.sqrt()),
-            (0x4 | 0x5, _) => self.vfp_compare(op, dp, d, m),
-            (0x7, 0x3) => {
-                // VCVT between single and double precision.
-                if dp {
-                    let sd = ((op >> 12 & 0xf) << 1 | (op >> 22 & 1)) as usize;
-                    self.vfp.set_f32(sd, self.vfp.f64(m) as f32);
-                } else {
-                    let dd = ((op >> 22 & 1) << 4 | (op >> 12 & 0xf)) as usize;
-                    self.vfp.set_f64(dd, self.vfp.f32(m) as f64);
-                }
+            (0x8, _) => {
+                // VCVT integer (in Sm) to float; o7 = signed
+                let v = fp::from_int(c, dp, self.vfp.s(sm), !o7);
+                self.fset(dp, d, v);
             }
-            (0x8, _) | (0xc, _) | (0xd, _) => self.vfp_cvt_int(op, dp),
+            (0xc | 0xd, _) => {
+                // VCVT{R} float to integer (into Sd); o7 = round towards zero
+                let v = fp::to_int(c, dp, fm, opc2 == 0xc, o7);
+                self.vfp.set_s(sd, v);
+            }
+            (0xa | 0xb | 0xe | 0xf, _) => {
+                // VCVT between float and fixed point, in place in Dd/Sd
+                let size = if o7 { 32 } else { 16 };
+                let imm = (op & 0xf) << 1 | (op >> 5 & 1);
+                if imm > size {
+                    return self.undefined(op);
+                }
+                let frac = size - imm;
+                let unsigned = op & (1 << 16) != 0;
+                let cur = self.fget(dp, d);
+                let v = if opc2 & 4 != 0 {
+                    let r = fp::to_fixed(c, dp, cur, size, frac, unsigned);
+                    if dp {
+                        r
+                    } else {
+                        r & 0xffff_ffff
+                    }
+                } else {
+                    fp::from_fixed(c, dp, cur, size, frac, unsigned)
+                };
+                self.fset(dp, d, v);
+            }
             _ => self.undefined(op),
-        }
-    }
-
-    fn vfp_unary(&mut self, dp: bool, d: usize, m: usize, f: impl Fn(f64) -> f64) {
-        if dp {
-            let r = f(self.vfp.f64(m));
-            self.vfp.set_f64(d, r);
-        } else {
-            let r = f(self.vfp.f32(m) as f64) as f32;
-            self.vfp.set_f32(d, r);
-        }
-    }
-
-    fn vfp_compare(&mut self, op: u32, dp: bool, d: usize, m: usize) {
-        let with_zero = op & (1 << 16) != 0;
-        let (a, b) = if dp {
-            (self.vfp.f64(d), if with_zero { 0.0 } else { self.vfp.f64(m) })
-        } else {
-            (self.vfp.f32(d) as f64, if with_zero { 0.0 } else { self.vfp.f32(m) as f64 })
-        };
-        let (n, z, c, v) = if a.is_nan() || b.is_nan() {
-            (false, false, true, true)
-        } else if a == b {
-            (false, true, true, false)
-        } else if a < b {
-            (true, false, false, false)
-        } else {
-            (false, false, true, false)
-        };
-        self.vfp.fpscr = (self.vfp.fpscr & 0x0fff_ffff)
-            | (n as u32) << 31
-            | (z as u32) << 30
-            | (c as u32) << 29
-            | (v as u32) << 28;
-    }
-
-    fn vfp_cvt_int(&mut self, op: u32, dp: bool) {
-        let opc2 = op >> 16 & 0xf;
-        if opc2 == 0x8 {
-            // Integer -> float; source is a single S register.
-            let sm = ((op & 0xf) << 1 | (op >> 5 & 1)) as usize;
-            let signed = op & (1 << 7) != 0;
-            let i = self.vfp.s(sm);
-            let val = if signed { i as i32 as f64 } else { i as f64 };
-            let dd = if dp { ((op >> 22 & 1) << 4 | (op >> 12 & 0xf)) as usize } else { ((op >> 12 & 0xf) << 1 | (op >> 22 & 1)) as usize };
-            if dp {
-                self.vfp.set_f64(dd, val);
-            } else {
-                self.vfp.set_f32(dd, val as f32);
-            }
-        } else {
-            // Float -> integer; destination is a single S register.
-            let sd = ((op >> 12 & 0xf) << 1 | (op >> 22 & 1)) as usize;
-            let m = if dp { ((op >> 5 & 1) << 4 | (op & 0xf)) as usize } else { ((op & 0xf) << 1 | (op >> 5 & 1)) as usize };
-            let signed = opc2 & 1 != 0;
-            let val = if dp { self.vfp.f64(m) } else { self.vfp.f32(m) as f64 };
-            let r = if signed {
-                val.clamp(i32::MIN as f64, i32::MAX as f64) as i32 as u32
-            } else {
-                val.clamp(0.0, u32::MAX as f64) as u32
-            };
-            self.vfp.set_s(sd, r);
         }
     }
 
@@ -425,6 +481,10 @@ impl A9 {
         let a = op >> 8 & 0xf;
         let b4 = op & (1 << 4) != 0;
         let size = op >> 20 & 3;
+        if q && (d | n | m) & 1 != 0 {
+            // Q registers must use even D indices.
+            return self.undefined(op);
+        }
 
         // One register and modified immediate (bit 23 set, low fields zero).
         if op & 0x0fb8_0090 == 0x0f80_0010 {

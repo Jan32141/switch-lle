@@ -12,6 +12,7 @@
 //! exclusive monitor and VFP/NEON (see `vfp`). Caches are not modelled.
 
 mod arm;
+mod fp;
 mod thumb;
 mod vfp;
 
@@ -170,6 +171,12 @@ impl A9 {
             reported: Default::default(),
             trace: false,
         }
+    }
+
+    /// Grant CP10/11 access (as an OS does with CPACR) for test harnesses.
+    pub fn enable_fpu(&mut self) {
+        self.cpacr |= 0xf << 20;
+        self.vfp.fpexc |= 1 << 30;
     }
 
     /// Reset into ARM state, SVC mode, interrupts masked, at `pc`.

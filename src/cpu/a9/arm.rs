@@ -48,13 +48,7 @@ impl A9 {
                 let off = ((op << 8) as i32 >> 6) as u32;
                 self.r[15] = self.cur_pc.wrapping_add(8).wrapping_add(off);
             }
-            0b110 => {
-                if op >> 9 & 7 == 0b101 {
-                    self.vfp_ldst(mem, op);
-                } else {
-                    self.undefined(op);
-                }
-            }
+            0b110 => self.coproc_dispatch(mem, op),
             _ => {
                 if op & (1 << 24) != 0 {
                     // SVC
@@ -784,6 +778,31 @@ impl A9 {
     }
 
     /// MRC/MCR and CDP: CP15, CP14 (debug, read as zero) and CP10/11 (VFP).
+    /// Coprocessor space (ARM bits 27:24 = 110x / 1110; Thumb 0xec..0xee):
+    /// VFP loads/stores and transfers on CP10/11, MRC/MCR on CP14/15.
+    pub(super) fn coproc_dispatch(&mut self, mem: &mut impl A9Mem, op: u32) {
+        let cp = op >> 8 & 0xf;
+        let vfp = cp == 10 || cp == 11;
+        match op >> 24 & 0xf {
+            0xc | 0xd => {
+                if op & 0x0fe0_0000 == 0x0c40_0000 {
+                    // MCRR / MRRC: VMOV between two core registers and VFP.
+                    if vfp {
+                        self.vfp_op(op);
+                    } else {
+                        self.undefined(op);
+                    }
+                } else if vfp {
+                    self.vfp_ldst(mem, op);
+                } else {
+                    self.undefined(op);
+                }
+            }
+            0xe => self.coproc(op),
+            _ => self.undefined(op),
+        }
+    }
+
     fn coproc(&mut self, op: u32) {
         let cp = op >> 8 & 0xf;
         if cp == 10 || cp == 11 {
