@@ -41,6 +41,7 @@ pub struct Devices {
     pub sdmmc: [sdmmc::Sdmmc; 4],
     pub spi: [spi::Spi; 4],
     pub pcie: pcie::Pcie,
+    pub ape: ape::Ape,
     pub xusb_padctl: xusb_padctl::XusbPadctl,
     pub cl_dvfs: cl_dvfs::ClDvfs,
     /// Catch-all for MMIO that has no model yet.
@@ -91,6 +92,7 @@ impl Devices {
             sdmmc: [1u8, 2, 3, 4].map(sdmmc::Sdmmc::new),
             spi: Default::default(),
             pcie: Default::default(),
+            ape: Default::default(),
             xusb_padctl: xusb_padctl::XusbPadctl::new(),
             cl_dvfs: cl_dvfs::ClDvfs::new(mariko),
             unknown: stub::Stub::new("unmodelled", 0),
@@ -151,6 +153,7 @@ fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> 
             return f(&mut dev.spi[i], ((a - spi::Spi::BASE) % spi::Spi::STRIDE) as u32);
         }
         pcie::BASE..pcie::END => at!(&mut dev.pcie, pcie::BASE),
+        ape::AMISC_BASE..ape::AGIC_END => at!(&mut dev.ape, ape::AMISC_BASE),
         0x7000_e000..=0x7000_efff => at!(&mut dev.pmc, RTC_BASE),
         0x7000_f800..=0x7000_fbff => at!(&mut dev.fuse, FUSE_BASE),
         0x7000_fc00..=0x7000_fcff => at!(&mut dev.kfuse, 0x7000_fc00),
@@ -474,6 +477,13 @@ impl Bus {
         if size >= 4 && addr & 3 == 0 {
             route(&mut self.dev, addr, |d, off| d.write(off, val, &mut ctx));
             self.dev.update_i2c_irq(addr);
+            // CAR RST_DEV_Y_CLR bit 7 releases the audio DSP.
+            if addr == CAR_BASE + 0x2ac && val & 0x80 != 0 {
+                self.dev.ape.adsp_released();
+            }
+            if (ape::AMISC_BASE..ape::AGIC_END).contains(&addr) || addr == CAR_BASE + 0x2ac {
+                self.dev.gic.set_spi(ape::HOST_IRQ, self.dev.ape.host_irq_line());
+            }
             if (pcie::BASE..pcie::END).contains(&addr) {
                 let (intx, msi) = self.dev.pcie.interrupt_lines();
                 self.dev.gic.set_spi(pcie::PCIE_IRQ, intx);
