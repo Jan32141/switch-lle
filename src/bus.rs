@@ -247,6 +247,8 @@ fn sdmmc_index(addr: u64) -> Option<(usize, u32)> {
 pub const DEFAULT_MMIO_LATENCY: u64 = 40;
 
 pub struct Bus {
+    /// The line of ADSP OS log output being collected.
+    adsp_log: Vec<u8>,
     pub mem: PhysMem,
     pub dev: Devices,
     pub clock: Clock,
@@ -295,6 +297,7 @@ impl Bus {
             skip_timer_polls: true,
             mmio_latency: DEFAULT_MMIO_LATENCY,
             unmapped: BTreeMap::new(),
+            adsp_log: Vec::new(),
         }
     }
 
@@ -604,9 +607,26 @@ impl Bus {
             self.dev.gic.set_spi(ape::HOST_IRQ, self.dev.ape.host_irq_line());
             return;
         }
+        if size == 1 && (ADSP_LOG_RING..ADSP_LOG_RING + 0x4000).contains(&ipa) {
+            self.adsp_log_char(val as u8);
+        }
         match self.adsp_translate(ipa) {
             Some(pa) => self.write(pa, size as usize, val as u64, REQ_ADSP),
             None => self.note_adsp_unmapped(ipa),
+        }
+    }
+
+    /// The ADSP OS writes its log one character at a time into a ring in
+    /// shared memory; print it line by line.
+    fn adsp_log_char(&mut self, c: u8) {
+        if c == b'\n' {
+            let line = String::from_utf8_lossy(&self.adsp_log).into_owned();
+            if !line.trim().is_empty() {
+                crate::info!("[adsp] {}", line.trim_end());
+            }
+            self.adsp_log.clear();
+        } else if self.adsp_log.len() < 512 {
+            self.adsp_log.push(c);
         }
     }
 
@@ -629,6 +649,9 @@ impl Bus {
         *n += 1;
     }
 }
+
+/// The ADSP OS's log ring (ADSP address), 16 KiB.
+const ADSP_LOG_RING: u32 = 0x8030_2004;
 
 /// The ADSP core's memory, implementing `cpu::a9::A9Mem` over the bus.
 pub struct AdspMem<'a>(pub &'a mut Bus);

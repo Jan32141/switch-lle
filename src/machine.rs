@@ -39,6 +39,8 @@ pub struct Machine {
     /// The audio DSP (Cortex-A9), running once the host releases it.
     pub adsp: A9,
     pub adsp_running: bool,
+    /// Emulated time (µs) of the next ADSP PC sample (debug log).
+    adsp_sample_us: u64,
     pub slice: u64,
     pub bpmp_started: bool,
     /// Emulated time (µs) of the next display vertical blank (60 Hz).
@@ -62,6 +64,7 @@ impl Machine {
             cores: (0..4).map(Core::new).collect(),
             adsp: A9::new(),
             adsp_running: false,
+            adsp_sample_us: 0,
             slice: 256,
             bpmp_started: false,
             next_vblank_us: VBLANK_PERIOD_US,
@@ -214,6 +217,19 @@ impl Machine {
             self.adsp.irq_line = self.bus.dev.ape.adsp_irq_line();
             let n = self.adsp.run(&mut AdspMem(&mut self.bus), self.slice);
             ran_any |= n > 0;
+            let now = self.bus.clock.us();
+            if now >= self.adsp_sample_us {
+                self.adsp_sample_us = now + 50_000;
+                crate::debug!(
+                    "ADSP: sample pc {:#x}{} lr {:#x} cpsr {:#x} instr {} irq {}",
+                    self.adsp.r[15],
+                    if self.adsp.waiting { " (wfi)" } else { "" },
+                    self.adsp.r[14],
+                    self.adsp.cpsr,
+                    self.adsp.instructions,
+                    self.adsp.irq_line
+                );
+            }
         }
         // Keep time moving at one slice per round even if the master stopped early.
         let target = start + self.slice;
