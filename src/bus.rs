@@ -201,6 +201,19 @@ impl Devices {
         self.update_syncpts();
     }
 
+    /// Wire the USB-PD controller to its GPIOs: PdRstN (V5, driven high to
+    /// hold the chip in reset) and its alert output CradleIrq (K4, low
+    /// while an alert is pending).
+    pub fn update_pd(&mut self) {
+        const PD_RST: (usize, u32) = (21, 5);
+        const CRADLE_IRQ: (usize, u32) = (10, 4);
+        let held = self.gpio.output(PD_RST.0) & self.gpio.output_enable(PD_RST.0) & (1 << PD_RST.1) != 0;
+        let Some(pd) = self.i2c[0].devices.get_mut(&i2c::BM92T_ADDR) else { return };
+        pd.set_reset(held);
+        let alert = pd.alert();
+        self.gpio.set_input(CRADLE_IRQ.0, CRADLE_IRQ.1, !alert);
+    }
+
     /// Drive the interrupt line of the I2C controller at `addr`, if any.
     fn update_i2c_irq(&mut self, addr: u64) {
         if let Some(i) = I2C_BASES.iter().position(|&b| (b..b + 0x100).contains(&addr)) {
@@ -446,7 +459,11 @@ impl Bus {
         if size >= 4 && addr & 3 == 0 {
             route(&mut self.dev, addr, |d, off| d.write(off, val, &mut ctx));
             self.dev.update_i2c_irq(addr);
-            if (0x5000_0000..0x5004_0000).contains(&addr) || (DISPLAY_A_BASE..DISPLAY_B_BASE + 0x40000).contains(&addr) {
+            if (GPIO_BASE..GPIO_BASE + 0x1000).contains(&addr) || (I2C_BASES[0]..I2C_BASES[0] + 0x100).contains(&addr) {
+                self.dev.update_pd();
+            }
+            if (0x5000_0000..0x5004_0000).contains(&addr) || (DISPLAY_A_BASE..DISPLAY_B_BASE + 0x40000).contains(&addr)
+            {
                 self.dev.update_syncpts();
             }
             if (SE_BASE..SE_BASE + 0x2000).contains(&addr) {
@@ -462,7 +479,12 @@ impl Bus {
             }
         } else if (GICD_BASE..GICD_BASE + 0x1000).contains(&addr) {
             // Priority / target bytes must not clobber their neighbours.
-            self.dev.gic.dist_write_sized(ctx.cpu.min(crate::soc::gic::NUM_CPUS - 1), (addr - GICD_BASE) as u32, size, val);
+            self.dev.gic.dist_write_sized(
+                ctx.cpu.min(crate::soc::gic::NUM_CPUS - 1),
+                (addr - GICD_BASE) as u32,
+                size,
+                val,
+            );
         } else {
             let shift = (addr & 3) * 8;
             let mask = ((1u64 << (size * 8)) - 1) as u32;

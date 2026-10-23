@@ -57,6 +57,12 @@ pub trait I2cDevice {
     fn write(&mut self, data: &[u8], ctx: &mut Ctx);
     /// Master reads `out.len()` bytes.
     fn read(&mut self, out: &mut [u8], ctx: &mut Ctx);
+    /// Level of the chip's reset input (true = held in reset).
+    fn set_reset(&mut self, _held: bool) {}
+    /// Whether the chip drives its (active low) alert output.
+    fn alert(&self) -> bool {
+        false
+    }
 }
 
 /// Byte-register chip with an auto-incrementing register pointer.
@@ -136,6 +142,60 @@ impl I2cDevice for WordChip {
             *b = if i % 2 == 0 { r as u8 } else { (r >> 8) as u8 };
         }
         self.ptr = self.ptr.wrapping_add(out.len().div_ceil(2) as u8);
+    }
+}
+
+/// BM92T30MWV USB-PD controller: 16-bit registers like [`WordChip`], plus
+/// its reset input (PdRstN, GPIO V5) and alert output (CradleIrq, GPIO K4).
+/// Coming out of reset the chip raises an alert, which the host takes as
+/// "booted"; reading ALERT_STATUS acknowledges it.
+pub struct Bm92t {
+    chip: WordChip,
+    held: bool,
+    alert: bool,
+}
+
+const BM92T_ALERT_STATUS: u8 = 0x02;
+
+impl Bm92t {
+    pub fn new() -> Bm92t {
+        let mut chip = WordChip::new("BM92T30MWV USB-PD");
+        chip.regs[0x4e] = 0x0001; // ready: nothing attached
+        Bm92t { chip, held: false, alert: false }
+    }
+}
+
+impl Default for Bm92t {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl I2cDevice for Bm92t {
+    fn name(&self) -> &'static str {
+        self.chip.name
+    }
+
+    fn write(&mut self, data: &[u8], ctx: &mut Ctx) {
+        self.chip.write(data, ctx);
+    }
+
+    fn read(&mut self, out: &mut [u8], ctx: &mut Ctx) {
+        if self.chip.ptr == BM92T_ALERT_STATUS {
+            self.alert = false;
+        }
+        self.chip.read(out, ctx);
+    }
+
+    fn set_reset(&mut self, held: bool) {
+        if self.held && !held {
+            self.alert = true;
+        }
+        self.held = held;
+    }
+
+    fn alert(&self) -> bool {
+        self.alert
     }
 }
 
@@ -450,15 +510,52 @@ pub fn attach_board_devices(i2c1: &mut I2c, i2c5: &mut I2c, mariko: bool) {
 
     // Charger: power-on defaults, adapter present, charging done.
     let mut chg = RegChip::new("BQ24193 charger");
-    for (reg, v) in [(0x00, 0x30), (0x01, 0x1b), (0x02, 0x60), (0x03, 0x03), (0x04, 0xb2), (0x05, 0x9a), (0x06, 0x03), (0x07, 0x4b)] {
+    for (reg, v) in
+        [(0x00, 0x30), (0x01, 0x1b), (0x02, 0x60), (0x03, 0x03), (0x04, 0xb2), (0x05, 0x9a), (0x06, 0x03), (0x07, 0x4b)]
+    {
         chg.regs[reg] = v;
     }
     chg.regs[0x08] = 2 << 6 | 3 << 4 | 1 << 2; // system status: adapter, charge done, power good
     chg.regs[0x0a] = 0x2f; // vendor / part / revision
     i2c1.attach(BQ24193_ADDR, Box::new(chg));
 
-    // USB Power Delivery controller (16-bit registers); nothing attached.
-    let mut pd = WordChip::new("BM92T30MWV USB-PD");
-    pd.regs[0x4e] = 0x0001;
-    i2c1.attach(BM92T_ADDR, Box::new(pd));
+    // USB Power Delivery controller; nothing attached.
+    i2c1.attach(BM92T_ADDR, Box::new(Bm92t::new()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::soc::{Clock, PhysMem, Ram, Signals, SparseRam};
+
+    #[test]
+    fn usb_pd_alerts_after_reset_until_acknowledged() {
+        let mut mem = PhysMem {
+            irom: Ram::new(0x100),
+            iram: Ram::new(0x100),
+            dram: SparseRam::new(0x1000),
+            tzram: Ram::new(0x100),
+            irom_enabled: false,
+            code_pages: Default::default(),
+            code_pages_a64: Default::default(),
+        };
+        let clock = Clock { ticks: 0, ticks_per_us: 1 };
+        let mut sig = Signals::default();
+        let mut ctx = Ctx { mem: &mut mem, clock: &clock, sig: &mut sig, cpu: 3, iommu: None };
+        let mut pd = Bm92t::new();
+        pd.set_reset(false);
+        assert!(!pd.alert());
+        // usb pulses PdRstN, then waits for CradleIrq to go low.
+        pd.set_reset(true);
+        assert!(!pd.alert());
+        pd.set_reset(false);
+        assert!(pd.alert());
+        let mut v = [0u8; 2];
+        pd.write(&[0x4e], &mut ctx);
+        pd.read(&mut v, &mut ctx);
+        assert_eq!((v, pd.alert()), ([1, 0], true));
+        pd.write(&[BM92T_ALERT_STATUS], &mut ctx);
+        pd.read(&mut v, &mut ctx);
+        assert!(!pd.alert());
+    }
 }

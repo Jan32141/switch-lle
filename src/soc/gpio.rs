@@ -53,6 +53,10 @@ impl Gpio {
     pub fn output(&self, port: usize) -> u32 {
         self.regs[2][port]
     }
+
+    pub fn output_enable(&self, port: usize) -> u32 {
+        self.regs[1][port]
+    }
 }
 
 impl Default for Gpio {

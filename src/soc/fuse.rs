@@ -20,6 +20,10 @@ pub const CACHE_END: u32 = 0x400;
 // Fuse cache register offsets (relative to FUSE_BASE).
 pub const FUSE_PRODUCTION_MODE: u32 = 0x100;
 pub const FUSE_SKU_INFO: u32 = 0x110;
+/// SOC_SPEEDO_1_CALIB: the low bits are the chip's patch version, which
+/// exosphère compares against Odnx02-A2 (0x7f on Erista). Retail units are
+/// at or past it, and it selects how the PRODINFO (BIS 0) key is derived.
+pub const FUSE_SOC_SPEEDO_1_CALIB: u32 = 0x138;
 pub const FUSE_PUBLIC_KEY0: u32 = 0x164;
 pub const FUSE_SECURITY_MODE: u32 = 0x1a0;
 pub const FUSE_PRIVATE_KEY0: u32 = 0x1a4;
@@ -68,6 +72,7 @@ impl Fuse {
         // Plausible retail Erista defaults.
         f.set_cache(FUSE_PRODUCTION_MODE, 1);
         f.set_cache(FUSE_SKU_INFO, 0x83);
+        f.set_cache(FUSE_SOC_SPEEDO_1_CALIB, 0x7f);
         f.set_cache(FUSE_SECURITY_MODE, 1);
         f.set_cache(FUSE_RESERVED_ODM4, (1 << 9) | (1 << 2));
         f

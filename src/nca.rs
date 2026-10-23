@@ -152,10 +152,7 @@ impl Nca {
         for i in 0..search.len().saturating_sub(16) {
             let kek = ecb_decrypt(&root, &search[i..i + 16]);
             let mk = ecb_decrypt(&kek, &mks);
-            let ok = self
-                .ctr_key(keys, &mk)
-                .and_then(|k| self.read_section(0, &k, off, 4))
-                .is_ok_and(|m| m == b"PFS0");
+            let ok = self.ctr_key(keys, &mk).and_then(|k| self.read_section(0, &k, off, 4)).is_ok_and(|m| m == b"PFS0");
             if ok {
                 crate::info!("master key {:02x} derived from a KEK source in the payload", self.key_gen);
                 keys.master[self.key_gen] = Some(mk);

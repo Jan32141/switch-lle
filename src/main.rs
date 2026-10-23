@@ -59,6 +59,7 @@ EXECUTION:
     --stop-on-undef                stop at the first undefined A64 instruction
     --log-a64 <addr>               log the registers whenever a CCPLEX core reaches addr
                                    (and keep running); slow: interpreter only
+    --dump-a64 <pc>:<va>:<len>     hex-dump EL0 memory whenever a core reaches pc
     --watch-a64 <va>[-<end>]       log every CPU write into a virtual address range
                                    (8 bytes when no end is given); slow: interpreter only
 
@@ -141,6 +142,7 @@ struct Options {
     break_a64: Vec<u64>,
     watch_a64: Vec<(u64, u64)>,
     log_a64: Vec<u64>,
+    dump_a64: Vec<(u64, u64, usize)>,
     stop_on_undef: bool,
 }
 
@@ -180,6 +182,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         break_a64: vec![],
         watch_a64: vec![],
         log_a64: vec![],
+        dump_a64: vec![],
         stop_on_undef: false,
     };
     let mut addr = 0x8000_0000u64;
@@ -227,6 +230,14 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--break-bpmp" => o.break_bpmp.push(parse_num(&next(&mut it, &a)?)? as u32),
             "--break-a64" => o.break_a64.push(parse_num(&next(&mut it, &a)?)?),
             "--log-a64" => o.log_a64.push(parse_num(&next(&mut it, &a)?)?),
+            "--dump-a64" => {
+                let v = next(&mut it, &a)?;
+                let p: Vec<&str> = v.split(':').collect();
+                if p.len() != 3 {
+                    return Err("--dump-a64 expects <pc>:<va>:<len>".into());
+                }
+                o.dump_a64.push((parse_num(p[0])?, parse_num(p[1])?, parse_num(p[2])? as usize));
+            }
             "--watch-a64" => {
                 let v = next(&mut it, &a)?;
                 let range = match v.split_once('-') {
@@ -570,6 +581,7 @@ fn main() -> ExitCode {
         c.breakpoints = o.break_a64.clone();
         c.watch = o.watch_a64.clone();
         c.tracepoints = o.log_a64.clone();
+        c.dumps = o.dump_a64.clone();
         c.stop_on_undef = o.stop_on_undef;
         c.trace_svc = o.trace_svc;
         c.stop_on_fatal = o.stop_on_fatal;

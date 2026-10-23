@@ -39,12 +39,12 @@ const TOPOLOGY: &[(u32, u32)] = &[
     (0x12_006c, 1), // PRI_RINGMASTER_ENUM_LTC
     (0x12_0074, 1), // PRI_RINGMASTER_ENUM_FBP
     (0x12_0078, 1), // PRI_RINGMASTER_ENUM_GPC
-    (0x2_2430, 1), // NUM_GPCS
-    (0x2_2434, 2), // TPC_PER_GPC
-    (0x2_2438, 1), // NUM_FBPS
-    (0x2_2450, 1), // LTC_PER_FBP
-    (0x2_2454, 1), // NUM_LTCS
-    (0x2_245c, 2), // SLICES_PER_LTC
+    (0x2_2430, 1),  // NUM_GPCS
+    (0x2_2434, 2),  // TPC_PER_GPC
+    (0x2_2438, 1),  // NUM_FBPS
+    (0x2_2450, 1),  // LTC_PER_FBP
+    (0x2_2454, 1),  // NUM_LTCS
+    (0x2_245c, 2),  // SLICES_PER_LTC
 ];
 
 /// TOP_DEVICE_INFO (0x22700 + 4 * i, 64 entries): the engines, as chains
@@ -206,7 +206,12 @@ impl Gpu {
     pub const BASE: u64 = 0x5700_0000;
 
     pub fn new() -> Gpu {
-        Gpu { regs: RegFile::default(), polls: PollBreaker::default(), seen: HashSet::new(), fecs_methods: HashSet::new() }
+        Gpu {
+            regs: RegFile::default(),
+            polls: PollBreaker::default(),
+            seen: HashSet::new(),
+            fecs_methods: HashSet::new(),
+        }
     }
 
     fn note(&mut self, off: u32, what: &str, v: u32) {
@@ -334,15 +339,27 @@ impl Mmio for Gpu {
             // The ACR binary has run to completion as soon as it starts.
             PMU_CPUCTL => {
                 let v = self.regs.get(off);
-                if v & FALCON_CPUCTL_START != 0 { (v & !FALCON_CPUCTL_START) | FALCON_CPUCTL_HALTED } else { v }
+                if v & FALCON_CPUCTL_START != 0 {
+                    (v & !FALCON_CPUCTL_START) | FALCON_CPUCTL_HALTED
+                } else {
+                    v
+                }
             }
             GPCPLL_CFG => {
                 let v = self.regs.get(off) & !GPCPLL_CFG_LOCK;
-                if v & GPCPLL_CFG_ENABLE != 0 { v | GPCPLL_CFG_LOCK } else { v }
+                if v & GPCPLL_CFG_ENABLE != 0 {
+                    v | GPCPLL_CFG_LOCK
+                } else {
+                    v
+                }
             }
             GPCPLL_DVFS1 => {
                 let v = self.regs.get(off) & !DVFS1_DFS_CAL_DONE;
-                if v & DVFS1_EN_DFS_CAL != 0 { v | DVFS1_DFS_CAL_DONE } else { v }
+                if v & DVFS1_EN_DFS_CAL != 0 {
+                    v | DVFS1_DFS_CAL_DONE
+                } else {
+                    v
+                }
             }
             FIFO_PBDMA_MAP0 => 1,
             PRI_RINGMASTER_COMMAND => self.regs.get(off) & !0x3f,
@@ -429,10 +446,10 @@ mod tests {
                 engines.push((ty.take(), cur));
             }
         }
-        assert_eq!(engines, vec![
-            (Some(0), (Some(0), Some(0), Some(12), Some(12))),
-            (Some(3), (Some(1), Some(0), Some(7), Some(21))),
-        ]);
+        assert_eq!(
+            engines,
+            vec![(Some(0), (Some(0), Some(0), Some(12), Some(12))), (Some(3), (Some(1), Some(0), Some(7), Some(21))),]
+        );
         assert_eq!(g.peek(0x2_2434), 2);
     }
 

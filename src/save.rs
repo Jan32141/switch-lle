@@ -415,7 +415,7 @@ pub fn build_system_save(
     put64(&mut h, 0x640, data_blocks as u64);
     put32(&mut h, 0x648, 0); // directory table block
     put32(&mut h, 0x64c, 1); // file table block
-    // Remap headers.
+                             // Remap headers.
     for (o, n, bits) in [(0x650, 5u32, 4u32), (0x690, 10, 5)] {
         h[o..o + 4].copy_from_slice(b"RMAP");
         put32(&mut h, o + 4, 0x10000);

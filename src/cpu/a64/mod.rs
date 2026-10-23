@@ -156,6 +156,8 @@ pub struct Core {
     /// `--log-a64`: log the registers whenever execution reaches these
     /// addresses, without stopping.
     pub tracepoints: Vec<u64>,
+    /// `--dump-a64`: (pc, va, len): hex-dump EL0 memory when reaching pc.
+    pub dumps: Vec<(u64, u64, usize)>,
     pub hit_breakpoint: bool,
     pub undef_count: u64,
     /// Stop the machine on the first undefined instruction (debugging).
@@ -233,6 +235,7 @@ impl Core {
             breakpoints: Vec::new(),
             watch: Vec::new(),
             tracepoints: Vec::new(),
+            dumps: Vec::new(),
             hit_breakpoint: false,
             undef_count: 0,
             stop_on_undef: false,
@@ -249,6 +252,7 @@ impl Core {
         let bp = std::mem::take(&mut self.breakpoints);
         let watch = std::mem::take(&mut self.watch);
         let tracepoints = std::mem::take(&mut self.tracepoints);
+        let dumps = std::mem::take(&mut self.dumps);
         let trace = self.trace;
         let sou = self.stop_on_undef;
         let trace_svc = self.trace_svc;
@@ -259,6 +263,7 @@ impl Core {
         self.breakpoints = bp;
         self.watch = watch;
         self.tracepoints = tracepoints;
+        self.dumps = dumps;
         self.trace = trace;
         self.trace_svc = trace_svc;
         self.trace_el0 = trace_el0;
@@ -694,6 +699,16 @@ impl Core {
                 );
                 if self.el == 0 {
                     crate::info!("  backtrace{}", self.el0_backtrace(bus));
+                }
+            }
+            if !self.dumps.is_empty() {
+                let pc = self.pc;
+                for (va, len) in self.dumps.iter().filter(|d| d.0 == pc).map(|d| (d.1, d.2)).collect::<Vec<_>>() {
+                    let b = self.read_el0_bytes(bus, va, len);
+                    for (i, row) in b.chunks(32).enumerate() {
+                        let hex: Vec<String> = row.iter().map(|x| format!("{:02x}", x)).collect();
+                        crate::info!("dump pc {:#x} {:#x}: {}", pc, va + 32 * i as u64, hex.join(" "));
+                    }
                 }
             }
             if !self.breakpoints.is_empty() && self.breakpoints.contains(&self.pc) {
