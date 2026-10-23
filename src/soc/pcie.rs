@@ -11,6 +11,7 @@
 //! bus << 16 | device << 11 | function << 8 | register[7:0], with
 //! register[11:8] in bits 27:24.
 
+use super::bcm4356::{self, Bcm4356};
 use super::{Ctx, Mmio, RegFile};
 
 pub const BASE: u64 = 0x0100_0000;
@@ -94,15 +95,41 @@ impl Endpoint {
 
 pub struct Pcie {
     regs: RegFile,
-    /// The Wi-Fi chip behind root port 1.
+    /// The Wi-Fi chip behind root port 1: its config space and silicon.
     pub wifi: Endpoint,
+    pub chip: Bcm4356,
+    /// The chip's interrupt level when last looked at (MSIs fire on its
+    /// rising edge).
+    chip_irq: bool,
 }
 
 impl Default for Pcie {
     fn default() -> Self {
-        Pcie { regs: RegFile::default(), wifi: Endpoint::bcm4356() }
+        Pcie { regs: RegFile::default(), wifi: Endpoint::bcm4356(), chip: Bcm4356::new(), chip_irq: false }
     }
 }
+
+// AFI interrupt registers.
+const AFI: u32 = 0x3800;
+const AFI_MSI_VEC: u32 = AFI + 0x6c;
+const AFI_MSI_EN_VEC: u32 = AFI + 0x8c;
+const AFI_MSI_VECS: u32 = 8;
+const AFI_INTR_MASK: u32 = AFI + 0xb4;
+const AFI_INTR_MASK_INT: u32 = 1 << 0;
+const AFI_INTR_MASK_MSI: u32 = 1 << 8;
+
+/// Tegra interrupt numbers: legacy INTx/controller, MSI.
+pub const PCIE_IRQ: usize = 98;
+pub const PCIE_MSI_IRQ: usize = 99;
+
+// Endpoint MSI capability (at 0x58): control, data.
+const MSI_CTRL: u32 = 0x58;
+const MSI_DATA: u32 = 0x64;
+const MSI_ENABLE: u32 = 1 << 16;
+
+/// BAR0 / BAR2 config registers and sizes of the Wi-Fi chip.
+const WIFI_BAR0: (u32, u64) = (0x10, 0x8000);
+const WIFI_BAR2: (u32, u64) = (0x18, 0x40_0000);
 
 impl Pcie {
     /// Secondary bus number the host gave root port 1.
@@ -119,6 +146,52 @@ impl Pcie {
         (bus != 0 && bus == self.wifi_bus() && devfn == 0).then_some(reg)
     }
 
+    fn msi_enabled(&self) -> bool {
+        self.wifi.read(MSI_CTRL) & MSI_ENABLE != 0
+    }
+
+    /// Turn the chip's interrupt into an MSI (AFI vector bit) on its rising
+    /// edge, or a legacy interrupt while MSI is off.
+    fn update_chip_irq(&mut self) {
+        let level = self.chip.interrupt_line();
+        if level && !self.chip_irq && self.msi_enabled() {
+            let v = self.wifi.read(MSI_DATA) & 0xff;
+            if v < AFI_MSI_VECS * 32 {
+                let reg = AFI_MSI_VEC + 4 * (v / 32);
+                self.regs.set(reg, self.regs.get(reg) | 1 << (v % 32));
+            }
+        }
+        self.chip_irq = level;
+    }
+
+    /// (legacy, MSI) interrupt lines to the GIC.
+    pub fn interrupt_lines(&self) -> (bool, bool) {
+        let mask = self.regs.get(AFI_INTR_MASK);
+        let msi = (0..AFI_MSI_VECS)
+            .any(|i| self.regs.get(AFI_MSI_VEC + 4 * i) & self.regs.get(AFI_MSI_EN_VEC + 4 * i) != 0);
+        let intx = self.chip_irq && !self.msi_enabled();
+        (intx && mask & AFI_INTR_MASK_INT != 0, msi && mask & AFI_INTR_MASK_MSI != 0)
+    }
+
+    /// Backplane address of the Wi-Fi chip a CPU access at `off` hits.
+    fn wifi_target(&self, off: u32) -> Option<u32> {
+        let addr = BASE + off as u64;
+        // Memory decoding enabled?
+        if self.wifi.read(0x04) & 2 == 0 {
+            return None;
+        }
+        let in_bar = |(reg, size): (u32, u64)| {
+            let base = self.wifi.bar(reg);
+            (base != 0 && (base..base + size).contains(&addr)).then(|| (addr - base) as u32)
+        };
+        if let Some(o) = in_bar(WIFI_BAR0) {
+            let w = self.wifi.read(bcm4356::CFG_BAR0_WINDOW);
+            let w2 = self.wifi.read(bcm4356::CFG_BAR0_WINDOW2);
+            return Some(Bcm4356::bar0_addr(o, w, w2));
+        }
+        in_bar(WIFI_BAR2)
+    }
+
     fn root_port(off: u32) -> Option<(usize, u32)> {
         let port = (off / RP_SIZE) as usize;
         (port < 2).then_some((port, off % RP_SIZE))
@@ -130,9 +203,16 @@ impl Mmio for Pcie {
         self.peek(off)
     }
 
-    fn write(&mut self, off: u32, val: u32, _ctx: &mut Ctx) {
+    fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
         if let Some(reg) = self.config_target(off) {
             self.wifi.write(reg, val);
+        } else if let Some(a) = self.wifi_target(off) {
+            self.chip.write(a, val);
+            self.chip.service(ctx);
+            self.update_chip_irq();
+        } else if (AFI_MSI_VEC..AFI_MSI_VEC + 4 * AFI_MSI_VECS).contains(&off) {
+            // Write 1 to clear.
+            self.regs.set(off, self.regs.get(off) & !val);
         } else if !(CFG_WINDOW..CFG_WINDOW_END).contains(&off) {
             self.regs.set(off, val);
         }
@@ -142,6 +222,9 @@ impl Mmio for Pcie {
         if (CFG_WINDOW..CFG_WINDOW_END).contains(&off) {
             // Nobody answers: master abort reads as all ones.
             return self.config_target(off).map_or(u32::MAX, |reg| self.wifi.read(reg));
+        }
+        if let Some(a) = self.wifi_target(off) {
+            return self.chip.read(a);
         }
         let v = self.regs.get(off);
         let Some((port, reg)) = Self::root_port(off) else { return v };

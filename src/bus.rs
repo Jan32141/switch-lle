@@ -252,6 +252,8 @@ pub struct Bus {
     /// `NO_EXCLUSIVE`). Plain u64s so translated code can test them.
     pub exclusive: [u64; 6],
     pub trace_mmio: bool,
+    /// An EL0 trace started by `--trace-el0-at`, for every core to pick up.
+    pub trace_el0_on: Option<(u64, u64, u64)>,
     /// Only trace MMIO inside this physical range (inclusive start, exclusive end).
     pub trace_range: Option<(u64, u64)>,
     pub mmio_accesses: u64,
@@ -283,6 +285,7 @@ impl Bus {
             sig: Signals::default(),
             exclusive: [NO_EXCLUSIVE; 6],
             trace_mmio: false,
+            trace_el0_on: None,
             trace_range: None,
             mmio_accesses: 0,
             last_timer_read: 0,
@@ -301,6 +304,8 @@ impl Bus {
             self.dev.mc.smmu_client_pd(mc::MC_SMMU_SE_ASID)
         } else if (gpu::Gpu::BASE..gpu::Gpu::BASE + 0x200_0000).contains(&addr) {
             self.dev.mc.smmu_client_pd(mc::MC_SMMU_GPU_ASID)
+        } else if (pcie::BASE..pcie::END).contains(&addr) {
+            self.dev.mc.smmu_client_pd(mc::MC_SMMU_AFI_ASID)
         } else {
             None
         }
@@ -469,6 +474,11 @@ impl Bus {
         if size >= 4 && addr & 3 == 0 {
             route(&mut self.dev, addr, |d, off| d.write(off, val, &mut ctx));
             self.dev.update_i2c_irq(addr);
+            if (pcie::BASE..pcie::END).contains(&addr) {
+                let (intx, msi) = self.dev.pcie.interrupt_lines();
+                self.dev.gic.set_spi(pcie::PCIE_IRQ, intx);
+                self.dev.gic.set_spi(pcie::PCIE_MSI_IRQ, msi);
+            }
             if (spi::Spi::BASE..spi::Spi::BASE + 4 * spi::Spi::STRIDE).contains(&addr) {
                 let i = ((addr - spi::Spi::BASE) / spi::Spi::STRIDE) as usize;
                 self.dev.gic.set_spi(spi::SPI_IRQS[i], self.dev.spi[i].interrupt_line());

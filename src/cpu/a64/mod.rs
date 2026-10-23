@@ -142,6 +142,9 @@ pub struct Core {
     pub trace_svc: bool,
     /// Log EL0 instructions of (ASID, [lo, hi)).
     pub trace_el0: Option<(u64, u64, u64)>,
+    /// `--trace-el0-at`: (pc, trace) — start that EL0 trace once any core
+    /// reaches pc.
+    pub trace_el0_at: Option<(u64, (u64, u64, u64))>,
     /// Stop the machine when a process asks sm for "fatal:u".
     pub stop_on_fatal: bool,
     /// SVC awaiting its return to EL0 (for the trace): (number, pc).
@@ -230,6 +233,7 @@ impl Core {
             trace: false,
             trace_svc: false,
             trace_el0: None,
+            trace_el0_at: None,
             stop_on_fatal: false,
             pending_svc: Vec::new(),
             pending_smc: None,
@@ -260,6 +264,7 @@ impl Core {
         let sou = self.stop_on_undef;
         let trace_svc = self.trace_svc;
         let trace_el0 = self.trace_el0;
+        let trace_el0_at = self.trace_el0_at;
         let stop_on_fatal = self.stop_on_fatal;
         *self = Core::new(id);
         self.stop_on_fatal = stop_on_fatal;
@@ -270,6 +275,7 @@ impl Core {
         self.trace = trace;
         self.trace_svc = trace_svc;
         self.trace_el0 = trace_el0;
+        self.trace_el0_at = trace_el0_at;
         self.stop_on_undef = sou;
         self.pc = pc;
         self.halted = false;
@@ -690,11 +696,21 @@ impl Core {
                     continue;
                 }
             }
+            if let Some((pc, t)) = self.trace_el0_at {
+                if pc == self.pc {
+                    crate::info!("core{}: EL0 trace starts at {:#x}", self.id, pc);
+                    bus.trace_el0_on = Some(t);
+                }
+            }
+            if bus.trace_el0_on.is_some() && self.trace_el0.is_none() {
+                self.trace_el0 = bus.trace_el0_on;
+            }
             if !self.tracepoints.is_empty() && self.tracepoints.contains(&self.pc) {
                 let regs: Vec<String> = (0..31).map(|i| format!("x{}={:#x}", i, self.x[i])).collect();
                 crate::info!(
-                    "tracepoint core{} EL{} asid {:#x} pc {:#x} sp {:#x} {}",
+                    "tracepoint core{} (instr {}) EL{} asid {:#x} pc {:#x} sp {:#x} {}",
                     self.id,
+                    self.instructions,
                     self.el,
                     self.ttbr0[1] >> 48,
                     self.pc,

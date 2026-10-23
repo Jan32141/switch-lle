@@ -6,7 +6,9 @@
 //! Tegra drivers) – no code from any existing emulator or firmware.
 
 pub mod apb_misc;
+pub mod bcm4356;
 pub mod bpmp_cache;
+pub mod brcm_fw;
 pub mod car;
 pub mod cl_dvfs;
 pub mod display;

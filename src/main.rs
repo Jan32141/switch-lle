@@ -80,6 +80,7 @@ DEBUG OUTPUT:
     --trace-el0 <asid>:<lo>-<hi>   log every EL0 instruction of one address
                                    space in [lo, hi) (virtual addresses)
     --trace-from <n>               start tracing after n instructions
+    --trace-el0-at <pc>            start the --trace-el0 trace when a core reaches pc
     --trace-range <lo>-<hi>        only trace MMIO in [lo, hi)
     --fb-dump <file.png|.ppm>      write the display framebuffer on exit (and on Ctrl+C)
     --profile                      print a PC histogram of the BPMP / core 0
@@ -119,6 +120,7 @@ struct Options {
     trace_a64: bool,
     trace_mmio: bool,
     trace_from: u64,
+    trace_el0_at: Option<u64>,
     trace_range: Option<(u64, u64)>,
     fb_dump: Option<PathBuf>,
     fb_every_ms: u64,
@@ -160,6 +162,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         trace_a64: false,
         trace_mmio: false,
         trace_from: 0,
+        trace_el0_at: None,
         trace_range: None,
         fb_dump: None,
         fb_every_ms: 0,
@@ -271,6 +274,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
                 let (lo, hi) = range.split_once('-').ok_or(err)?;
                 o.trace_el0 = Some((parse_num(asid)?, parse_num(lo)?, parse_num(hi)?));
             }
+            "--trace-el0-at" => o.trace_el0_at = Some(parse_num(&next(&mut it, &a)?)?),
             "--mmio-latency" => o.mmio_latency = parse_num(&next(&mut it, &a)?)?,
             "--jit-verify" => o.jit_verify = true,
             "--tap" => {
@@ -585,7 +589,8 @@ fn main() -> ExitCode {
         c.stop_on_undef = o.stop_on_undef;
         c.trace_svc = o.trace_svc;
         c.stop_on_fatal = o.stop_on_fatal;
-        c.trace_el0 = o.trace_el0;
+        c.trace_el0 = if tracing_deferred || o.trace_el0_at.is_some() { None } else { o.trace_el0 };
+        c.trace_el0_at = o.trace_el0_at.zip(o.trace_el0);
     }
     for u in m.bus.dev.uart.iter_mut() {
         u.echo = !o.quiet_uart;
@@ -602,6 +607,7 @@ fn main() -> ExitCode {
         m.bus.trace_mmio = o.trace_mmio;
         for c in m.cores.iter_mut() {
             c.trace = o.trace_a64;
+            c.trace_el0 = o.trace_el0;
         }
     }
     let reason = match reason {

@@ -289,7 +289,7 @@ mod imp {
         /// Run up to about `n` instructions (blocks run to their end), with
         /// the same contract as `Core::run`.
         pub fn run(&mut self, core: &mut Core, bus: &mut Bus, n: u64) -> u64 {
-            if core.trace || core.trace_el0.is_some() || !core.breakpoints.is_empty() || !core.watch.is_empty() || !core.tracepoints.is_empty() || !core.dumps.is_empty() {
+            if core.trace || core.trace_el0.is_some() || !core.breakpoints.is_empty() || !core.watch.is_empty() || !core.tracepoints.is_empty() || !core.dumps.is_empty() || core.trace_el0_at.is_some() {
                 return core.run(bus, n);
             }
             let mut done = 0;
