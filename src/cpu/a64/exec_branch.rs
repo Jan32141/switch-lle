@@ -154,6 +154,11 @@ impl Core {
                         // Domain requests carry the command further in.
                         let full = self.read_el0_bytes(bus, self.tpidrro_el0, 0x80);
                         extra = super::ipcnames::request(asid, self.id, self.x[0] as u32, &full);
+                        for (a, n) in super::ipcnames::fatal_context(asid, self.x[0] as u32, &full) {
+                            // x0..x28, fp, lr, sp, pc
+                            let d = self.read_el0_bytes(bus, a, n.min(0x108) as usize);
+                            extra += &format!(" context[{}] {}", n, super::ipcnames::hex_words(&d));
+                        }
                         for (a, n) in super::ipcnames::nvdrv_ioctl(asid, self.id, self.x[0] as u32, &full) {
                             let d = self.read_el0_bytes(bus, a, n.min(0x80) as usize);
                             extra += &format!(" in[{}] {}", n, super::ipcnames::hex_words(&d));
