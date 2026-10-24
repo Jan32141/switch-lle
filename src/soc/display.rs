@@ -159,6 +159,9 @@ impl Mmio for Display {
             if off == CMD_GENERAL_INCR_SYNCPT {
                 self.syncpt_incrs.push((val & 0xff) as usize);
             }
+            if (0x37 * 4..=0x3b * 4).contains(&off) && off != CMD_INT_STATUS {
+                crate::debug!("DC: int reg {:#x} <- {:#x}", off / 4, val);
+            }
             if off == CMD_INT_STATUS {
                 let v = self.regs.get(off) & !val;
                 self.regs.set(off, v);
