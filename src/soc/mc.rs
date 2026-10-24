@@ -114,9 +114,16 @@ impl Mmio for Mc {
             MC_SMMU_TLB_FLUSH | MC_SMMU_PTC_FLUSH => {}
             MC_SMMU_PTB_DATA => {
                 let asid = (self.regs.get(MC_SMMU_PTB_ASID) & 0x7f) as usize;
+                if self.ptb[asid] != val {
+                    crate::debug!("SMMU: ASID {} page directory {:#x} -> {:#x}", asid, self.ptb[asid], val);
+                }
                 self.ptb[asid] = val;
             }
             MC_EMEM_CFG | MC_CLIENT_HOTRESET_STATUS | MC_CLIENT_HOTRESET_STATUS_1 => {}
+            MC_SMMU_APE_ASID | MC_SMMU_HDA_ASID => {
+                crate::debug!("SMMU: client {:#x} ASID {:#x} -> {:#x}", off, self.regs.get(off), val);
+                self.regs.set(off, val)
+            }
             _ => self.regs.set(off, val),
         }
     }

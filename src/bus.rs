@@ -254,6 +254,7 @@ pub struct Bus {
     adsp_log: Vec<u8>,
     /// SL_ADSP_IPA_WATCH: an ADSP address whose physical page writes are logged.
     adsp_ipa_watch: Option<u32>,
+    _phys_watch: (),
     /// 256-byte blocks of ADSP MMIO already logged.
     adsp_mmio_seen: std::collections::HashSet<u32>,
     pub mem: PhysMem,
@@ -305,6 +306,12 @@ impl Bus {
             mmio_latency: DEFAULT_MMIO_LATENCY,
             unmapped: BTreeMap::new(),
             adsp_log: Vec::new(),
+            _phys_watch: {
+                // SL_PHYS_WATCH=pa: log every write to that DRAM byte.
+                if let Some(pa) = std::env::var("SL_PHYS_WATCH").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
+                    crate::memory::WATCH.store(pa - DRAM_BASE + 1, std::sync::atomic::Ordering::Relaxed);
+                }
+            },
             adsp_ipa_watch: std::env::var("SL_ADSP_IPA_WATCH")
                 .ok()
                 .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()),

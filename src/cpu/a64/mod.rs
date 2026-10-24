@@ -266,6 +266,7 @@ impl Core {
         let trace = self.trace;
         let sou = self.stop_on_undef;
         let trace_svc = self.trace_svc;
+        let trace_svc_asid = self.trace_svc_asid;
         let trace_el0 = self.trace_el0;
         let trace_el0_at = self.trace_el0_at;
         let stop_on_fatal = self.stop_on_fatal;
@@ -277,6 +278,7 @@ impl Core {
         self.dumps = dumps;
         self.trace = trace;
         self.trace_svc = trace_svc;
+        self.trace_svc_asid = trace_svc_asid;
         self.trace_el0 = trace_el0;
         self.trace_el0_at = trace_el0_at;
         self.stop_on_undef = sou;
