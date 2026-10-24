@@ -734,6 +734,12 @@ impl Core {
                 self.pc += 4;
                 continue;
             }
+            if self.el == 0 && alloc_hack::ret_pcs().contains(&self.pc) && self.x[2] as u32 == u32::MAX {
+                // SL_RET_IF_NEG: return at once from a function called
+                // with x2 (an index) = -1.
+                self.pc = self.x[30];
+                continue;
+            }
             if !self.tracepoints.is_empty() && self.tracepoints.contains(&self.pc) {
                 let regs: Vec<String> = (0..31).map(|i| format!("x{}={:#x}", i, self.x[i])).collect();
                 crate::info!(
@@ -960,6 +966,17 @@ pub mod alloc_hack {
         static PCS: OnceLock<Vec<u64>> = OnceLock::new();
         PCS.get_or_init(|| {
             std::env::var("SL_SKIP_CALL")
+                .map(|v| v.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect())
+                .unwrap_or_default()
+        })
+    }
+
+    /// SL_RET_IF_NEG=<pc>,...: functions that return at once when called
+    /// with x2 = -1 (NVN's present of window texture -1).
+    pub fn ret_pcs() -> &'static [u64] {
+        static PCS: OnceLock<Vec<u64>> = OnceLock::new();
+        PCS.get_or_init(|| {
+            std::env::var("SL_RET_IF_NEG")
                 .map(|v| v.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect())
                 .unwrap_or_default()
         })
