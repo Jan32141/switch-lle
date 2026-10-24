@@ -103,6 +103,12 @@ const PPI_GLOBAL_TIMER: usize = 27;
 const PPI_PRIVATE_TIMER: usize = 29;
 const PPI_WATCHDOG: usize = 30;
 const PPI_AGIC: usize = 31;
+/// AMISC timer (Tegra TMR layout): PTV, PCR. The host's audio service runs
+/// its frame tick on it; its interrupt is AGIC 87 (the one the host enables
+/// when it programs the timer).
+const AMISC_TMR_PTV: u32 = 0x800;
+const AMISC_TMR_PCR: u32 = 0x804;
+const INT_AMISC_TMR: usize = 87;
 /// PERIPHCLK of the ADSP's private timers (assumed: half a 600 MHz core).
 const PERIPH_MHZ: u64 = 300;
 const SPURIOUS: u32 = 1023;
@@ -263,6 +269,7 @@ pub struct Ape {
     ptimer: DownTimer,
     wdt: DownTimer,
     gtimer: GlobalTimer,
+    tmr: TegraTimer,
 }
 
 /// A9 private timer / watchdog: counts down at PERIPHCLK / (prescaler + 1).
@@ -354,6 +361,65 @@ impl DownTimer {
             }
             0xc => self.status &= !v,
             _ => {}
+        }
+    }
+}
+
+/// A Tegra TMR timer counting microseconds: PTV bit 31 enables, bit 30
+/// reloads, bits 28:0 are the period minus one; it interrupts until bit 30
+/// is written to PCR.
+#[derive(Default)]
+struct TegraTimer {
+    ptv: u32,
+    /// Microsecond time the current period started.
+    start: u64,
+    irq: bool,
+}
+
+impl TegraTimer {
+    fn period(&self) -> u64 {
+        (self.ptv & 0x1fff_ffff) as u64 + 1
+    }
+
+    fn update(&mut self, now: u64) {
+        if self.ptv >> 31 == 0 || now < self.start + self.period() {
+            return;
+        }
+        self.irq = true;
+        if self.ptv >> 30 & 1 != 0 {
+            self.start += (now - self.start) / self.period() * self.period();
+        } else {
+            self.ptv &= !(1 << 31);
+        }
+    }
+
+    /// Microsecond time of the next expiry.
+    fn deadline(&self) -> Option<u64> {
+        (self.ptv >> 31 != 0).then(|| self.start + self.period())
+    }
+
+    fn read(&self, off: u32, now: u64) -> u32 {
+        match off {
+            AMISC_TMR_PTV => self.ptv,
+            _ => {
+                let left = self.deadline().map_or(0, |d| d.saturating_sub(now));
+                (left as u32 & 0x1fff_ffff) | (self.irq as u32) << 30
+            }
+        }
+    }
+
+    fn write(&mut self, off: u32, val: u32, now: u64) {
+        self.update(now);
+        match off {
+            AMISC_TMR_PTV => {
+                self.ptv = val;
+                self.start = now;
+            }
+            _ => {
+                if val >> 30 & 1 != 0 {
+                    self.irq = false;
+                }
+            }
         }
     }
 }
@@ -466,6 +532,7 @@ impl Default for Ape {
             ptimer: DownTimer::default(),
             wdt: DownTimer::default(),
             gtimer: GlobalTimer::default(),
+            tmr: TegraTimer::default(),
         }
     }
 }
@@ -590,6 +657,7 @@ impl Ape {
         let mut l = [false; NUM_IRQS];
         l[INT_MBOX_FULL0] = self.amisc.get(MBOX_RECV) & MBOX_VALID != 0;
         l[INT_MBOX_FULL1] = self.amisc.get(MBOX_SEND) & MBOX_VALID != 0;
+        l[INT_AMISC_TMR] = self.tmr.irq;
         l
     }
 
@@ -613,12 +681,18 @@ impl Ape {
         self.ptimer.update(c);
         self.wdt.update(c);
         self.gtimer.update(c);
+        self.tmr.update(clock.us());
     }
 
     /// Emulated tick of the next private timer event (for idle skipping).
     pub fn next_timer_tick(&self, clock: &crate::soc::Clock) -> Option<u64> {
-        let next = [self.ptimer.deadline(), self.wdt.deadline(), self.gtimer.deadline()].into_iter().flatten().min()?;
-        Some((next as u128 * clock.ticks_per_us as u128 / PERIPH_MHZ as u128) as u64 + 1)
+        let private = [self.ptimer.deadline(), self.wdt.deadline(), self.gtimer.deadline()]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|c| (c as u128 * clock.ticks_per_us as u128 / PERIPH_MHZ as u128) as u64 + 1);
+        let tmr = self.tmr.deadline().map(|us| us * clock.ticks_per_us);
+        [private, tmr].into_iter().flatten().min()
     }
 
     /// The ADSP's IRQ input.
@@ -627,6 +701,9 @@ impl Ape {
     }
 
     fn amisc_write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
+        if off == AMISC_TMR_PTV || off == AMISC_TMR_PCR {
+            return self.tmr.write(off, val, ctx.clock.us());
+        }
         let was = self.amisc.get(off);
         self.amisc.set(off, val);
         if self.lle {
@@ -769,6 +846,10 @@ impl Mmio for Ape {
         }
         if (AGIC_DIST_OFF..AGIC_CPU_OFF).contains(&off) {
             return self.agic.dist_read(off - AGIC_DIST_OFF, cpu_of(ctx), &l);
+        }
+        if off == AMISC_TMR_PTV || off == AMISC_TMR_PCR {
+            self.tmr.update(ctx.clock.us());
+            return self.tmr.read(off, ctx.clock.us());
         }
         self.amisc.get(off)
     }
@@ -913,5 +994,39 @@ mod tests {
         assert!(!a.adsp_irq_line());
         let next = a.next_timer_tick(&clock).unwrap();
         assert!((1900..=2100).contains(&next), "{}", next);
+    }
+
+    #[test]
+    fn amisc_timer_interrupts_the_host() {
+        let mut mem = PhysMem {
+            irom: Ram::new(0x100),
+            iram: Ram::new(0x100),
+            dram: SparseRam::new(0x1000),
+            tzram: Ram::new(0x100),
+            irom_enabled: false,
+            code_pages: Default::default(),
+            code_pages_a64: Default::default(),
+        };
+        let mut clock = Clock { ticks: 0, ticks_per_us: 1 };
+        let mut sig = Signals::default();
+        let mut a = Ape::default();
+        a.agic.dist_write(GICD_CTLR, 1);
+        a.agic.dist_write(GICD_ISENABLER + 8, 1 << (INT_AMISC_TMR - 64));
+        a.agic.cpu_write(CPU_HOST, GICC_CTLR, 1);
+        // 100 us, periodic
+        let mut ctx = Ctx { mem: &mut mem, clock: &clock, sig: &mut sig, cpu: 3, iommu: None };
+        a.write(AMISC_TMR_PTV, 1 << 31 | 1 << 30 | 99, &mut ctx);
+        clock.ticks = 50;
+        a.update_timers(&clock);
+        assert!(!a.host_irq_line());
+        assert_eq!(a.next_timer_tick(&clock), Some(100));
+        clock.ticks = 130;
+        a.update_timers(&clock);
+        assert!(a.host_irq_line() && !a.adsp_irq_line());
+        let mut ctx = Ctx { mem: &mut mem, clock: &clock, sig: &mut sig, cpu: 3, iommu: None };
+        assert_eq!(a.read(AMISC_TMR_PCR, &mut ctx), 1 << 30 | 70);
+        a.write(AMISC_TMR_PCR, 1 << 30, &mut ctx);
+        assert!(!a.host_irq_line());
+        assert_eq!(a.next_timer_tick(&clock), Some(200));
     }
 }
