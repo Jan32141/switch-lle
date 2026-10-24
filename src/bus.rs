@@ -249,6 +249,8 @@ pub const DEFAULT_MMIO_LATENCY: u64 = 40;
 pub struct Bus {
     /// The line of ADSP OS log output being collected.
     adsp_log: Vec<u8>,
+    /// 256-byte blocks of ADSP MMIO already logged.
+    adsp_mmio_seen: std::collections::HashSet<u32>,
     pub mem: PhysMem,
     pub dev: Devices,
     pub clock: Clock,
@@ -298,6 +300,7 @@ impl Bus {
             mmio_latency: DEFAULT_MMIO_LATENCY,
             unmapped: BTreeMap::new(),
             adsp_log: Vec::new(),
+            adsp_mmio_seen: Default::default(),
         }
     }
 
@@ -581,6 +584,7 @@ impl Bus {
 
     /// A read issued by the ADSP core (post its own ARM MMU).
     pub fn adsp_read(&mut self, ipa: u32, size: u32) -> u32 {
+        self.note_adsp_mmio(ipa, None);
         let ipa = Self::adsp_alias(ipa);
         if (ape::AMISC_BASE as u32..ape::AGIC_END as u32).contains(&ipa) {
             let off = ipa - ape::AMISC_BASE as u32;
@@ -599,6 +603,7 @@ impl Bus {
 
     /// A write issued by the ADSP core.
     pub fn adsp_write(&mut self, ipa: u32, size: u32, val: u32) {
+        self.note_adsp_mmio(ipa, Some(val));
         let ipa = Self::adsp_alias(ipa);
         if (ape::AMISC_BASE as u32..ape::AGIC_END as u32).contains(&ipa) {
             let off = ipa - ape::AMISC_BASE as u32;
@@ -638,6 +643,17 @@ impl Bus {
                 None => 0,
             })
             .collect()
+    }
+
+    /// Log the first ADSP access to each 256-byte block outside DRAM.
+    fn note_adsp_mmio(&mut self, ipa: u32, write: Option<u32>) {
+        if ipa >= 0x8000_0000 || !self.adsp_mmio_seen.insert(ipa >> 8) {
+            return;
+        }
+        match write {
+            Some(v) => crate::debug!("ADSP: first access to {:#x}: write {:#x}", ipa, v),
+            None => crate::debug!("ADSP: first access to {:#x}: read", ipa),
+        }
     }
 
     fn note_adsp_unmapped(&mut self, ipa: u32) {

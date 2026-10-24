@@ -727,6 +727,10 @@ impl Mmio for Ape {
         if (A9_PRIV_OFF..A9_PRIV_OFF + 0x1000).contains(&off) {
             return self.priv_read(off - A9_PRIV_OFF, ctx.clock);
         }
+        // GICD_ITARGETSR0..7 read as the reading CPU's own mask.
+        if (AGIC_DIST_OFF + GICD_ITARGETSR..AGIC_DIST_OFF + GICD_ITARGETSR + 0x20).contains(&off) {
+            return 0x0101_0101 << cpu_of(ctx);
+        }
         if (AGIC_CPU_OFF..AGIC_CPU_OFF + 0x1000).contains(&off) {
             return self.cpu_read(cpu_of(ctx), off - AGIC_CPU_OFF);
         }
