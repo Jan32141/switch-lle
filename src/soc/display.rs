@@ -133,6 +133,9 @@ impl Mmio for Display {
                 crate::debug!("DC: window {} framebuffer at {:#x}", (b'A' + w as u8) as char, val);
             }
         } else {
+            if off == CMD_GENERAL_INCR_SYNCPT || off == CMD_CONT_SYNCPT_VSYNC {
+                crate::debug!("display: {} <- {:#x}", if off == 0 { "GENERAL_INCR_SYNCPT" } else { "CONT_SYNCPT_VSYNC" }, val);
+            }
             if off == CMD_GENERAL_INCR_SYNCPT {
                 self.syncpt_incrs.push((val & 0xff) as usize);
             }

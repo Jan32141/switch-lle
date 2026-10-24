@@ -69,6 +69,9 @@ impl Host1x {
 
     /// Increment syncpoint `id` (from the CPU or a device).
     pub fn incr(&mut self, id: usize) {
+        if id < NUM_SYNCPTS && self.value[id] < 4 {
+            crate::debug!("host1x: syncpoint {} incremented to {}", id, self.value[id] + 1);
+        }
         if id < NUM_SYNCPTS {
             self.value[id] = self.value[id].wrapping_add(1);
             self.check(id);
@@ -94,6 +97,7 @@ impl Host1x {
         if let Some(i) = index(off, SYNCPT, NUM_SYNCPTS) {
             self.value[i] = val;
         } else if let Some(i) = index(off, INT_THRESH, NUM_SYNCPTS) {
+            crate::debug!("host1x: syncpoint {} threshold {} (now {})", i, val, self.value[i]);
             self.thresh[i] = val;
             // A threshold that is already reached does not fire by itself;
             // the status is re-evaluated on the next increment.
@@ -110,6 +114,7 @@ impl Host1x {
         } else if let Some(w) = index(off, INT_DISABLE, WORDS) {
             self.enable[w] &= !val;
         } else {
+            crate::debug!("host1x: w {:#x} <- {:#x}", off, val);
             self.regs.set(off, val);
         }
     }
