@@ -599,6 +599,12 @@ impl Core {
                     for w in b.chunks_exact(4) {
                         extra += &format!(" {:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
                     }
+                    if svc == 0x21 {
+                        for (a, n) in ipcnames::nvdrv_reply(asid, self.id) {
+                            let d = self.read_el0_bytes(bus, a, n.min(0x80) as usize);
+                            extra += &format!(" out[{}] {}", n, ipcnames::hex_words(&d));
+                        }
+                    }
                 }
                 crate::info!(
                     "SVC ret core{} asid {:#x} t{:x} pc {:#x} svc {:#04x} -> x0={:#x} x1={:#x} x2={:#x}{}",

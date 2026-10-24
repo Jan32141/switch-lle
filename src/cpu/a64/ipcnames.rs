@@ -82,3 +82,71 @@ pub fn reply(asid: u64, core: usize, tls: &[u8]) {
 pub fn name_of(asid: u64, h: u32) -> Option<String> {
     NAMES.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&(asid, h)).cloned()
 }
+
+/// (address space, core) -> out buffers of a pending nvdrv ioctl.
+static NV_OUT: Mutex<Option<HashMap<(u64, usize), Vec<(u64, u64)>>>> = Mutex::new(None);
+
+/// The buffers of a HIPC request: (in buffers, out buffers) as
+/// (address, size), from the X/A (in) and B/C (out) descriptors.
+fn buffers(w: &[u32]) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let (mut ins, mut outs) = (Vec::new(), Vec::new());
+    if w.len() < 2 {
+        return (ins, outs);
+    }
+    let (nx, na, nb) = ((w[0] >> 16) & 0xf, (w[0] >> 20) & 0xf, (w[0] >> 24) & 0xf);
+    let mut i = 2;
+    if w[1] >> 31 != 0 {
+        let d = w.get(2).copied().unwrap_or(0);
+        i += 1 + (d & 1) as usize * 2 + ((d >> 1) & 0xf) as usize + ((d >> 5) & 0xf) as usize;
+    }
+    for _ in 0..nx {
+        let (Some(&a), Some(&b)) = (w.get(i), w.get(i + 1)) else { break };
+        let addr = b as u64 | (((a >> 12) & 0xf) as u64) << 32 | (((a >> 6) & 7) as u64) << 36;
+        ins.push((addr, (a >> 16) as u64));
+        i += 2;
+    }
+    for k in 0..(na + nb) {
+        let (Some(&s), Some(&l), Some(&h)) = (w.get(i), w.get(i + 1), w.get(i + 2)) else { break };
+        let addr = l as u64 | (((h >> 28) & 0xf) as u64) << 32 | (((h >> 2) & 7) as u64) << 36;
+        let size = s as u64 | (((h >> 24) & 0xf) as u64) << 32;
+        if k < na { ins.push((addr, size)) } else { outs.push((addr, size)) }
+        i += 3;
+    }
+    // C descriptors sit after the raw data.
+    let c = (w[1] >> 10) & 0xf;
+    let raw_end = i + (w[1] & 0x3ff) as usize;
+    let nc = match c { 0 | 1 => 0, 2 => 1, n => n as usize - 2 };
+    for k in 0..nc {
+        let (Some(&l), Some(&h)) = (w.get(raw_end + 2 * k), w.get(raw_end + 2 * k + 1)) else { break };
+        outs.push((l as u64 | ((h & 0xffff) as u64) << 32, (h >> 16) as u64));
+    }
+    (ins, outs)
+}
+
+/// An nvdrv Ioctl request (commands 1, 11, 12) on `handle`: the in
+/// buffers to dump now; the out buffers are kept for the reply.
+pub fn nvdrv_ioctl(asid: u64, core: usize, handle: u32, tls: &[u8]) -> Vec<(u64, u64)> {
+    let w = words(tls);
+    let is_nv = name_of(asid, handle).is_some_and(|n| n.starts_with("nvdrv"));
+    if !is_nv || !matches!(cmif_command(&w), Some(1 | 11 | 12)) {
+        return Vec::new();
+    }
+    let (ins, outs) = buffers(&w);
+    let outs = outs.into_iter().filter(|b| b.1 != 0).collect();
+    NV_OUT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert((asid, core), outs);
+    ins.into_iter().filter(|b| b.1 != 0).collect()
+}
+
+/// The out buffers of the nvdrv ioctl pending on `core`.
+pub fn nvdrv_reply(asid: u64, core: usize) -> Vec<(u64, u64)> {
+    NV_OUT.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&(asid, core))).unwrap_or_default()
+}
+
+/// Hex words of an ioctl buffer for the trace.
+pub fn hex_words(b: &[u8]) -> String {
+    b.chunks(4).map(|w| {
+        let mut a = [0u8; 4];
+        a[..w.len()].copy_from_slice(w);
+        format!("{:x}", u32::from_le_bytes(a))
+    }).collect::<Vec<_>>().join(" ")
+}
