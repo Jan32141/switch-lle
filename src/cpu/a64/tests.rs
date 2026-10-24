@@ -591,6 +591,42 @@ fn simd_shift_right_narrow() {
 }
 
 #[test]
+fn simd_saturating_narrow_and_scalar_by_element() {
+    need_toolchain!();
+    let m = run("
+    _start:
+        // v1.2d = { 0x7fff_ffff_ffff (saturates), -0x300 }
+        mov x0, #0x7fffffffffff
+        mov x1, #-0x300
+        fmov d1, x0
+        mov v1.d[1], x1
+        sqrshrn v2.2s, v1.2d, #8
+        mov x2, v2.d[0]
+        // unsigned saturation of a negative input is 0
+        sqshrun v3.2s, v1.2d, #8
+        mov x3, v3.d[0]
+        // rounding: 0x180 >> 8 rounds to 2
+        mov x4, #0x180
+        fmov d4, x4
+        uqrshrn s5, d4, #8
+        fmov w5, s5
+        // fmla s3, s1, v0.s[2]: 1 + 2 * 3
+        fmov s6, #2.0
+        fmov s7, #1.0
+        movi v8.4s, #0
+        fmov s9, #3.0
+        mov v8.s[2], v9.s[0]
+        fmla s7, s6, v8.s[2]
+        fmov w6, s7
+        hlt #0
+    ");
+    assert_eq!(x(&m, 2), 0xffff_fffd_7fff_ffff);
+    assert_eq!(x(&m, 3), 0x0000_0000_ffff_ffff);
+    assert_eq!(x(&m, 5), 2);
+    assert_eq!(x(&m, 6), 7.0f32.to_bits() as u64);
+}
+
+#[test]
 fn simd_scalar_fp_to_int() {
     need_toolchain!();
     let m = run("

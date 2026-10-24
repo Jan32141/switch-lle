@@ -398,6 +398,9 @@ impl Core {
         if i & 0xdf3e_0c00 == 0x5e20_0800 {
             return self.simd_two_misc(i, true);
         }
+        if i & 0xdf00_0400 == 0x5f00_0000 {
+            return self.scalar_by_element(i);
+        }
         Err(self.undefined())
     }
 
@@ -1486,18 +1489,37 @@ impl Core {
                 }
                 self.vreg[rd as usize] = out;
             }
-            (false, 0b10000) if !scalar => {
-                // SHRN / SHRN2 (immh selects the destination size)
-                if esize_log == 3 {
+            (_, 0b10000..=0b10011) => {
+                // Narrowing shifts (immh selects the destination size):
+                // SHRN / RSHRN, SQSHRUN / SQRSHRUN (U=1, opcode 1000x),
+                // SQSHRN / SQRSHRN / UQSHRN / UQRSHRN (opcode 1001x); the
+                // low opcode bit rounds. Scalar forms write one element.
+                if esize_log == 3 || (scalar && !u && opcode & 0b10 == 0) {
                     return Err(self.undefined());
                 }
                 let src_eb = eb * 2;
+                let round = if opcode & 1 != 0 { 1i128 << (shr - 1) } else { 0 };
+                let (smin, smax) = (-(1i128 << (ebits - 1)), (1i128 << (ebits - 1)) - 1);
+                let narrow = |a: u64| -> u64 {
+                    match (u, opcode >> 1 & 1) {
+                        // SHRN / RSHRN: truncate.
+                        (false, 0) => (((a as i128 + round) >> shr) as u64) & m,
+                        // SQSHRUN / SQRSHRUN: signed in, unsigned saturated out.
+                        (true, 0) => ((sx(a, src_eb) as i128 + round) >> shr).clamp(0, m as i128) as u64,
+                        (false, _) => (((sx(a, src_eb) as i128 + round) >> shr).clamp(smin, smax) as u64) & m,
+                        (true, _) => ((a as i128 + round) >> shr).min(m as i128) as u64,
+                    }
+                };
+                if scalar {
+                    let r = narrow(self.velem(rn, 0, src_eb));
+                    self.set_vscalar(rd, eb, r as u128);
+                    return Ok(());
+                }
                 let part = if bit(i, 30) { 1 } else { 0 };
                 let lanes = 8 / eb;
                 let mut v = if part == 0 { 0 } else { self.vreg[rd as usize] };
                 for e in 0..lanes {
-                    let a = self.velem(rn, e, src_eb);
-                    let r = (a >> shr) & m;
+                    let r = narrow(self.velem(rn, e, src_eb));
                     let sh = (part * lanes + e) * eb * 8;
                     v = (v & !((m as u128) << sh)) | ((r as u128) << sh);
                 }
@@ -1720,6 +1742,53 @@ impl Core {
             _ => return Err(self.undefined()),
         }
         self.vfinish(rd, q);
+        Ok(())
+    }
+
+    /// Scalar x indexed element: FMUL / FMULX / FMLA / FMLS and
+    /// SQDMULH / SQRDMULH with one operand taken from a vector lane.
+    fn scalar_by_element(&mut self, i: u32) -> Exec {
+        let u = bit(i, 29);
+        let size = bits(i, 23, 22);
+        let l = bits(i, 21, 21);
+        let mbit = bits(i, 20, 20);
+        let rm_lo = bits(i, 19, 16);
+        let opcode = bits(i, 15, 12);
+        let h = bits(i, 11, 11);
+        let rn = bits(i, 9, 5);
+        let rd = bits(i, 4, 0);
+        match (u, opcode) {
+            (false, 0b1001) | (true, 0b1001) | (false, 0b0001) | (false, 0b0101) if size >= 2 => {
+                let sz = size == 3;
+                let (eb, index) = if sz { (8, h as usize) } else { (4, ((h << 1) | l) as usize) };
+                if sz && l == 1 {
+                    return Err(self.undefined());
+                }
+                let rm = (mbit << 4) | rm_lo;
+                let to = |v: u64| if sz { f64::from_bits(v) } else { f32::from_bits(v as u32) as f64 };
+                let from = |f: f64| if sz { f.to_bits() } else { (f as f32).to_bits() as u64 };
+                let (a, b, d) = (to(self.velem(rn, 0, eb)), to(self.velem(rm, index, eb)), to(self.velem(rd, 0, eb)));
+                let r = match opcode {
+                    0b1001 if u => fmulx(a, b),
+                    0b1001 => a * b,
+                    0b0001 => a.mul_add(b, d),
+                    _ => (-a).mul_add(b, d),
+                };
+                self.set_vscalar(rd, eb, from(r) as u128);
+            }
+            (false, 0b1100) | (false, 0b1101) if size == 1 || size == 2 => {
+                let (eb, index, rm) = if size == 1 {
+                    (2usize, ((h << 2) | (l << 1) | mbit) as usize, rm_lo)
+                } else {
+                    (4, ((h << 1) | l) as usize, (mbit << 4) | rm_lo)
+                };
+                let bits_e = (eb * 8) as u32;
+                let p = 2 * sx(self.velem(rn, 0, eb), eb) as i128 * sx(self.velem(rm, index, eb), eb) as i128;
+                let p = if opcode == 0b1101 { p + (1i128 << (bits_e - 1)) } else { p };
+                self.set_vscalar(rd, eb, (sat(p >> bits_e, true, bits_e) & emask(eb)) as u128);
+            }
+            _ => return Err(self.undefined()),
+        }
         Ok(())
     }
 
