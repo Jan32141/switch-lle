@@ -91,6 +91,8 @@ pub struct A9 {
     pub halted: bool,
     /// WFI: sleeping until an interrupt is pending.
     pub waiting: bool,
+    /// The event register (WFE/SEV).
+    event: bool,
     pub irq_line: bool,
     pub fiq_line: bool,
     // CP15
@@ -149,6 +151,7 @@ impl A9 {
             instructions: 0,
             halted: true,
             waiting: false,
+            event: false,
             irq_line: false,
             fiq_line: false,
             sctlr: 0x00c5_0078,

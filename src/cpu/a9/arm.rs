@@ -147,8 +147,13 @@ impl A9 {
 
     /// NOP, YIELD, WFE, WFI, SEV, DBG.
     pub(super) fn hint(&mut self, h: u32) {
-        if h == 3 {
-            self.waiting = true;
+        match h {
+            // WFE: sleep unless an event is latched (interrupts also wake).
+            2 if self.event => self.event = false,
+            2 | 3 => self.waiting = true,
+            // SEV: on a single core it only latches our own event.
+            4 => self.event = true,
+            _ => {}
         }
     }
 
