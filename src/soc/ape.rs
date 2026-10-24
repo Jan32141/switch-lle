@@ -105,9 +105,14 @@ const PPI_WATCHDOG: usize = 30;
 const PPI_AGIC: usize = 31;
 /// AMISC timer (Tegra TMR layout): PTV, PCR. The host's audio service runs
 /// its frame tick on it; its interrupt is AGIC 87 (the one the host enables
-/// when it programs the timer).
+/// when it programs the timer). The host acknowledges it through a
+/// write-1-to-clear status at +0x820 gated by an enable mask at +0x824;
+/// the timer is bit 8 (the bit the host enables).
 const AMISC_TMR_PTV: u32 = 0x800;
 const AMISC_TMR_PCR: u32 = 0x804;
+const AMISC_TMR_STATUS: u32 = 0x820;
+const AMISC_TMR_ENABLE: u32 = 0x824;
+const TMR_STATUS_BIT: u32 = 1 << 8;
 const INT_AMISC_TMR: usize = 87;
 /// PERIPHCLK of the ADSP's private timers (assumed: half a 600 MHz core).
 const PERIPH_MHZ: u64 = 300;
@@ -270,6 +275,7 @@ pub struct Ape {
     wdt: DownTimer,
     gtimer: GlobalTimer,
     tmr: TegraTimer,
+    reads_logged: u32,
 }
 
 /// A9 private timer / watchdog: counts down at PERIPHCLK / (prescaler + 1).
@@ -533,6 +539,7 @@ impl Default for Ape {
             wdt: DownTimer::default(),
             gtimer: GlobalTimer::default(),
             tmr: TegraTimer::default(),
+            reads_logged: 0,
         }
     }
 }
@@ -657,7 +664,7 @@ impl Ape {
         let mut l = [false; NUM_IRQS];
         l[INT_MBOX_FULL0] = self.amisc.get(MBOX_RECV) & MBOX_VALID != 0;
         l[INT_MBOX_FULL1] = self.amisc.get(MBOX_SEND) & MBOX_VALID != 0;
-        l[INT_AMISC_TMR] = self.tmr.irq;
+        l[INT_AMISC_TMR] = self.tmr.irq && self.amisc.get(AMISC_TMR_ENABLE) & TMR_STATUS_BIT != 0;
         l
     }
 
@@ -702,7 +709,15 @@ impl Ape {
 
     fn amisc_write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
         if off == AMISC_TMR_PTV || off == AMISC_TMR_PCR {
+            crate::debug!("ADSP: {} AMISC {:#x} <- {:#x}", if cpu_of(ctx) == CPU_ADSP { "DSP" } else { "host" }, off, val);
             return self.tmr.write(off, val, ctx.clock.us());
+        }
+        if off == AMISC_TMR_STATUS {
+            self.tmr.update(ctx.clock.us());
+            if val & TMR_STATUS_BIT != 0 {
+                self.tmr.irq = false;
+            }
+            return;
         }
         let was = self.amisc.get(off);
         self.amisc.set(off, val);
@@ -850,6 +865,14 @@ impl Mmio for Ape {
         if off == AMISC_TMR_PTV || off == AMISC_TMR_PCR {
             self.tmr.update(ctx.clock.us());
             return self.tmr.read(off, ctx.clock.us());
+        }
+        if off == AMISC_TMR_STATUS {
+            self.tmr.update(ctx.clock.us());
+            return if self.tmr.irq { TMR_STATUS_BIT } else { 0 };
+        }
+        if (0x800..0x900).contains(&off) && self.reads_logged < 64 {
+            self.reads_logged += 1;
+            crate::debug!("ADSP: {} reads AMISC {:#x} = {:#x}", if cpu_of(ctx) == CPU_ADSP { "DSP" } else { "host" }, off, self.amisc.get(off));
         }
         self.amisc.get(off)
     }
@@ -1015,6 +1038,7 @@ mod tests {
         a.agic.cpu_write(CPU_HOST, GICC_CTLR, 1);
         // 100 us, periodic
         let mut ctx = Ctx { mem: &mut mem, clock: &clock, sig: &mut sig, cpu: 3, iommu: None };
+        a.write(AMISC_TMR_ENABLE, TMR_STATUS_BIT, &mut ctx);
         a.write(AMISC_TMR_PTV, 1 << 31 | 1 << 30 | 99, &mut ctx);
         clock.ticks = 50;
         a.update_timers(&clock);
@@ -1025,8 +1049,10 @@ mod tests {
         assert!(a.host_irq_line() && !a.adsp_irq_line());
         let mut ctx = Ctx { mem: &mut mem, clock: &clock, sig: &mut sig, cpu: 3, iommu: None };
         assert_eq!(a.read(AMISC_TMR_PCR, &mut ctx), 1 << 30 | 70);
-        a.write(AMISC_TMR_PCR, 1 << 30, &mut ctx);
+        assert_eq!(a.read(AMISC_TMR_STATUS, &mut ctx), TMR_STATUS_BIT);
+        a.write(AMISC_TMR_STATUS, !0, &mut ctx);
         assert!(!a.host_irq_line());
+        assert_eq!(a.read(AMISC_TMR_STATUS, &mut ctx), 0);
         assert_eq!(a.next_timer_tick(&clock), Some(200));
     }
 }
