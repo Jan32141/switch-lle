@@ -128,6 +128,8 @@ pub struct A9 {
     pub watch: Vec<(u32, u64)>,
     /// Translation faults so far (only the first few are logged).
     faults: u64,
+    /// Undefined-instruction and abort exceptions so far.
+    aborts: u64,
 }
 
 impl Default for A9 {
@@ -180,6 +182,7 @@ impl A9 {
             trace: false,
             watch: Vec::new(),
             faults: 0,
+            aborts: 0,
         }
     }
 
@@ -275,6 +278,15 @@ impl A9 {
             VEC_FIQ => MODE_FIQ,
             _ => MODE_SVC,
         };
+        if matches!(vector, VEC_UNDEF | VEC_PABT | VEC_DABT) {
+            self.aborts += 1;
+            if self.aborts <= 8 {
+                crate::info!(
+                    "ADSP: exception {:#x} at {:#x} (dfar {:#x} dfsr {:#x} ifar {:#x} ifsr {:#x}) {}",
+                    vector, self.cur_pc, self.dfar, self.dfsr, self.ifar, self.ifsr, self.reg_summary()
+                );
+            }
+        }
         let old = self.cpsr;
         self.switch_mode(mode);
         self.set_spsr(old);
@@ -437,7 +449,6 @@ impl A9 {
         self.ifsr = f.fsr;
         self.ifar = f.addr;
         let ret = self.cur_pc.wrapping_add(4);
-        crate::debug!("ADSP: prefetch abort at {:#x}", f.addr);
         self.exception(VEC_PABT, ret);
     }
 
