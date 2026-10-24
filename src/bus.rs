@@ -252,6 +252,8 @@ pub const DEFAULT_MMIO_LATENCY: u64 = 40;
 pub struct Bus {
     /// The line of ADSP OS log output being collected.
     adsp_log: Vec<u8>,
+    /// SL_ADSP_IPA_WATCH: an ADSP address whose physical page writes are logged.
+    adsp_ipa_watch: Option<u32>,
     /// 256-byte blocks of ADSP MMIO already logged.
     adsp_mmio_seen: std::collections::HashSet<u32>,
     pub mem: PhysMem,
@@ -303,6 +305,9 @@ impl Bus {
             mmio_latency: DEFAULT_MMIO_LATENCY,
             unmapped: BTreeMap::new(),
             adsp_log: Vec::new(),
+            adsp_ipa_watch: std::env::var("SL_ADSP_IPA_WATCH")
+                .ok()
+                .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()),
             adsp_mmio_seen: Default::default(),
         }
     }
@@ -368,6 +373,7 @@ impl Bus {
         if addr >= DRAM_BASE {
             let off = addr - DRAM_BASE;
             if off + size as u64 <= self.mem.dram.size() {
+                crate::memory::watch_hit(off, size, ["core0", "core1", "core2", "core3", "bpmp", "dma", "adsp"].get(cpu).copied().unwrap_or("?"), val);
                 return self.mem.dram.write(off, size, val);
             }
         } else if addr >= IRAM_BASE && addr + size as u64 <= IRAM_BASE + IRAM_SIZE {
@@ -603,6 +609,14 @@ impl Bus {
 
     /// A write issued by the ADSP core.
     pub fn adsp_write(&mut self, ipa: u32, size: u32, val: u32) {
+        if let Some(w) = self.adsp_ipa_watch {
+            if ipa & !0xfff == w & !0xfff && crate::memory::WATCH.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                if let Some(pa) = self.adsp_translate(w) {
+                    crate::info!("WATCH: ADSP {:#x} is {:#x}", w, pa);
+                    crate::memory::WATCH.store(pa - DRAM_BASE + 1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
         self.note_adsp_mmio(ipa, Some(val));
         if (ape::ADSP_PERIPH_BASE..ape::ADSP_PERIPH_END).contains(&ipa) {
             return self.dev.ape.dsp_priv_write(ipa - ape::ADSP_PERIPH_BASE, val, &self.clock);
@@ -662,7 +676,17 @@ impl Bus {
         let page = ipa as u64 & !0xfff;
         let n = self.unmapped.entry(page).or_insert(0);
         if *n == 0 {
-            crate::warn!("ADSP: access to unmapped IPA {:#x}", ipa);
+            let asid = self.dev.mc.peek_reg(mc::MC_SMMU_APE_ASID);
+            let pd = self.dev.mc.smmu_client_pd(mc::MC_SMMU_APE_ASID).map(|p| p[0]);
+            let pde = pd.map(|pd| {
+                let mut w = [0u8; 4];
+                self.mem.read_bytes(pd + ((ipa as u64 >> 22) & 0x3ff) * 4, &mut w);
+                u32::from_le_bytes(w)
+            });
+            crate::warn!(
+                "ADSP: access to unmapped IPA {:#x} (APE ASID reg {:#x}, pd {:x?}, pde {:x?})",
+                ipa, asid, pd, pde
+            );
         }
         *n += 1;
     }

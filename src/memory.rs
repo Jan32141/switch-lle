@@ -131,6 +131,7 @@ impl SparseRam {
     }
 
     pub fn write_bytes(&mut self, mut off: u64, data: &[u8]) {
+        watch_hit(off, data.len(), "bulk", u64::from_le_bytes(data.iter().chain([0u8; 8].iter()).take(8).copied().collect::<Vec<_>>().try_into().unwrap()));
         let mut done = 0;
         while done < data.len() {
             let idx = (off >> CHUNK_SHIFT) as usize;
@@ -154,5 +155,17 @@ mod tests {
         assert_eq!(r.read(CHUNK_SIZE as u64 - 2, 4), 0xaabbccdd);
         assert_eq!(r.read(CHUNK_SIZE as u64, 1), 0xbb);
         assert_eq!(r.read(500_000, 8), 0);
+    }
+}
+
+/// Debug write watch on one DRAM offset (+1; 0 = off).
+pub static WATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Log a write covering the watched DRAM offset.
+#[inline]
+pub fn watch_hit(off: u64, size: usize, who: &str, val: u64) {
+    let w = WATCH.load(std::sync::atomic::Ordering::Relaxed);
+    if w != 0 && (off..off + size as u64).contains(&(w - 1)) {
+        crate::info!("WATCH: {} writes {:#x} bytes at DRAM+{:#x} (value {:#x})", who, size, off, val);
     }
 }

@@ -96,7 +96,7 @@ impl Core {
                         self.stopped = true;
                     }
                 }
-                if self.trace_svc && self.el == 0 {
+                if self.trace_svc && self.el == 0 && self.trace_svc_asid.is_none_or(|a| a == self.ttbr0[1] >> 48) {
                     let asid = self.ttbr0[1] >> 48;
                     let mut extra = String::new();
                     if imm == 0x27 {

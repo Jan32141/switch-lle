@@ -61,6 +61,11 @@ impl Mc {
     /// ASID in [6:0]; clients with 34-bit addresses (the GPU, display, ...)
     /// get one ASID per 4 GiB, byte `t` for IOVA bits 33:32 = t, as
     /// Horizon's kernel programs them.
+    /// A register's current value (diagnostics).
+    pub fn peek_reg(&self, off: u32) -> u32 {
+        self.regs.get(off)
+    }
+
     pub fn smmu_client_pd(&self, client_asid_reg: u32) -> Option<[u64; 4]> {
         if self.regs.get(MC_SMMU_CONFIG) & 1 == 0 {
             return None;

@@ -140,6 +140,8 @@ pub struct Core {
     pub trace: bool,
     /// Log supervisor calls made from EL0 (Horizon system calls).
     pub trace_svc: bool,
+    /// Only trace the system calls of this address space.
+    pub trace_svc_asid: Option<u64>,
     /// Log EL0 instructions of (ASID, [lo, hi)).
     pub trace_el0: Option<(u64, u64, u64)>,
     /// `--trace-el0-at`: (pc, trace) — start that EL0 trace once any core
@@ -232,6 +234,7 @@ impl Core {
             instructions: 0,
             trace: false,
             trace_svc: false,
+            trace_svc_asid: None,
             trace_el0: None,
             trace_el0_at: None,
             stop_on_fatal: false,

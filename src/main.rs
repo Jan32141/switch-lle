@@ -77,10 +77,12 @@ DEBUG OUTPUT:
     --dump-emmc <file>             after the run, save the eMMC user area
                                    (sparse file)
     --trace-svc                    log Horizon system calls (SVC from EL0)
+    --trace-svc-asid <asid>        ... of one address space only
     --stop-on-fatal                stop when a process asks sm for fatal:u
     --trace-el0 <asid>:<lo>-<hi>   log every EL0 instruction of one address
                                    space in [lo, hi) (virtual addresses)
-    --trace-from <n>               start tracing after n instructions
+    --trace-from <n>               start tracing (and --trace-svc, and --log
+                                   levels above warn) after n instructions
     --trace-el0-at <pc>            start the --trace-el0 trace when a core reaches pc
     --trace-range <lo>-<hi>        only trace MMIO in [lo, hi)
     --fb-dump <file.png|.ppm>      write the display framebuffer on exit (and on Ctrl+C)
@@ -132,6 +134,8 @@ struct Options {
     no_timer_skip: bool,
     no_jit: bool,
     trace_svc: bool,
+    trace_svc_asid: Option<u64>,
+    log_level: Level,
     stop_on_fatal: bool,
     trace_el0: Option<(u64, u64, u64)>,
     mmio_latency: u64,
@@ -175,6 +179,8 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         no_timer_skip: false,
         no_jit: false,
         trace_svc: false,
+        trace_svc_asid: None,
+        log_level: Level::Info,
         stop_on_fatal: false,
         trace_el0: None,
         mmio_latency: switch_lle::bus::DEFAULT_MMIO_LATENCY,
@@ -270,6 +276,10 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--no-timer-skip" => o.no_timer_skip = true,
             "--no-jit" => o.no_jit = true,
             "--trace-svc" => o.trace_svc = true,
+            "--trace-svc-asid" => {
+                o.trace_svc = true;
+                o.trace_svc_asid = Some(parse_num(&next(&mut it, &a)?)?);
+            }
             "--stop-on-fatal" => o.stop_on_fatal = true,
             "--trace-el0" => {
                 let v = next(&mut it, &a)?;
@@ -309,6 +319,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
                     "trace" => Level::Trace,
                     other => return Err(format!("unknown log level '{}'", other)),
                 };
+                o.log_level = l;
                 log::set_level(l);
             }
             other => return Err(format!("unknown option '{}'", other)),
@@ -600,7 +611,8 @@ fn main() -> ExitCode {
         c.tracepoints = o.log_a64.clone();
         c.dumps = o.dump_a64.clone();
         c.stop_on_undef = o.stop_on_undef;
-        c.trace_svc = o.trace_svc;
+        c.trace_svc = o.trace_svc && !tracing_deferred;
+        c.trace_svc_asid = o.trace_svc_asid;
         c.stop_on_fatal = o.stop_on_fatal;
         c.trace_el0 = if tracing_deferred || o.trace_el0_at.is_some() { None } else { o.trace_el0 };
         c.trace_el0_at = o.trace_el0_at.zip(o.trace_el0);
@@ -612,6 +624,8 @@ fn main() -> ExitCode {
     let t0 = std::time::Instant::now();
     let mut reason = None;
     if tracing_deferred {
+        // Quiet until then: debug logging costs as much as tracing.
+        log::set_level(o.log_level.min(Level::Warn));
         let r = m.run(Some(o.trace_from));
         if r != StopReason::InstructionLimit || o.max_instr.is_some_and(|max| max <= o.trace_from) {
             reason = Some(r);
@@ -619,7 +633,9 @@ fn main() -> ExitCode {
         m.bpmp.trace = o.trace_bpmp;
         m.adsp.trace = o.trace_adsp;
         m.bus.trace_mmio = o.trace_mmio;
+        log::set_level(o.log_level);
         for c in m.cores.iter_mut() {
+            c.trace_svc = o.trace_svc;
             c.trace = o.trace_a64;
             c.trace_el0 = o.trace_el0;
         }
