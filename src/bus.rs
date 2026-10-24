@@ -209,6 +209,7 @@ impl Devices {
             self.gic.set_spi(*irq, self.display[i].interrupt_line());
         }
         self.gic.set_spi(host1x::SYNCPT_IRQ, self.host1x.interrupt_line());
+        self.gic.set_spi(gpu::GPU_NONSTALL_IRQ, self.gpu.nonstall_line());
     }
 
     /// Vertical blank of both display controllers: increment their vsync

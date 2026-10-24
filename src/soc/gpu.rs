@@ -128,6 +128,17 @@ const ENGINE_SYNCPT_ACTION: u32 = 0xb2;
 const ENGINE_REPORT_SEMAPHORE_A: u32 = 0x6c0;
 const ENGINE_REPORT_SEMAPHORE_D: u32 = 0x6c3;
 
+/// Runlist submit trigger (PFIFO 0x2638): the runlist bits written are set
+/// in FIFO_INTR_RUNLIST (0x2a00, write 1 to clear), which drives the
+/// non-stall interrupt; nvservices waits for it after each runlist update.
+/// Behaviour as in SciresM's tegra_qemu (hw/arm/tegra2/ahb/gpu/gpu.c).
+const FIFO_RUNLIST_SUBMIT: u32 = 0x2638;
+const FIFO_INTR_RUNLIST: u32 = 0x2a00;
+/// Cleared on runlist submit (tegra_qemu does the same).
+const RUNLIST_BUSY: u32 = 0x2_0290;
+/// Tegra interrupt number of the GPU's non-stall interrupt.
+pub const GPU_NONSTALL_IRQ: usize = 158;
+
 /// BAR1 accesses arrive at offsets from 16 MiB up (BAR0 is 16 MiB).
 pub const BAR1: u32 = 0x100_0000;
 
@@ -247,6 +258,11 @@ impl Gpu {
         }
     }
 
+    /// Level of the non-stall interrupt.
+    pub fn nonstall_line(&self) -> bool {
+        self.regs.get(FIFO_INTR_RUNLIST) != 0
+    }
+
     fn note(&mut self, off: u32, what: &str, v: u32) {
         if self.seen.insert(off) {
             crate::debug!("GPU {} {:#08x} ({}) {:#x}", what, off, unit(off), v);
@@ -305,10 +321,15 @@ impl Gpu {
             || off == FIFO_PBDMA_MAP0
             || (DEVICE_INFO..DEVICE_INFO + 4 * DEVICE_INFO_ENTRIES).contains(&off)
             || TOPOLOGY.iter().any(|t| t.0 == off);
-        if !read_only {
+        if !read_only && off != FIFO_INTR_RUNLIST {
             self.regs.set(off, val);
         }
         match off {
+            FIFO_RUNLIST_SUBMIT => {
+                self.regs.set(FIFO_INTR_RUNLIST, self.regs.get(FIFO_INTR_RUNLIST) | val);
+                self.regs.set(RUNLIST_BUSY, 0);
+            }
+            FIFO_INTR_RUNLIST => self.regs.set(off, self.regs.get(off) & !val),
             FECS_CPUCTL | FECS_CPUCTL_ALIAS if val & FALCON_CPUCTL_START != 0 => {
                 // The context switch firmware has initialised.
                 crate::debug!("GPU: FECS started");
@@ -685,5 +706,14 @@ mod tests {
         let mut g = Gpu::new();
         g.regs.set(FLUSH_FIRST, 1);
         assert_eq!(g.peek(FLUSH_FIRST), 0);
+    }
+
+    #[test]
+    fn runlist_submit_raises_nonstall() {
+        let mut g = Gpu::new();
+        g.store(FIFO_RUNLIST_SUBMIT, 1);
+        assert!(g.nonstall_line());
+        g.store(FIFO_INTR_RUNLIST, 1);
+        assert!(!g.nonstall_line());
     }
 }
