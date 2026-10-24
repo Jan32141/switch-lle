@@ -205,6 +205,9 @@ impl Devices {
         for id in self.gpu.syncpt_incrs.drain(..) {
             self.host1x.incr(id as usize);
         }
+        for (i, irq) in display::DC_IRQS.iter().enumerate() {
+            self.gic.set_spi(*irq, self.display[i].interrupt_line());
+        }
         self.gic.set_spi(host1x::SYNCPT_IRQ, self.host1x.interrupt_line());
     }
 
@@ -212,6 +215,7 @@ impl Devices {
     /// syncpoints.
     pub fn vblank(&mut self) {
         for i in 0..self.display.len() {
+            self.display[i].frame();
             if let Some(id) = self.display[i].vsync_syncpt() {
                 self.host1x.incr(id);
             }

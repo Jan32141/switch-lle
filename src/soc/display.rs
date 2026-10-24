@@ -16,6 +16,15 @@ const CMD_GENERAL_INCR_SYNCPT: u32 = 0x000;
 /// every vertical blank.
 const CMD_CONT_SYNCPT_VSYNC: u32 = 0x028 * 4;
 const CMD_STATE_CONTROL: u32 = 0x041 * 4;
+/// DC_CMD_INT_STATUS (write 1 to clear), INT_MASK, INT_ENABLE: [1] frame
+/// end, [2] vertical blank. The driver learns from these when a flip has
+/// been latched and completes its fences.
+const CMD_INT_STATUS: u32 = 0x037 * 4;
+const CMD_INT_ENABLE: u32 = 0x039 * 4;
+const INT_FRAME_END: u32 = 1 << 1;
+const INT_VBLANK: u32 = 1 << 2;
+/// Tegra interrupt numbers of DC A and DC B.
+pub const DC_IRQS: [usize; 2] = [73, 74];
 const CMD_DISPLAY_WINDOW_HEADER: u32 = 0x042 * 4;
 const WIN_FIRST: u32 = 0x700 * 4;
 const WIN_LAST: u32 = 0x8ff * 4;
@@ -48,6 +57,17 @@ pub struct FbInfo {
 impl Display {
     pub fn new() -> Display {
         Display { regs: RegFile::default(), win: Default::default(), syncpt_incrs: Vec::new() }
+    }
+
+    /// A frame has been scanned out: raise frame end and vertical blank.
+    pub fn frame(&mut self) {
+        let v = self.regs.get(CMD_INT_STATUS) | INT_FRAME_END | INT_VBLANK;
+        self.regs.set(CMD_INT_STATUS, v);
+    }
+
+    /// The controller's interrupt output.
+    pub fn interrupt_line(&self) -> bool {
+        self.regs.get(CMD_INT_STATUS) & self.regs.get(CMD_INT_ENABLE) != 0
     }
 
     /// The syncpoint to increment at vertical blank, when enabled.
@@ -138,6 +158,11 @@ impl Mmio for Display {
             }
             if off == CMD_GENERAL_INCR_SYNCPT {
                 self.syncpt_incrs.push((val & 0xff) as usize);
+            }
+            if off == CMD_INT_STATUS {
+                let v = self.regs.get(off) & !val;
+                self.regs.set(off, v);
+                return;
             }
             self.regs.set(off, val);
         }
