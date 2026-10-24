@@ -122,6 +122,8 @@ pub struct A9 {
     /// Unimplemented encodings already reported (encoding -> count).
     reported: std::collections::HashMap<u32, u32>,
     pub trace: bool,
+    /// Addresses whose execution is logged (with a hit count).
+    pub watch: Vec<(u32, u64)>,
     /// Translation faults so far (only the first few are logged).
     faults: u64,
 }
@@ -173,6 +175,7 @@ impl A9 {
             vfp: Default::default(),
             reported: Default::default(),
             trace: false,
+            watch: Vec::new(),
             faults: 0,
         }
     }
@@ -308,6 +311,18 @@ impl A9 {
         self.exception(VEC_UNDEF, ret);
     }
 
+    /// Log a hit on a watched address (the first 8 hits of each, then
+    /// every 1000th).
+    #[cold]
+    fn check_watch(&mut self, pc: u32) {
+        let Some(i) = self.watch.iter().position(|w| w.0 == pc) else { return };
+        self.watch[i].1 += 1;
+        let n = self.watch[i].1;
+        if n <= 8 || n % 1000 == 0 {
+            crate::info!("ADSP watch {:#x} hit {}: {}", pc, n, self.reg_summary());
+        }
+    }
+
     fn data_abort(&mut self, f: Fault) {
         self.dfsr = f.fsr;
         self.dfar = f.addr;
@@ -353,6 +368,9 @@ impl A9 {
     pub fn step(&mut self, mem: &mut impl A9Mem) {
         let pc = self.r[15];
         self.cur_pc = pc;
+        if !self.watch.is_empty() {
+            self.check_watch(pc & !1);
+        }
         if self.thumb() {
             let Ok(hw) = self.fetch16(mem, pc) else { return };
             if hw >> 11 >= 0x1d {

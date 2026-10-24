@@ -577,6 +577,14 @@ fn main() -> ExitCode {
     let tracing_deferred = o.trace_from > 0;
     m.bpmp.trace = o.trace_bpmp && !tracing_deferred;
     m.adsp.trace = o.trace_adsp && !tracing_deferred;
+    // SL_ADSP_WATCH=addr,addr,...: log when the ADSP executes these.
+    if let Ok(v) = std::env::var("SL_ADSP_WATCH") {
+        m.adsp.watch = v
+            .split(',')
+            .filter_map(|a| u32::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok())
+            .map(|a| (a & !1, 0))
+            .collect();
+    }
     m.bpmp.breakpoints = o.break_bpmp.clone();
     m.bus.trace_mmio = o.trace_mmio && !tracing_deferred;
     m.bus.trace_range = o.trace_range;
