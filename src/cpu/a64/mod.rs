@@ -741,6 +741,16 @@ impl Core {
                 );
                 if self.el == 0 {
                     crate::info!("  backtrace{}", self.el0_backtrace(bus));
+                    // SL_TP_DEREF=1: also dump what x0..x4 point to.
+                    if std::env::var_os("SL_TP_DEREF").is_some() {
+                        for r in 0..5 {
+                            let b = self.read_el0_bytes(bus, self.x[r], 0x60);
+                            if b.len() == 0x60 {
+                                let w: Vec<String> = b.chunks(8).map(|c| format!("{:x}", u64::from_le_bytes(c.try_into().unwrap()))).collect();
+                                crate::info!("  [x{}] {}", r, w.join(" "));
+                            }
+                        }
+                    }
                 }
             }
             if !self.dumps.is_empty() {
