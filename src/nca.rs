@@ -190,4 +190,36 @@ impl Nca {
         }
         Ok(out)
     }
+
+    /// The data of the file named `name` in the RomFS of section 0
+    /// (IVFC layout), if there is one.
+    pub fn romfs_file(&self, keys: &mut Keys, name: &str) -> Result<Option<Vec<u8>>, String> {
+        let fsh = self.fs_header(0);
+        if &fsh[0x8..0xc] != b"IVFC" {
+            return Err("section 0 is not a RomFS".into());
+        }
+        // The data level is the last of six IVFC levels.
+        let base = u64::from_le_bytes(fsh[0x90..0x98].try_into().unwrap()) as usize;
+        let mk = self.master_key(keys)?;
+        let key = self.ctr_key(keys, &mk)?;
+        let hdr = self.read_section(0, &key, base, 0x50)?;
+        let word = |i: usize| u64::from_le_bytes(hdr[8 * i..8 * i + 8].try_into().unwrap()) as usize;
+        let (meta_off, meta_size, data_off) = (word(7), word(8), word(9));
+        let meta = self.read_section(0, &key, base + meta_off, meta_size)?;
+        let mut pos = 0;
+        while pos + 0x20 <= meta.len() {
+            let e = &meta[pos..];
+            let off = u64::from_le_bytes(e[8..16].try_into().unwrap()) as usize;
+            let size = u64::from_le_bytes(e[16..24].try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes(e[28..32].try_into().unwrap()) as usize;
+            if 0x20 + len > e.len() {
+                break;
+            }
+            if &e[0x20..0x20 + len] == name.as_bytes() {
+                return self.read_section(0, &key, base + data_off + off, size).map(Some);
+            }
+            pos += 0x20 + len.div_ceil(4) * 4;
+        }
+        Ok(None)
+    }
 }

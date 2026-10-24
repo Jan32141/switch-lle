@@ -287,6 +287,43 @@ fn system_saves(fw: &Path, keys: &HashMap<String, Vec<u8>>, search: Option<&[u8]
 /// folder of system update .nca files for SYSTEM, whose content meta
 /// database is generated too. `search` (the boot payload) is searched for
 /// master KEK sources newer than the key file has.
+/// BootImagePackage: the system update's boot images (package1/2, BCT).
+const BOOT_IMAGE_PACKAGE: u64 = 0x0100_0000_0000_0819;
+
+/// package2 from the firmware's BootImagePackage (its RomFS nx/package2).
+fn package2_from_firmware(
+    fw: &Path,
+    keys: &HashMap<String, Vec<u8>>,
+    search: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut nca_keys = crate::nca::Keys::new(keys, search);
+    let entries = std::fs::read_dir(fw).map_err(|e| format!("{}: {}", fw.display(), e))?;
+    for e in entries.filter_map(|e| e.ok()) {
+        let path = e.path();
+        // A firmware folder holds either <id>.nca files or <id>.nca/00 folders.
+        let file = if path.is_dir() { path.join("00") } else { path.clone() };
+        if !path.to_string_lossy().ends_with(".nca") || !file.is_file() {
+            continue;
+        }
+        // Check the program ID from the header before reading the whole file.
+        let mut head = vec![0u8; 0xc00];
+        let ok = std::fs::File::open(&file).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head)).is_ok();
+        if !ok || crate::nca::Nca::open(head, &nca_keys).map(|n| n.program_id) != Ok(BOOT_IMAGE_PACKAGE) {
+            continue;
+        }
+        let data = std::fs::read(&file).map_err(|e| format!("{}: {}", file.display(), e))?;
+        let nca = crate::nca::Nca::open(data, &nca_keys)?;
+        // The meta NCA shares the program ID; only the data NCA has a RomFS.
+        if nca.content_type == crate::nca::CONTENT_TYPE_META {
+            continue;
+        }
+        if let Some(pk2) = nca.romfs_file(&mut nca_keys, "package2")? {
+            return Ok(Some(pk2));
+        }
+    }
+    Ok(None)
+}
+
 pub fn build(
     dir: &Path,
     keys: Option<&HashMap<String, Vec<u8>>>,
@@ -380,8 +417,15 @@ pub fn build(
             }
         }
     }
-    if let Some(p) = find_file(dir, "package2") {
-        let pk2 = std::fs::read(&p).map_err(|e| format!("{}: {}", p.display(), e))?;
+    let package2 = match find_file(dir, "package2") {
+        Some(p) => Some((std::fs::read(&p).map_err(|e| format!("{}: {}", p.display(), e))?, p.display().to_string())),
+        None => match (firmware, keys) {
+            (Some(fw), Some(k)) => package2_from_firmware(fw, k, search)?.map(|d| (d, "the firmware".to_string())),
+            _ => None,
+        },
+    };
+    if let Some((pk2, src)) = package2 {
+        let p = std::path::PathBuf::from(src);
         for (name, off, size) in LAYOUT.iter().filter(|(n, ..)| n.starts_with("BCPKG2")) {
             if loaded.iter().any(|l| l == name) {
                 continue;
@@ -391,7 +435,7 @@ pub fn build(
             }
             write_nonzero(&mut s, off + PACKAGE2_OFFSET, &pk2);
         }
-        loaded.push("package2 -> BCPKG2-*".into());
+        loaded.push(format!("package2 from {} -> BCPKG2-*", p.display()));
     }
     crate::info!(
         "virtual NAND from {}: {}",
