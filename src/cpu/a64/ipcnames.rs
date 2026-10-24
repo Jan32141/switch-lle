@@ -127,8 +127,12 @@ fn buffers(w: &[u32]) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
 /// buffers to dump now; the out buffers are kept for the reply.
 pub fn nvdrv_ioctl(asid: u64, core: usize, handle: u32, tls: &[u8]) -> Vec<(u64, u64)> {
     let w = words(tls);
-    let is_nv = name_of(asid, handle).is_some_and(|n| n.starts_with("nvdrv"));
-    if !is_nv || !matches!(cmif_command(&w), Some(1 | 11 | 12)) {
+    let name = name_of(asid, handle).unwrap_or_default();
+    let cmd = cmif_command(&w);
+    let is_nv = name.starts_with("nvdrv") && matches!(cmd, Some(1 | 11 | 12));
+    // vi's binder relay (IHOSBinderDriver): TransactParcel / TransactParcelAuto.
+    let is_binder = name.starts_with("vi:") && name.ends_with("#100") && matches!(cmd, Some(0 | 3));
+    if !is_nv && !is_binder {
         return Vec::new();
     }
     let (ins, outs) = buffers(&w);
