@@ -122,6 +122,8 @@ pub struct A9 {
     /// Unimplemented encodings already reported (encoding -> count).
     reported: std::collections::HashMap<u32, u32>,
     pub trace: bool,
+    /// Translation faults so far (only the first few are logged).
+    faults: u64,
 }
 
 impl Default for A9 {
@@ -171,6 +173,7 @@ impl A9 {
             vfp: Default::default(),
             reported: Default::default(),
             trace: false,
+            faults: 0,
         }
     }
 
@@ -309,7 +312,6 @@ impl A9 {
         self.dfsr = f.fsr;
         self.dfar = f.addr;
         let ret = self.cur_pc.wrapping_add(8);
-        crate::debug!("ADSP: data abort at {:#x} (pc {:#x}, fsr {:#x})", f.addr, self.cur_pc, f.fsr);
         self.exception(VEC_DABT, ret);
     }
 
@@ -617,6 +619,26 @@ impl A9 {
         let base = if use_ttbr1 { self.ttbr1 & !0x3fff } else { self.ttbr0 & !(0x3fff >> n) };
         let index = if use_ttbr1 { va >> 20 } else { (va << n) >> (20 + n) };
         let l1 = mem.read(base | index << 2, 4);
+        let fault = |a9: &mut Self, mem: &mut dyn A9Mem, fsr: u32| {
+            a9.faults += 1;
+            if a9.faults <= 16 {
+                let l2 = if l1 & 3 == 1 { mem.read((l1 & 0xffff_fc00) | (va >> 10 & 0x3fc), 4) } else { 0 };
+                crate::debug!(
+                    "ADSP: translation fault at {:#x} (pc {:#x}, fsr {:#x}, ttbr0 {:#x}, ttbcr {:#x}, l1 {:#x}, l2 {:#x})",
+                    va, a9.cur_pc, fsr, a9.ttbr0, a9.ttbcr, l1, l2
+                );
+                if a9.faults == 1 && l1 & 3 == 1 {
+                    let t = l1 & 0xffff_fc00;
+                    let e: Vec<String> = (0..256)
+                        .map(|i| (i, mem.read(t + i * 4, 4)))
+                        .filter(|&(_, v)| v != 0)
+                        .map(|(i, v)| format!("{:x}:{:x}", i, v))
+                        .collect();
+                    crate::debug!("ADSP: L2 table {:#x}: {}", t, e.join(" "));
+                }
+            }
+            Err(Fault { fsr, addr: va })
+        };
         let pa = match l1 & 3 {
             // Supersection (16 MiB) or section (1 MiB).
             2 if l1 & (1 << 18) != 0 => (l1 & 0xff00_0000) | (va & 0x00ff_ffff),
@@ -624,12 +646,12 @@ impl A9 {
             1 => {
                 let l2 = mem.read((l1 & 0xffff_fc00) | (va >> 10 & 0x3fc), 4);
                 match l2 & 3 {
-                    0 => return Err(Fault { fsr: 0x7, addr: va }),
+                    0 => return fault(self, mem, 0x7),
                     1 => (l2 & 0xffff_0000) | (va & 0xffff),
                     _ => (l2 & 0xffff_f000) | (va & 0xfff),
                 }
             }
-            _ => return Err(Fault { fsr: 0x5, addr: va }),
+            _ => return fault(self, mem, 0x5),
         };
         self.tlb.insert(va >> 12, pa & !0xfff);
         Ok(pa)
@@ -766,7 +788,13 @@ impl A9 {
                 return true;
             }
             (8, 0, _, _) => {
-                self.tlb.clear();
+                // TLB maintenance: by MVA (opc2 1, 3) drops that page only;
+                // software may rely on other cached entries surviving.
+                if matches!(opc2, 1 | 3) {
+                    self.tlb.remove(&(*val >> 12));
+                } else {
+                    self.tlb.clear();
+                }
                 return !read;
             }
             (9, _, _, _) => {
@@ -825,9 +853,6 @@ impl A9 {
             *val = *reg;
         } else {
             *reg = *val;
-            if crn == 1 || crn == 2 || crn == 3 {
-                self.tlb.clear();
-            }
         }
         true
     }
