@@ -202,6 +202,9 @@ impl Devices {
                 self.host1x.incr(id);
             }
         }
+        for id in self.gpu.syncpt_incrs.drain(..) {
+            self.host1x.incr(id as usize);
+        }
         self.gic.set_spi(host1x::SYNCPT_IRQ, self.host1x.interrupt_line());
     }
 
@@ -543,7 +546,10 @@ impl Bus {
             if (GPIO_BASE..GPIO_BASE + 0x1000).contains(&addr) || (I2C_BASES[0]..I2C_BASES[0] + 0x100).contains(&addr) {
                 self.dev.update_pd();
             }
-            if (0x5000_0000..0x5004_0000).contains(&addr) || (DISPLAY_A_BASE..DISPLAY_B_BASE + 0x40000).contains(&addr) {
+            if (0x5000_0000..0x5004_0000).contains(&addr)
+                || (DISPLAY_A_BASE..DISPLAY_B_BASE + 0x40000).contains(&addr)
+                || (gpu::Gpu::BASE..gpu::Gpu::BASE + 0x200_0000).contains(&addr)
+            {
                 self.dev.update_syncpts();
             }
             if (SE_BASE..SE_BASE + 0x2000).contains(&addr) {

@@ -108,6 +108,26 @@ const ZCULL_IMAGE_SIZE: u32 = 0x1000;
 const PM_IMAGE_SIZE: u32 = 0x1000;
 const REGLIST_IMAGE_SIZE: u32 = 0x1000;
 
+/// FIFO_BAR1_BASE: [27:0] BAR1 offset >> 12 of the USERD area, [28] valid.
+/// Each channel's USERD is 512 bytes there; the driver kicks a channel by
+/// writing GP_PUT (word 35), and reads back how far the GPU got in GP_GET
+/// (word 34).
+const FIFO_BAR1_BASE: u32 = 0x2254;
+const USERD_SIZE: u32 = 0x200;
+const USERD_CHANNELS: u32 = 128;
+const USERD_GP_GET: u32 = 34 * 4;
+const USERD_GP_PUT: u32 = 35 * 4;
+/// PCCSR channel instance: [27:0] instance block >> 12, [31] bound.
+const CCSR_CHANNEL_INST: u32 = 0x80_0000;
+/// Host (PFIFO) methods every subchannel accepts.
+const HOST_SYNCPOINT_B: u32 = 0x1d;
+const HOST_SEMAPHORE_A: u32 = 0x04;
+const HOST_SEMAPHORE_D: u32 = 0x07;
+/// Engine methods (Maxwell 3D / compute share these offsets).
+const ENGINE_SYNCPT_ACTION: u32 = 0xb2;
+const ENGINE_REPORT_SEMAPHORE_A: u32 = 0x6c0;
+const ENGINE_REPORT_SEMAPHORE_D: u32 = 0x6c3;
+
 /// BAR1 accesses arrive at offsets from 16 MiB up (BAR0 is 16 MiB).
 pub const BAR1: u32 = 0x100_0000;
 
@@ -134,9 +154,13 @@ fn gmmu_translate(ctx: &mut Ctx, inst_block: u64, va: u64) -> Option<u64> {
     let pde = rd64(ctx, pdb + (va / pde_span) * 8);
     let table = |w: u32| (((w >> 4) & 0x0fff_ffff) as u64) << 12;
     let within = va % pde_span;
-    let (pte_addr, page) = if (pde >> 32) & 3 != 0 {
+    // Small pages below 16 GiB, big pages above (nvgpu's split), unless
+    // only one of the tables is present.
+    let small = (pde >> 32) & 3 != 0;
+    let big_table = pde & 3 != 0;
+    let (pte_addr, page) = if small && !(big_table && va >= 16 << 30) {
         (table((pde >> 32) as u32) + (within >> 12) * 8, 0x1000)
-    } else if pde & 3 != 0 {
+    } else if big_table {
         (table(pde as u32) + (within / big) * 8, big)
     } else {
         return None;
@@ -200,13 +224,27 @@ pub struct Gpu {
     seen: HashSet<u32>,
     /// FECS methods seen so far (each is logged on its first use).
     fecs_methods: HashSet<u32>,
+    /// Syncpoint increments for host1x (drained by the bus).
+    pub syncpt_incrs: Vec<u32>,
+    /// Per channel: the last method arguments (method -> value).
+    chan_state: std::collections::HashMap<(u32, u32), u32>,
+    /// Engine methods seen so far (logged once each).
+    methods_seen: HashSet<(u32, u32)>,
 }
 
 impl Gpu {
     pub const BASE: u64 = 0x5700_0000;
 
     pub fn new() -> Gpu {
-        Gpu { regs: RegFile::default(), polls: PollBreaker::default(), seen: HashSet::new(), fecs_methods: HashSet::new() }
+        Gpu {
+            regs: RegFile::default(),
+            polls: PollBreaker::default(),
+            seen: HashSet::new(),
+            fecs_methods: HashSet::new(),
+            syncpt_incrs: Vec::new(),
+            chan_state: Default::default(),
+            methods_seen: HashSet::new(),
+        }
     }
 
     fn note(&mut self, off: u32, what: &str, v: u32) {
@@ -289,6 +327,137 @@ impl Gpu {
         }
     }
 
+    /// The channel whose USERD GP_PUT is at BAR1 offset `off`, if it is one.
+    fn userd_gp_put(&self, off: u32) -> Option<u32> {
+        let base = self.regs.get(FIFO_BAR1_BASE);
+        if base & (1 << 28) == 0 {
+            return None;
+        }
+        let rel = off.checked_sub((base & 0x0fff_ffff) << 12)?;
+        (rel < USERD_CHANNELS * USERD_SIZE && rel % USERD_SIZE == USERD_GP_PUT).then_some(rel / USERD_SIZE)
+    }
+
+    /// Run the GPFIFO entries the driver added to channel `ch` (up to
+    /// `put`), then report them done in USERD GP_GET.
+    fn kick(&mut self, ch: u32, put: u32, ctx: &mut Ctx) {
+        let ccsr = self.regs.get(CCSR_CHANNEL_INST + 8 * ch);
+        if ccsr & (1 << 31) == 0 {
+            crate::warn!("GPU: channel {} kicked but not bound", ch);
+            return;
+        }
+        let inst = ((ccsr & 0x0fff_ffff) as u64) << 12;
+        let rd32 = |ctx: &mut Ctx, a: u64| {
+            let mut b = [0u8; 4];
+            dma_read(ctx, a, &mut b);
+            u32::from_le_bytes(b)
+        };
+        let (lo, hi) = (rd32(ctx, inst + 18 * 4), rd32(ctx, inst + 19 * 4));
+        let gp_base = (lo & !7) as u64 | ((hi & 0xff) as u64) << 32;
+        let entries = 1u32 << ((hi >> 16) & 0x1f);
+        let userd = ((self.regs.get(FIFO_BAR1_BASE) & 0x0fff_ffff) << 12) + ch * USERD_SIZE;
+        let Some(get_addr) = self.bar1_address(userd + USERD_GP_GET, ctx) else { return };
+        let mut get = rd32(ctx, get_addr) % entries;
+        let put = put % entries;
+        while get != put {
+            let mut e = [0u8; 8];
+            if let Some(a) = gmmu_translate(ctx, inst, gp_base + get as u64 * 8) {
+                dma_read(ctx, a, &mut e);
+            }
+            let w0 = u32::from_le_bytes(e[0..4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(e[4..8].try_into().unwrap());
+            let pb = (w0 & !3) as u64 | ((w1 & 0xff) as u64) << 32;
+            let words = (w1 >> 10) & 0x1f_ffff;
+            self.run_pushbuffer(ch, inst, pb, words, ctx);
+            get = (get + 1) % entries;
+        }
+        dma_write(ctx, get_addr, &get.to_le_bytes());
+    }
+
+    /// Decode a pushbuffer segment: method headers and their arguments.
+    fn run_pushbuffer(&mut self, ch: u32, inst: u64, va: u64, words: u32, ctx: &mut Ctx) {
+        let mut buf = vec![0u8; words as usize * 4];
+        // Pages may map anywhere: translate page by page.
+        let mut done = 0usize;
+        while done < buf.len() {
+            let a = va + done as u64;
+            let n = ((0x1000 - (a & 0xfff)) as usize).min(buf.len() - done);
+            match gmmu_translate(ctx, inst, a) {
+                Some(pa) => dma_read(ctx, pa, &mut buf[done..done + n]),
+                None => {
+                    crate::warn!("GPU: channel {} pushbuffer at {:#x} not mapped", ch, a);
+                    return;
+                }
+            }
+            done += n;
+        }
+        let w: Vec<u32> = buf.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let mut i = 0;
+        while i < w.len() {
+            let h = w[i];
+            i += 1;
+            let method = h & 0xfff;
+            let sub = (h >> 13) & 7;
+            let count = ((h >> 16) & 0x1fff) as usize;
+            match h >> 29 {
+                // Incrementing, non-incrementing, increment once.
+                1 | 3 | 5 => {
+                    for k in 0..count.min(w.len() - i) {
+                        let m = match h >> 29 {
+                            1 => method + k as u32,
+                            3 => method,
+                            _ => method + (k > 0) as u32,
+                        };
+                        self.method(ch, inst, sub, m, w[i + k], ctx);
+                    }
+                    i += count;
+                }
+                // Immediate data in the header.
+                4 => self.method(ch, inst, sub, method, count as u32, ctx),
+                _ => {}
+            }
+        }
+    }
+
+    /// One method write to a subchannel.
+    fn method(&mut self, ch: u32, inst: u64, sub: u32, m: u32, v: u32, ctx: &mut Ctx) {
+        self.chan_state.insert((ch, m), v);
+        if self.methods_seen.insert((sub, m)) {
+            crate::debug!("GPU: channel {} subchannel {} method {:#x} = {:#x}", ch, sub, m * 4, v);
+        }
+        let arg = |g: &Self, k: u32| g.chan_state.get(&(ch, k)).copied().unwrap_or(0);
+        match m {
+            // SyncpointB: [0] increment, [15:8] syncpoint (A holds the payload).
+            HOST_SYNCPOINT_B if v & 1 == 1 => self.syncpt_incrs.push((v >> 8) & 0xff),
+            // Semaphore D: operation [1:0] (1 acquire, 2 release).
+            HOST_SEMAPHORE_D if v & 3 == 2 => {
+                let va = (arg(self, HOST_SEMAPHORE_A) as u64 & 0xff) << 32 | arg(self, HOST_SEMAPHORE_A + 1) as u64;
+                let payload = arg(self, HOST_SEMAPHORE_A + 2);
+                if let Some(a) = gmmu_translate(ctx, inst, va) {
+                    dma_write(ctx, a, &payload.to_le_bytes());
+                }
+            }
+            // SyncptAction: [11:0] syncpoint, [20] increment.
+            ENGINE_SYNCPT_ACTION if v & (1 << 20) != 0 => self.syncpt_incrs.push(v & 0xfff),
+            // SetReportSemaphore D: [1:0] operation (0 release), [28] one word
+            // (else four words: payload, 0, 64-bit timestamp).
+            ENGINE_REPORT_SEMAPHORE_D if v & 3 == 0 => {
+                let va = (arg(self, ENGINE_REPORT_SEMAPHORE_A) as u64 & 0xff) << 32
+                    | arg(self, ENGINE_REPORT_SEMAPHORE_A + 1) as u64;
+                let payload = arg(self, ENGINE_REPORT_SEMAPHORE_A + 2);
+                let ns = ctx.clock.us() * 1000;
+                let mut data = payload.to_le_bytes().to_vec();
+                if v & (1 << 28) == 0 {
+                    data.extend_from_slice(&0u32.to_le_bytes());
+                    data.extend_from_slice(&ns.to_le_bytes());
+                }
+                if let Some(a) = gmmu_translate(ctx, inst, va) {
+                    dma_write(ctx, a, &data);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// The memory address behind BAR1 offset `off`, if mapped.
     fn bar1_address(&mut self, off: u32, ctx: &mut Ctx) -> Option<u64> {
         let block = self.regs.get(BUS_BAR1_BLOCK);
@@ -322,6 +491,9 @@ impl Mmio for Gpu {
         if off >= BAR1 {
             if let Some(a) = self.bar1_address(off - BAR1, ctx) {
                 dma_write(ctx, a, &val.to_le_bytes());
+            }
+            if let Some(ch) = self.userd_gp_put(off - BAR1) {
+                self.kick(ch, val, ctx);
             }
             return;
         }
@@ -390,6 +562,59 @@ mod tests {
         assert_eq!(u32::from_le_bytes(b), 0x33);
         ctx.mem.write_bytes(page + 4, &0x55u32.to_le_bytes());
         assert_eq!(g.read(BAR1 + 0x3004, &mut ctx), 0x55);
+    }
+
+    #[test]
+    fn gpfifo_kick_runs_fences() {
+        let mut mem = PhysMem {
+            irom: Ram::new(0x100),
+            iram: Ram::new(0x100),
+            dram: SparseRam::new(0x10_0000),
+            tzram: Ram::new(0x100),
+            irom_enabled: false,
+            code_pages: Default::default(),
+            code_pages_a64: Default::default(),
+        };
+        // One instance block for BAR1 and the channel; its small-page
+        // table maps GPU VA page n to physical page 0x80020000 + n * 0x1000.
+        let (inst, pdb, pt) = (0x8001_0000u64, 0x8001_1000u64, 0x8001_2000u64);
+        let data = 0x8002_0000u64;
+        let w32 = |mem: &mut PhysMem, a: u64, v: u32| assert!(mem.write_bytes(a, &v.to_le_bytes()));
+        w32(&mut mem, inst + 128 * 4, pdb as u32 | 2);
+        w32(&mut mem, pdb + 4, ((pt >> 12) << 4) as u32 | 2);
+        for n in 0..8u64 {
+            w32(&mut mem, pt + n * 8, (((data >> 12) + n) << 4) as u32 | 1);
+        }
+        // GPFIFO at VA 0x1000 (16 entries), pushbuffer at 0x2000, semaphore
+        // at 0x3000, USERD area at BAR1 0x4000.
+        w32(&mut mem, inst + 18 * 4, 0x1000);
+        w32(&mut mem, inst + 19 * 4, 4 << 16);
+        let pb = [
+            0x2002_001c, 0, (7 << 8) | 1, // host SyncpointA/B: increment syncpoint 7
+            0x2004_06c0, 0, 0x3000, 0x1234, 1 << 28, // report semaphore: one-word release
+        ];
+        for (i, v) in pb.iter().enumerate() {
+            w32(&mut mem, data + 0x2000 + i as u64 * 4, *v);
+        }
+        w32(&mut mem, data + 0x1000, 0x2000);
+        w32(&mut mem, data + 0x1004, (pb.len() as u32) << 10);
+        let clock = Clock { ticks: 0, ticks_per_us: 1 };
+        let mut sig = Signals::default();
+        let mut ctx = Ctx { mem: &mut mem, clock: &clock, sig: &mut sig, cpu: 3, iommu: None };
+        let mut g = Gpu::new();
+        g.write(BUS_BAR1_BLOCK, (1 << 31) | (inst >> 12) as u32, &mut ctx);
+        g.write(FIFO_BAR1_BASE, (1 << 28) | 0x4, &mut ctx);
+        g.write(CCSR_CHANNEL_INST + 8 * 2, (1 << 31) | (inst >> 12) as u32, &mut ctx);
+        // Kick channel 2: GP_PUT = 1.
+        g.write(BAR1 + 0x4000 + 2 * USERD_SIZE + USERD_GP_PUT, 1, &mut ctx);
+        assert_eq!(g.syncpt_incrs, vec![7]);
+        let rd = |ctx: &mut Ctx, a: u64| {
+            let mut b = [0u8; 4];
+            ctx.mem.read_bytes(a, &mut b);
+            u32::from_le_bytes(b)
+        };
+        assert_eq!(rd(&mut ctx, data + 0x3000), 0x1234);
+        assert_eq!(rd(&mut ctx, data + 0x4000 + 2 * USERD_SIZE as u64 + USERD_GP_GET as u64), 1);
     }
 
     #[test]

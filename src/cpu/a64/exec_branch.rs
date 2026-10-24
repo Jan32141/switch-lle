@@ -135,7 +135,10 @@ impl Core {
                     } else if imm == 0x21 {
                         // IPC: the message header and CMIF magic/command in TLS.
                         let b = self.read_el0_bytes(bus, self.tpidrro_el0, 0x40);
-                        extra = String::from(" tls");
+                        // Domain requests carry the command further in.
+                        let full = self.read_el0_bytes(bus, self.tpidrro_el0, 0x80);
+                        extra = super::ipcnames::request(asid, self.id, self.x[0] as u32, &full);
+                        extra += " tls";
                         for w in b.chunks_exact(4) {
                             extra += &format!(" {:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
                         }

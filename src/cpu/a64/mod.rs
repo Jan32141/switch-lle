@@ -9,6 +9,7 @@
 //!   system instruction space, and the commonly used parts of AdvSIMD/FP
 //!   plus the AES/SHA/PMULL crypto extension.
 
+pub mod ipcnames;
 mod exec_branch;
 mod exec_dp;
 mod exec_ldst;
@@ -591,6 +592,9 @@ impl Core {
                 if svc == 0x21 || svc == 0x43 {
                     // The IPC reply in TLS (CMIF magic and result).
                     let b = self.read_el0_bytes(bus, self.tpidrro_el0, 0x40);
+                    if svc == 0x21 && self.x[0] == 0 {
+                        ipcnames::reply(asid, self.id, &b);
+                    }
                     extra = String::from(" tls");
                     for w in b.chunks_exact(4) {
                         extra += &format!(" {:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
