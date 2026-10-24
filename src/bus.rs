@@ -572,20 +572,12 @@ impl Bus {
         mc::smmu_translate(&self.mem, pd[0], ipa as u64)
     }
 
-    /// The ADSP sees its private region and AGIC at 0x00c00000; the host at
-    /// 0x702f8000.
-    fn adsp_alias(ipa: u32) -> u32 {
-        if (ape::ADSP_PERIPH_BASE..ape::ADSP_PERIPH_BASE + 0x3000).contains(&ipa) {
-            ipa - ape::ADSP_PERIPH_BASE + ape::A9_PRIV_BASE as u32
-        } else {
-            ipa
-        }
-    }
-
     /// A read issued by the ADSP core (post its own ARM MMU).
     pub fn adsp_read(&mut self, ipa: u32, size: u32) -> u32 {
         self.note_adsp_mmio(ipa, None);
-        let ipa = Self::adsp_alias(ipa);
+        if (ape::ADSP_PERIPH_BASE..ape::ADSP_PERIPH_END).contains(&ipa) {
+            return self.dev.ape.dsp_priv_read(ipa - ape::ADSP_PERIPH_BASE, &self.clock);
+        }
         if (ape::AMISC_BASE as u32..ape::AGIC_END as u32).contains(&ipa) {
             let off = ipa - ape::AMISC_BASE as u32;
             let iommu = None;
@@ -604,7 +596,9 @@ impl Bus {
     /// A write issued by the ADSP core.
     pub fn adsp_write(&mut self, ipa: u32, size: u32, val: u32) {
         self.note_adsp_mmio(ipa, Some(val));
-        let ipa = Self::adsp_alias(ipa);
+        if (ape::ADSP_PERIPH_BASE..ape::ADSP_PERIPH_END).contains(&ipa) {
+            return self.dev.ape.dsp_priv_write(ipa - ape::ADSP_PERIPH_BASE, val, &self.clock);
+        }
         if (ape::AMISC_BASE as u32..ape::AGIC_END as u32).contains(&ipa) {
             let off = ipa - ape::AMISC_BASE as u32;
             let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu: REQ_ADSP, iommu: None };

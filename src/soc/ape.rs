@@ -45,10 +45,14 @@ use std::collections::VecDeque;
 
 pub const AMISC_BASE: u64 = 0x702e_c000;
 pub const AMISC_END: u64 = 0x702e_e000;
-/// The ADSP's Cortex-A9 private region (SCU, timers) and its GIC-400
-/// (the AGIC): the host sees them here, the ADSP at `ADSP_PERIPH_BASE`.
-pub const A9_PRIV_BASE: u64 = 0x702f_8000;
+/// The ADSP's Cortex-A9 private region, seen only by the ADSP:
+///   +0x0000 SCU            +0x0100 LIC CPU interface  +0x0200 global timer
+///   +0x0600 private timer and watchdog                +0x1000 LIC distributor
+///   +0x2000 PL310 L2 cache controller
+/// The LIC is the core's own GIC; the AGIC's ADSP output (CPU interface 1)
+/// is its PPI 31.
 pub const ADSP_PERIPH_BASE: u32 = 0x00c0_0000;
+pub const ADSP_PERIPH_END: u32 = 0x00c0_3000;
 pub const AGIC_DIST_BASE: u64 = 0x702f_9000;
 pub const AGIC_CPU_BASE: u64 = 0x702f_a000;
 pub const AGIC_END: u64 = 0x702f_b000;
@@ -98,6 +102,7 @@ const NUM_IRQS: usize = 192;
 const PPI_GLOBAL_TIMER: usize = 27;
 const PPI_PRIVATE_TIMER: usize = 29;
 const PPI_WATCHDOG: usize = 30;
+const PPI_AGIC: usize = 31;
 /// PERIPHCLK of the ADSP's private timers (assumed: half a 600 MHz core).
 const PERIPH_MHZ: u64 = 300;
 const SPURIOUS: u32 = 1023;
@@ -113,17 +118,136 @@ const GICD_ITARGETSR: u32 = 0x800;
 const GICC_CTLR: u32 = 0x00;
 const GICC_IAR: u32 = 0x0c;
 const GICC_EOIR: u32 = 0x10;
+const GICC_HPPIR: u32 = 0x18;
 
-pub struct Ape {
-    amisc: RegFile,
+/// A GIC distributor and its CPU interfaces. Level sources are passed in
+/// by the owner as `level`; edge interrupts latch in `pending`.
+struct Gic {
+    ncpu: usize,
     dist: RegFile,
-    /// Banked CPU interface registers (host, ADSP).
     cpu: [RegFile; 2],
     enabled: [bool; NUM_IRQS],
-    /// Edge interrupts latched pending.
     pending: [bool; NUM_IRQS],
     active: [[bool; NUM_IRQS]; 2],
     targets: [u8; NUM_IRQS],
+}
+
+type Levels = [bool; NUM_IRQS];
+
+impl Gic {
+    fn new(ncpu: usize) -> Self {
+        Gic {
+            ncpu,
+            dist: RegFile::default(),
+            cpu: Default::default(),
+            enabled: [false; NUM_IRQS],
+            pending: [false; NUM_IRQS],
+            active: [[false; NUM_IRQS]; 2],
+            targets: [0; NUM_IRQS],
+        }
+    }
+
+    /// Whether interrupt `id` goes to CPU interface `cpu` (private ones go
+    /// to every CPU; an unset target mask means CPU 0).
+    fn routed_to(&self, id: usize, cpu: usize) -> bool {
+        if id < 32 || self.ncpu == 1 {
+            return true;
+        }
+        match self.targets[id] {
+            0 => cpu == 0,
+            t => t >> cpu & 1 != 0,
+        }
+    }
+
+    /// Highest priority (lowest numbered) interrupt for a CPU interface.
+    fn pending_for(&self, cpu: usize, level: &Levels) -> Option<usize> {
+        if self.dist.get(GICD_CTLR) & 3 == 0 || self.cpu[cpu].get(GICC_CTLR) & 3 == 0 {
+            return None;
+        }
+        (0..NUM_IRQS).find(|&id| {
+            self.enabled[id] && !self.active[cpu][id] && self.routed_to(id, cpu) && (self.pending[id] || level[id])
+        })
+    }
+
+    fn dist_write(&mut self, off: u32, val: u32) {
+        let first = ((off & 0x7f) / 4 * 32) as usize;
+        let each = |arr: &mut [bool; NUM_IRQS], v: bool| {
+            (0..32).filter(|b| val >> b & 1 != 0).for_each(|b| {
+                if let Some(e) = arr.get_mut(first + b) {
+                    *e = v;
+                }
+            })
+        };
+        match off {
+            GICD_ISENABLER..0x180 => each(&mut self.enabled, true),
+            GICD_ICENABLER..0x200 => each(&mut self.enabled, false),
+            GICD_ISPENDR..0x280 => each(&mut self.pending, true),
+            GICD_ICPENDR..0x300 => each(&mut self.pending, false),
+            GICD_ITARGETSR..0xc00 => {
+                for i in 0..4 {
+                    if let Some(t) = self.targets.get_mut((off - GICD_ITARGETSR) as usize + i) {
+                        *t = (val >> (8 * i)) as u8;
+                    }
+                }
+            }
+            _ => self.dist.set(off, val),
+        }
+    }
+
+    fn dist_read(&self, off: u32, cpu: usize, level: &Levels) -> u32 {
+        let word = |f: &dyn Fn(usize) -> bool| {
+            let first = ((off & 0x7f) / 4 * 32) as usize;
+            (0..32).filter(|&b| first + b < NUM_IRQS && f(first + b)).fold(0, |v, b| v | 1 << b)
+        };
+        match off {
+            GICD_ISENABLER..0x200 => word(&|id| self.enabled[id]),
+            GICD_ISPENDR..0x300 => word(&|id| self.pending[id] || level[id]),
+            // ITARGETSR0..7 read as the reading CPU's own mask.
+            GICD_ITARGETSR..0x820 => 0x0101_0101 << cpu,
+            GICD_ITARGETSR..0xc00 => (0..4).fold(0, |v, i| {
+                v | (*self.targets.get((off - GICD_ITARGETSR) as usize + i).unwrap_or(&0) as u32) << (8 * i)
+            }),
+            // GICD_TYPER: lines and CPUs.
+            0x004 => (NUM_IRQS as u32 / 32 - 1) | (self.ncpu as u32 - 1) << 5,
+            _ => self.dist.get(off),
+        }
+    }
+
+    fn cpu_read(&mut self, cpu: usize, off: u32, level: &Levels) -> u32 {
+        match off {
+            GICC_IAR => match self.pending_for(cpu, level) {
+                Some(id) => {
+                    self.active[cpu][id] = true;
+                    self.pending[id] = false;
+                    id as u32
+                }
+                None => SPURIOUS,
+            },
+            GICC_HPPIR => self.pending_for(cpu, level).map_or(SPURIOUS, |id| id as u32),
+            _ => self.cpu[cpu].get(off),
+        }
+    }
+
+    fn cpu_write(&mut self, cpu: usize, off: u32, val: u32) {
+        match off {
+            GICC_EOIR => {
+                if let Some(a) = self.active[cpu].get_mut((val & 0x3ff) as usize) {
+                    *a = false;
+                }
+            }
+            _ => self.cpu[cpu].set(off, val),
+        }
+    }
+}
+
+pub struct Ape {
+    amisc: RegFile,
+    /// The AGIC: the host is CPU interface 0, the ADSP 1.
+    agic: Gic,
+    /// The ADSP core's own interrupt controller.
+    lic: Gic,
+    /// The ADSP's L2 cache controller.
+    l2c: RegFile,
     /// DSP messages waiting for the host to take the previous one.
     outbox: VecDeque<u32>,
     /// Words of the audio command being received.
@@ -328,12 +452,9 @@ impl Default for Ape {
     fn default() -> Self {
         Ape {
             amisc: RegFile::default(),
-            dist: RegFile::default(),
-            cpu: Default::default(),
-            enabled: [false; NUM_IRQS],
-            pending: [false; NUM_IRQS],
-            active: [[false; NUM_IRQS]; 2],
-            targets: [0; NUM_IRQS],
+            agic: Gic::new(2),
+            lic: Gic::new(1),
+            l2c: RegFile::default(),
             outbox: VecDeque::new(),
             audio_cmd: Vec::new(),
             audio_buf: None,
@@ -464,40 +585,26 @@ impl Ape {
         self.post(AUDIO_MBOX_ID, reply);
     }
 
-    fn is_pending(&self, id: usize) -> bool {
-        self.pending[id]
-            || (id == PPI_PRIVATE_TIMER && self.ptimer.irq())
-            || (id == PPI_WATCHDOG && self.wdt.irq())
-            || (id == PPI_GLOBAL_TIMER && self.gtimer.irq())
-            || (id == INT_MBOX_FULL0 && self.amisc.get(MBOX_RECV) & MBOX_VALID != 0)
-            || (id == INT_MBOX_FULL1 && self.amisc.get(MBOX_SEND) & MBOX_VALID != 0)
+    /// AGIC level interrupts: a mailbox is full while it holds a message.
+    fn agic_levels(&self) -> Levels {
+        let mut l = [false; NUM_IRQS];
+        l[INT_MBOX_FULL0] = self.amisc.get(MBOX_RECV) & MBOX_VALID != 0;
+        l[INT_MBOX_FULL1] = self.amisc.get(MBOX_SEND) & MBOX_VALID != 0;
+        l
     }
 
-    /// Whether SPI `id` goes to CPU interface `cpu` (an unset target mask
-    /// means the host).
-    fn routed_to(&self, id: usize, cpu: usize) -> bool {
-        if id < 32 {
-            // Private interrupts are the ADSP's own.
-            return cpu == CPU_ADSP;
-        }
-        match self.targets[id] {
-            0 => cpu == CPU_HOST,
-            t => t >> cpu & 1 != 0,
-        }
-    }
-
-    /// Highest priority (lowest numbered) interrupt for a CPU interface.
-    fn pending_for(&self, cpu: usize) -> Option<usize> {
-        if self.dist.get(GICD_CTLR) & 1 == 0 || self.cpu[cpu].get(GICC_CTLR) & 1 == 0 {
-            return None;
-        }
-        (0..NUM_IRQS).find(|&id| {
-            self.enabled[id] && !self.active[cpu][id] && self.routed_to(id, cpu) && self.is_pending(id)
-        })
+    /// LIC level interrupts: the private timers and the AGIC's ADSP output.
+    fn lic_levels(&self) -> Levels {
+        let mut l = [false; NUM_IRQS];
+        l[PPI_PRIVATE_TIMER] = self.ptimer.irq();
+        l[PPI_WATCHDOG] = self.wdt.irq();
+        l[PPI_GLOBAL_TIMER] = self.gtimer.irq();
+        l[PPI_AGIC] = self.agic.pending_for(CPU_ADSP, &self.agic_levels()).is_some();
+        l
     }
 
     pub fn host_irq_line(&self) -> bool {
-        self.pending_for(CPU_HOST).is_some()
+        self.agic.pending_for(CPU_HOST, &self.agic_levels()).is_some()
     }
 
     /// Bring the private timers up to emulated time `clock`.
@@ -516,7 +623,7 @@ impl Ape {
 
     /// The ADSP's IRQ input.
     pub fn adsp_irq_line(&self) -> bool {
-        self.pending_for(CPU_ADSP).is_some()
+        self.lic.pending_for(0, &self.lic_levels()).is_some()
     }
 
     fn amisc_write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
@@ -536,7 +643,7 @@ impl Ape {
             // Hardware mailboxes: taking a message (valid -> empty) raises
             // that mailbox's EMPTY interrupt.
             if (off == MBOX_RECV || off == MBOX_SEND) && was & MBOX_VALID != 0 && val & MBOX_VALID == 0 {
-                self.pending[if off == MBOX_RECV { INT_MBOX_EMPTY0 } else { INT_MBOX_EMPTY1 }] = true;
+                self.agic.pending[if off == MBOX_RECV { INT_MBOX_EMPTY0 } else { INT_MBOX_EMPTY1 }] = true;
             }
             return;
         }
@@ -544,88 +651,12 @@ impl Ape {
             // The DSP takes the message at once.
             crate::info!("ADSP: host message {:#x} (mailbox {}, data {:#x})", val, val >> 20 & 0x3ff, val & 0xfffff);
             self.amisc.set(MBOX_SEND, 0);
-            self.pending[INT_MBOX_EMPTY1] = true;
+            self.agic.pending[INT_MBOX_EMPTY1] = true;
             self.handle(val >> 20 & 0x3ff, val & 0xfffff, ctx);
         } else if off == MBOX_RECV && val & MBOX_VALID == 0 {
             if let Some(next) = self.outbox.pop_front() {
                 self.amisc.set(MBOX_RECV, next);
             }
-        }
-    }
-
-    fn dist_write(&mut self, off: u32, val: u32) {
-        let bits = |base: u32| ((off - base) / 4 * 32) as usize;
-        match off {
-            GICD_ISENABLER..0x180 => (0..32).filter(|b| val >> b & 1 != 0).for_each(|b| {
-                if let Some(e) = self.enabled.get_mut(bits(GICD_ISENABLER) + b) {
-                    *e = true;
-                }
-            }),
-            GICD_ICENABLER..0x200 => (0..32).filter(|b| val >> b & 1 != 0).for_each(|b| {
-                if let Some(e) = self.enabled.get_mut(bits(GICD_ICENABLER) + b) {
-                    *e = false;
-                }
-            }),
-            GICD_ISPENDR..0x280 => (0..32).filter(|b| val >> b & 1 != 0).for_each(|b| {
-                if let Some(p) = self.pending.get_mut(bits(GICD_ISPENDR) + b) {
-                    *p = true;
-                }
-            }),
-            GICD_ICPENDR..0x300 => (0..32).filter(|b| val >> b & 1 != 0).for_each(|b| {
-                if let Some(p) = self.pending.get_mut(bits(GICD_ICPENDR) + b) {
-                    *p = false;
-                }
-            }),
-            GICD_ITARGETSR..0xc00 => {
-                for i in 0..4 {
-                    if let Some(t) = self.targets.get_mut((off - GICD_ITARGETSR) as usize + i) {
-                        *t = (val >> (8 * i)) as u8;
-                    }
-                }
-            }
-            _ => self.dist.set(off, val),
-        }
-    }
-
-    fn dist_read(&self, off: u32) -> u32 {
-        let word = |base: u32, f: &dyn Fn(usize) -> bool| {
-            let first = ((off - base) / 4 * 32) as usize;
-            (0..32).filter(|&b| first + b < NUM_IRQS && f(first + b)).fold(0, |v, b| v | 1 << b)
-        };
-        match off {
-            GICD_ISENABLER..0x200 => word(off & !0x7f, &|id| self.enabled[id]),
-            GICD_ISPENDR..0x300 => word(off & !0x7f, &|id| self.is_pending(id)),
-            GICD_ITARGETSR..0xc00 => (0..4).fold(0, |v, i| {
-                v | (*self.targets.get((off - GICD_ITARGETSR) as usize + i).unwrap_or(&0) as u32) << (8 * i)
-            }),
-            // GICD_TYPER: 192 interrupts, 2 CPUs.
-            0x004 => (NUM_IRQS as u32 / 32 - 1) | 1 << 5,
-            _ => self.dist.get(off),
-        }
-    }
-
-    fn cpu_read(&mut self, cpu: usize, off: u32) -> u32 {
-        match off {
-            GICC_IAR => match self.pending_for(cpu) {
-                Some(id) => {
-                    self.active[cpu][id] = true;
-                    self.pending[id] = false;
-                    id as u32
-                }
-                None => SPURIOUS,
-            },
-            _ => self.cpu[cpu].get(off),
-        }
-    }
-
-    fn cpu_write(&mut self, cpu: usize, off: u32, val: u32) {
-        match off {
-            GICC_EOIR => {
-                if let Some(a) = self.active[cpu].get_mut((val & 0x3ff) as usize) {
-                    *a = false;
-                }
-            }
-            _ => self.cpu[cpu].set(off, val),
         }
     }
 }
@@ -681,13 +712,15 @@ fn cpu_of(ctx: &Ctx) -> usize {
     }
 }
 
-const A9_PRIV_OFF: u32 = (A9_PRIV_BASE - AMISC_BASE) as u32;
-
 impl Ape {
-    /// SCU, global timer, private timer and watchdog (offsets in the region).
-    fn priv_read(&mut self, off: u32, clock: &crate::soc::Clock) -> u32 {
+    /// An ADSP access to its private region (offset from ADSP_PERIPH_BASE).
+    pub fn dsp_priv_read(&mut self, off: u32, clock: &crate::soc::Clock) -> u32 {
         let c = periph_cycles(clock);
         match off {
+            0x100..=0x1ff => {
+                let l = self.lic_levels();
+                self.lic.cpu_read(0, off - 0x100, &l)
+            }
             0x200..=0x21c => {
                 self.gtimer.update(c);
                 self.gtimer.read(off - 0x200, c)
@@ -700,23 +733,26 @@ impl Ape {
                 self.wdt.update(c);
                 self.wdt.read(off - 0x620, c)
             }
+            0x1000..=0x1fff => self.lic.dist_read(off - 0x1000, 0, &self.lic_levels()),
+            // PL310 CACHE_ID (r3p3); maintenance operations complete at once.
+            0x2000 => 0x4100_00c9,
+            0x2700..=0x27ff => 0,
+            0x2000..=0x2fff => self.l2c.get(off - 0x2000),
             // SCU configuration: one Cortex-A9, 4-way 32 KiB caches.
             0x004 => 0x30,
             _ => self.scu.get(off),
         }
     }
 
-    fn priv_write(&mut self, off: u32, val: u32, clock: &crate::soc::Clock) {
+    pub fn dsp_priv_write(&mut self, off: u32, val: u32, clock: &crate::soc::Clock) {
         let c = periph_cycles(clock);
         match off {
+            0x100..=0x1ff => self.lic.cpu_write(0, off - 0x100, val),
             0x200..=0x21c => self.gtimer.write(off - 0x200, val, c),
-            0x600..=0x60c => {
-                if off == 0x600 || off == 0x608 {
-                    crate::debug!("ADSP: private timer {:#x} <- {:#x}", off, val);
-                }
-                self.ptimer.write(off - 0x600, val, c)
-            }
+            0x600..=0x60c => self.ptimer.write(off - 0x600, val, c),
             0x620..=0x62c => self.wdt.write(off - 0x620, val, c),
+            0x1000..=0x1fff => self.lic.dist_write(off - 0x1000, val),
+            0x2000..=0x2fff => self.l2c.set(off - 0x2000, val),
             _ => self.scu.set(off, val),
         }
     }
@@ -724,39 +760,38 @@ impl Ape {
 
 impl Mmio for Ape {
     fn read(&mut self, off: u32, ctx: &mut Ctx) -> u32 {
-        if (A9_PRIV_OFF..A9_PRIV_OFF + 0x1000).contains(&off) {
-            return self.priv_read(off - A9_PRIV_OFF, ctx.clock);
-        }
-        // GICD_ITARGETSR0..7 read as the reading CPU's own mask.
-        if (AGIC_DIST_OFF + GICD_ITARGETSR..AGIC_DIST_OFF + GICD_ITARGETSR + 0x20).contains(&off) {
-            return 0x0101_0101 << cpu_of(ctx);
-        }
+        let l = self.agic_levels();
         if (AGIC_CPU_OFF..AGIC_CPU_OFF + 0x1000).contains(&off) {
-            return self.cpu_read(cpu_of(ctx), off - AGIC_CPU_OFF);
+            return self.agic.cpu_read(cpu_of(ctx), off - AGIC_CPU_OFF, &l);
         }
-        self.peek(off)
+        if (AGIC_DIST_OFF..AGIC_CPU_OFF).contains(&off) {
+            return self.agic.dist_read(off - AGIC_DIST_OFF, cpu_of(ctx), &l);
+        }
+        self.amisc.get(off)
     }
 
     fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
-        if (A9_PRIV_OFF..A9_PRIV_OFF + 0x1000).contains(&off) {
-            return self.priv_write(off - A9_PRIV_OFF, val, ctx.clock);
-        }
         if (AGIC_CPU_OFF..AGIC_CPU_OFF + 0x1000).contains(&off) {
-            self.cpu_write(cpu_of(ctx), off - AGIC_CPU_OFF, val);
+            self.agic.cpu_write(cpu_of(ctx), off - AGIC_CPU_OFF, val);
         } else if (AGIC_DIST_OFF..AGIC_CPU_OFF).contains(&off) {
-            self.dist_write(off - AGIC_DIST_OFF, val);
+            self.agic.dist_write(off - AGIC_DIST_OFF, val);
         } else {
             self.amisc_write(off, val, ctx);
         }
     }
 
     fn peek(&self, off: u32) -> u32 {
+        let l = self.agic_levels();
         if (AGIC_CPU_OFF..AGIC_CPU_OFF + 0x1000).contains(&off) {
             let o = off - AGIC_CPU_OFF;
-            return if o == GICC_IAR { self.pending_for(CPU_HOST).map_or(SPURIOUS, |id| id as u32) } else { self.cpu[CPU_HOST].get(o) };
+            return if o == GICC_IAR {
+                self.agic.pending_for(CPU_HOST, &l).map_or(SPURIOUS, |id| id as u32)
+            } else {
+                self.agic.cpu[CPU_HOST].get(o)
+            };
         }
         if (AGIC_DIST_OFF..AGIC_CPU_OFF).contains(&off) {
-            return self.dist_read(off - AGIC_DIST_OFF);
+            return self.agic.dist_read(off - AGIC_DIST_OFF, CPU_HOST, &l);
         }
         self.amisc.get(off)
     }
@@ -782,12 +817,12 @@ mod tests {
         let mut sig = Signals::default();
         let mut ctx = Ctx { mem: &mut mem, clock: &clock, sig: &mut sig, cpu: 3, iommu: None };
         let mut a = Ape { lle: false, ..Default::default() };
-        let d = |a: &mut Ape, off: u32, v: u32| a.dist_write(off, v);
+        let d = |a: &mut Ape, off: u32, v: u32| a.agic.dist_write(off, v);
         // What audio enables: 32 and 37.
         d(&mut a, GICD_ISENABLER + 4, 1 << 5);
         d(&mut a, GICD_ISENABLER + 4, 1);
         d(&mut a, GICD_CTLR, 3);
-        a.cpu_write(CPU_HOST, GICC_CTLR, 0x1f);
+        a.agic.cpu_write(CPU_HOST, GICC_CTLR, 0x1f);
         assert!(!a.host_irq_line());
         // A static app descriptor: its name and fields at +0x28.
         let desc = APP_TABLE;
@@ -806,10 +841,10 @@ mod tests {
         assert_eq!(msgq_dequeue(&mut ctx, APP_TO_HOST_QUEUE).unwrap()[0x2c], 0);
         assert_eq!(msgq_dequeue(&mut ctx, APP_TO_HOST_QUEUE), None);
         assert!(a.host_irq_line());
-        assert_eq!(a.cpu_read(CPU_HOST, GICC_IAR), 32);
+        assert_eq!(a.agic.cpu_read(CPU_HOST, GICC_IAR, &a.agic_levels()), 32);
         assert_eq!(a.amisc.get(MBOX_RECV), 0x8020_0000);
         a.amisc_write(MBOX_RECV, 0, &mut ctx);
-        a.cpu_write(CPU_HOST, GICC_EOIR, 32);
+        a.agic.cpu_write(CPU_HOST, GICC_EOIR, 32);
         assert!(!a.host_irq_line());
 
         let send = |a: &mut Ape, ctx: &mut Ctx, w: u32| a.amisc_write(MBOX_SEND, MBOX_VALID | 70 << 20 | w, ctx);
@@ -823,7 +858,7 @@ mod tests {
             send(&mut a, &mut ctx, w);
         }
         assert_eq!(a.amisc.get(MBOX_SEND), 0);
-        assert_eq!(a.cpu_read(CPU_HOST, GICC_IAR), 32);
+        assert_eq!(a.agic.cpu_read(CPU_HOST, GICC_IAR, &a.agic_levels()), 32);
         assert_eq!(a.amisc.get(MBOX_RECV), MBOX_VALID | 70 << 20 | 0xb);
         assert_eq!(result(&mut ctx), 0);
         // The next reply waits until the host has taken this one.
@@ -853,21 +888,21 @@ mod tests {
     fn private_timer_interrupts_the_adsp() {
         let mut a = Ape::default();
         let mut clock = Clock { ticks: 0, ticks_per_us: 1000 };
-        // GIC on, PPI 29 enabled, ADSP CPU interface on
-        a.dist_write(GICD_CTLR, 1);
-        a.dist_write(GICD_ISENABLER, 1 << PPI_PRIVATE_TIMER);
-        a.cpu_write(CPU_ADSP, GICC_CTLR, 1);
+        // LIC on, PPI 29 enabled, its CPU interface on
+        a.dsp_priv_write(0x1000 + GICD_CTLR, 1, &clock);
+        a.dsp_priv_write(0x1000 + GICD_ISENABLER, 1 << PPI_PRIVATE_TIMER, &clock);
+        a.dsp_priv_write(0x100 + GICC_CTLR, 1, &clock);
         // 300 cycles (1 us) period, auto-reload, IRQ enabled
-        a.priv_write(0x600, 299, &clock);
-        a.priv_write(0x608, 0x7, &clock);
+        a.dsp_priv_write(0x600, 299, &clock);
+        a.dsp_priv_write(0x608, 0x7, &clock);
         clock.ticks = 500; // 0.5 us
         a.update_timers(&clock);
         assert!(!a.adsp_irq_line());
-        assert!(a.priv_read(0x604, &clock) < 160);
+        assert!(a.dsp_priv_read(0x604, &clock) < 160);
         clock.ticks = 1100;
         a.update_timers(&clock);
         assert!(a.adsp_irq_line() && !a.host_irq_line());
-        a.priv_write(0x60c, 1, &clock);
+        a.dsp_priv_write(0x60c, 1, &clock);
         assert!(!a.adsp_irq_line());
         let next = a.next_timer_tick(&clock).unwrap();
         assert!((1900..=2100).contains(&next), "{}", next);
