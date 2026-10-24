@@ -693,6 +693,19 @@ fn main() -> ExitCode {
         for line in text.lines().filter(|l| l.trim().len() > 2) {
             eprintln!("     [adsp] {}", line.trim());
         }
+        // SL_ADSP_DUMP=addr,len: the nonzero words of an ADSP memory range.
+        if let Some((addr, len)) = std::env::var("SL_ADSP_DUMP").ok().and_then(|v| {
+            let (a, l) = v.split_once(',')?;
+            let p = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+            Some((p(a)?, p(l)?))
+        }) {
+            for (i, w) in m.bus.adsp_dump(addr, len).chunks(4).enumerate() {
+                let v = u32::from_le_bytes(w.try_into().unwrap_or([0; 4]));
+                if v != 0 {
+                    eprintln!("     ADSP {:#010x}: {:#010x}", addr + i as u32 * 4, v);
+                }
+            }
+        }
     }
     eprintln!("     SE operations: {}, MMIO accesses: {}", m.bus.dev.se.ops, m.bus.mmio_accesses);
     if !m.bus.unmapped_report().is_empty() {
