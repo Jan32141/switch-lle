@@ -123,7 +123,11 @@ impl Core {
                         let b = self.read_el0_bytes(bus, ptr, (n.min(16) * 4) as usize);
                         extra = String::from(" handles");
                         for w in b.chunks_exact(4) {
-                            extra += &format!(" {:x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+                            let h = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+                            extra += &format!(" {:x}", h);
+                            if let Some(n) = super::ipcnames::name_of(asid, h) {
+                                extra += &format!("({})", n);
+                            }
                         }
                         if imm == 0x43 {
                             let t = self.read_el0_bytes(bus, self.tpidrro_el0, 0x40);

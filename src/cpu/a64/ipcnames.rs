@@ -71,3 +71,8 @@ pub fn reply(asid: u64, core: usize, tls: &[u8]) {
         }
     }
 }
+
+/// The name of handle `h` in address space `asid`, if known.
+pub fn name_of(asid: u64, h: u32) -> Option<String> {
+    NAMES.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&(asid, h)).cloned()
+}
