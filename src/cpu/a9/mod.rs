@@ -117,7 +117,7 @@ pub struct A9 {
     c15_power: u32,
     c15_diag: u32,
     /// MMU translations: virtual page -> physical page (one-entry-per-page cache).
-    tlb: std::collections::HashMap<u32, u32>,
+    tlb: Tlb,
     /// Exclusive monitor: the address of the last LDREX, if still open.
     exclusive: Option<u32>,
     pub vfp: vfp::Vfp,
@@ -639,7 +639,7 @@ impl A9 {
         if self.sctlr & SCTLR_M == 0 {
             return Ok(va);
         }
-        if let Some(&pa) = self.tlb.get(&(va >> 12)) {
+        if let Some(pa) = self.tlb.get(va >> 12) {
             return Ok(pa | (va & 0xfff));
         }
         self.walk(mem, va)
@@ -824,7 +824,7 @@ impl A9 {
                 // TLB maintenance: by MVA (opc2 1, 3) drops that page only;
                 // software may rely on other cached entries surviving.
                 if matches!(opc2, 1 | 3) {
-                    self.tlb.remove(&(*val >> 12));
+                    self.tlb.remove(*val >> 12);
                 } else {
                     self.tlb.clear();
                 }
@@ -898,3 +898,41 @@ fn ro(read: bool, val: &mut u32, v: u32) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// Direct-mapped translation cache: virtual page -> physical page base.
+pub(super) struct Tlb {
+    /// (virtual page + 1, physical page base); tag 0 = empty.
+    e: Box<[(u32, u32); TLB_SIZE]>,
+}
+
+const TLB_SIZE: usize = 1024;
+
+impl Default for Tlb {
+    fn default() -> Self {
+        Tlb { e: Box::new([(0, 0); TLB_SIZE]) }
+    }
+}
+
+impl Tlb {
+    #[inline]
+    fn get(&self, vpn: u32) -> Option<u32> {
+        let (tag, pa) = self.e[vpn as usize % TLB_SIZE];
+        (tag == vpn.wrapping_add(1)).then_some(pa)
+    }
+
+    #[inline]
+    fn insert(&mut self, vpn: u32, pa: u32) {
+        self.e[vpn as usize % TLB_SIZE] = (vpn.wrapping_add(1), pa);
+    }
+
+    fn remove(&mut self, vpn: u32) {
+        let slot = &mut self.e[vpn as usize % TLB_SIZE];
+        if slot.0 == vpn.wrapping_add(1) {
+            *slot = (0, 0);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.e.fill((0, 0));
+    }
+}

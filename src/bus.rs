@@ -254,6 +254,10 @@ pub struct Bus {
     adsp_log: Vec<u8>,
     /// SL_ADSP_IPA_WATCH: an ADSP address whose physical page writes are logged.
     adsp_ipa_watch: Option<u32>,
+    /// Direct-mapped cache of the APE SMMU: (IPA page + 1, physical page).
+    adsp_smmu_cache: Box<[(u32, u64); ADSP_SMMU_CACHE]>,
+    /// `mc.smmu_gen` the cache is valid for.
+    adsp_smmu_gen: u64,
     _phys_watch: (),
     /// 256-byte blocks of ADSP MMIO already logged.
     adsp_mmio_seen: std::collections::HashSet<u32>,
@@ -306,6 +310,8 @@ impl Bus {
             mmio_latency: DEFAULT_MMIO_LATENCY,
             unmapped: BTreeMap::new(),
             adsp_log: Vec::new(),
+            adsp_smmu_cache: Box::new([(0, 0); ADSP_SMMU_CACHE]),
+            adsp_smmu_gen: u64::MAX,
             _phys_watch: {
                 // SL_PHYS_WATCH=pa: log every write to that DRAM byte.
                 if let Some(pa) = std::env::var("SL_PHYS_WATCH").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
@@ -588,9 +594,21 @@ impl Bus {
 
     /// Translate an ADSP intermediate-physical address through the APE
     /// SMMU. The ADSP sees DRAM at 0x80000000+; APE MMIO is not translated.
-    fn adsp_translate(&self, ipa: u32) -> Option<u64> {
+    fn adsp_translate(&mut self, ipa: u32) -> Option<u64> {
+        if self.adsp_smmu_gen != self.dev.mc.smmu_gen {
+            self.adsp_smmu_gen = self.dev.mc.smmu_gen;
+            self.adsp_smmu_cache.fill((0, 0));
+        }
+        let page = ipa >> 12;
+        let slot = page as usize % ADSP_SMMU_CACHE;
+        let (tag, base) = self.adsp_smmu_cache[slot];
+        if tag == page + 1 {
+            return Some(base | (ipa & 0xfff) as u64);
+        }
         let pd = self.dev.mc.smmu_client_pd(mc::MC_SMMU_APE_ASID)?;
-        mc::smmu_translate(&self.mem, pd[0], ipa as u64)
+        let pa = mc::smmu_translate(&self.mem, pd[0], ipa as u64 & !0xfff)?;
+        self.adsp_smmu_cache[slot] = (page + 1, pa);
+        Some(pa | (ipa & 0xfff) as u64)
     }
 
     /// A read issued by the ADSP core (post its own ARM MMU).
@@ -698,6 +716,8 @@ impl Bus {
         *n += 1;
     }
 }
+
+const ADSP_SMMU_CACHE: usize = 1024;
 
 /// The ADSP OS's log ring (ADSP address), 16 KiB.
 const ADSP_LOG_RING: u32 = 0x8030_2004;

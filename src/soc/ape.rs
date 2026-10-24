@@ -135,31 +135,65 @@ const GICC_IAR: u32 = 0x0c;
 const GICC_EOIR: u32 = 0x10;
 const GICC_HPPIR: u32 = 0x18;
 
+/// A set of interrupt IDs (0..NUM_IRQS) as a bitmap.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Bits([u64; NUM_IRQS / 64]);
+
+impl Bits {
+    #[inline]
+    fn set(&mut self, id: usize, v: bool) {
+        if v {
+            self.0[id / 64] |= 1 << (id % 64);
+        } else {
+            self.0[id / 64] &= !(1 << (id % 64));
+        }
+    }
+
+    /// The 32 bits of register word `w` (IDs 32w..32w+31).
+    fn word(&self, w: usize) -> u32 {
+        self.0.get(w / 2).map_or(0, |v| (v >> (32 * (w % 2))) as u32)
+    }
+
+    /// Lowest ID set in `a & b & c & !d`.
+    #[inline]
+    fn first(a: &Bits, b: &Bits, c: &Bits, d: &Bits) -> Option<usize> {
+        (0..a.0.len()).find_map(|i| {
+            let v = a.0[i] & b.0[i] & c.0[i] & !d.0[i];
+            (v != 0).then(|| i * 64 + v.trailing_zeros() as usize)
+        })
+    }
+}
+
 /// A GIC distributor and its CPU interfaces. Level sources are passed in
 /// by the owner as `level`; edge interrupts latch in `pending`.
 struct Gic {
     ncpu: usize,
     dist: RegFile,
     cpu: [RegFile; 2],
-    enabled: [bool; NUM_IRQS],
-    pending: [bool; NUM_IRQS],
-    active: [[bool; NUM_IRQS]; 2],
+    enabled: Bits,
+    pending: Bits,
+    active: [Bits; 2],
     targets: [u8; NUM_IRQS],
+    /// Interrupts routed to each CPU interface (from `targets`).
+    route: [Bits; 2],
 }
 
-type Levels = [bool; NUM_IRQS];
+type Levels = Bits;
 
 impl Gic {
     fn new(ncpu: usize) -> Self {
-        Gic {
+        let mut g = Gic {
             ncpu,
             dist: RegFile::default(),
             cpu: Default::default(),
-            enabled: [false; NUM_IRQS],
-            pending: [false; NUM_IRQS],
-            active: [[false; NUM_IRQS]; 2],
+            enabled: Bits::default(),
+            pending: Bits::default(),
+            active: Default::default(),
             targets: [0; NUM_IRQS],
-        }
+            route: Default::default(),
+        };
+        g.update_routes();
+        g
     }
 
     /// Whether interrupt `id` goes to CPU interface `cpu` (private ones go
@@ -174,24 +208,33 @@ impl Gic {
         }
     }
 
+    fn update_routes(&mut self) {
+        for cpu in 0..2 {
+            let mut r = Bits::default();
+            for id in 0..NUM_IRQS {
+                r.set(id, self.routed_to(id, cpu));
+            }
+            self.route[cpu] = r;
+        }
+    }
+
     /// Highest priority (lowest numbered) interrupt for a CPU interface.
+    #[inline]
     fn pending_for(&self, cpu: usize, level: &Levels) -> Option<usize> {
         if self.dist.get(GICD_CTLR) & 3 == 0 || self.cpu[cpu].get(GICC_CTLR) & 3 == 0 {
             return None;
         }
-        (0..NUM_IRQS).find(|&id| {
-            self.enabled[id] && !self.active[cpu][id] && self.routed_to(id, cpu) && (self.pending[id] || level[id])
-        })
+        let mut raised = self.pending;
+        for (r, l) in raised.0.iter_mut().zip(level.0) {
+            *r |= l;
+        }
+        Bits::first(&raised, &self.enabled, &self.route[cpu], &self.active[cpu])
     }
 
     fn dist_write(&mut self, off: u32, val: u32) {
         let first = ((off & 0x7f) / 4 * 32) as usize;
-        let each = |arr: &mut [bool; NUM_IRQS], v: bool| {
-            (0..32).filter(|b| val >> b & 1 != 0).for_each(|b| {
-                if let Some(e) = arr.get_mut(first + b) {
-                    *e = v;
-                }
-            })
+        let each = |arr: &mut Bits, v: bool| {
+            (0..32).filter(|b| val >> b & 1 != 0 && first + b < NUM_IRQS).for_each(|b| arr.set(first + b, v))
         };
         match off {
             GICD_ISENABLER..0x180 => each(&mut self.enabled, true),
@@ -204,19 +247,17 @@ impl Gic {
                         *t = (val >> (8 * i)) as u8;
                     }
                 }
+                self.update_routes();
             }
             _ => self.dist.set(off, val),
         }
     }
 
     fn dist_read(&self, off: u32, cpu: usize, level: &Levels) -> u32 {
-        let word = |f: &dyn Fn(usize) -> bool| {
-            let first = ((off & 0x7f) / 4 * 32) as usize;
-            (0..32).filter(|&b| first + b < NUM_IRQS && f(first + b)).fold(0, |v, b| v | 1 << b)
-        };
+        let w = ((off & 0x7f) / 4) as usize;
         match off {
-            GICD_ISENABLER..0x200 => word(&|id| self.enabled[id]),
-            GICD_ISPENDR..0x300 => word(&|id| self.pending[id] || level[id]),
+            GICD_ISENABLER..0x200 => self.enabled.word(w),
+            GICD_ISPENDR..0x300 => self.pending.word(w) | level.word(w),
             // ITARGETSR0..7 read as the reading CPU's own mask.
             GICD_ITARGETSR..0x820 => 0x0101_0101 << cpu,
             GICD_ITARGETSR..0xc00 => (0..4).fold(0, |v, i| {
@@ -232,8 +273,8 @@ impl Gic {
         match off {
             GICC_IAR => match self.pending_for(cpu, level) {
                 Some(id) => {
-                    self.active[cpu][id] = true;
-                    self.pending[id] = false;
+                    self.active[cpu].set(id, true);
+                    self.pending.set(id, false);
                     id as u32
                 }
                 None => SPURIOUS,
@@ -246,8 +287,9 @@ impl Gic {
     fn cpu_write(&mut self, cpu: usize, off: u32, val: u32) {
         match off {
             GICC_EOIR => {
-                if let Some(a) = self.active[cpu].get_mut((val & 0x3ff) as usize) {
-                    *a = false;
+                let id = (val & 0x3ff) as usize;
+                if id < NUM_IRQS {
+                    self.active[cpu].set(id, false);
                 }
             }
             _ => self.cpu[cpu].set(off, val),
@@ -681,20 +723,20 @@ impl Ape {
 
     /// AGIC level interrupts: a mailbox is full while it holds a message.
     fn agic_levels(&self) -> Levels {
-        let mut l = [false; NUM_IRQS];
-        l[INT_MBOX_FULL0] = self.amisc.get(MBOX_RECV) & MBOX_VALID != 0;
-        l[INT_MBOX_FULL1] = self.amisc.get(MBOX_SEND) & MBOX_VALID != 0;
-        l[INT_AMISC_TMR] = self.tmr.irq && self.amisc.get(AMISC_TMR_ENABLE) & TMR_STATUS_BIT != 0;
+        let mut l = Bits::default();
+        l.set(INT_MBOX_FULL0, self.amisc.get(MBOX_RECV) & MBOX_VALID != 0);
+        l.set(INT_MBOX_FULL1, self.amisc.get(MBOX_SEND) & MBOX_VALID != 0);
+        l.set(INT_AMISC_TMR, self.tmr.irq && self.amisc.get(AMISC_TMR_ENABLE) & TMR_STATUS_BIT != 0);
         l
     }
 
     /// LIC level interrupts: the private timers and the AGIC's ADSP output.
     fn lic_levels(&self) -> Levels {
-        let mut l = [false; NUM_IRQS];
-        l[PPI_PRIVATE_TIMER] = self.ptimer.irq();
-        l[PPI_WATCHDOG] = self.wdt.irq();
-        l[PPI_GLOBAL_TIMER] = self.gtimer.irq();
-        l[PPI_AGIC] = self.agic.pending_for(CPU_ADSP, &self.agic_levels()).is_some();
+        let mut l = Bits::default();
+        l.set(PPI_PRIVATE_TIMER, self.ptimer.irq());
+        l.set(PPI_WATCHDOG, self.wdt.irq());
+        l.set(PPI_GLOBAL_TIMER, self.gtimer.irq());
+        l.set(PPI_AGIC, self.agic.pending_for(CPU_ADSP, &self.agic_levels()).is_some());
         l
     }
 
@@ -762,7 +804,7 @@ impl Ape {
             // Hardware mailboxes: taking a message (valid -> empty) raises
             // that mailbox's EMPTY interrupt.
             if (off == MBOX_RECV || off == MBOX_SEND) && was & MBOX_VALID != 0 && val & MBOX_VALID == 0 {
-                self.agic.pending[if off == MBOX_RECV { INT_MBOX_EMPTY0 } else { INT_MBOX_EMPTY1 }] = true;
+                self.agic.pending.set(if off == MBOX_RECV { INT_MBOX_EMPTY0 } else { INT_MBOX_EMPTY1 }, true);
             }
             return;
         }
@@ -770,7 +812,7 @@ impl Ape {
             // The DSP takes the message at once.
             crate::info!("ADSP: host message {:#x} (mailbox {}, data {:#x})", val, val >> 20 & 0x3ff, val & 0xfffff);
             self.amisc.set(MBOX_SEND, 0);
-            self.agic.pending[INT_MBOX_EMPTY1] = true;
+            self.agic.pending.set(INT_MBOX_EMPTY1, true);
             self.handle(val >> 20 & 0x3ff, val & 0xfffff, ctx);
         } else if off == MBOX_RECV && val & MBOX_VALID == 0 {
             if let Some(next) = self.outbox.pop_front() {

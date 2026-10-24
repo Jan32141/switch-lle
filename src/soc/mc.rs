@@ -46,13 +46,15 @@ pub struct Mc {
     regs: RegFile,
     /// Page directory base (PTB_DATA value) per address space.
     ptb: Vec<u32>,
+    /// Bumped whenever SMMU translations may have changed.
+    pub smmu_gen: u64,
 }
 
 impl Mc {
     pub fn new(dram_mb: u32) -> Mc {
         let mut regs = RegFile::default();
         regs.set(MC_EMEM_CFG, dram_mb);
-        Mc { regs, ptb: vec![0; SMMU_ASIDS] }
+        Mc { regs, ptb: vec![0; SMMU_ASIDS], smmu_gen: 0 }
     }
 
     /// The page directories an SMMU client's DMA goes through, one per
@@ -109,8 +111,12 @@ impl Mmio for Mc {
     }
 
     fn write(&mut self, off: u32, val: u32, _ctx: &mut Ctx) {
+        // Anything that can change a translation (flushes, page directory
+        // pointers, client ASIDs, config) invalidates translation caches.
+        if off < 0x40 || (0x200..0xb00).contains(&off) {
+            self.smmu_gen = self.smmu_gen.wrapping_add(1);
+        }
         match off {
-            // No TLB / page-table cache: every access walks the tables.
             MC_SMMU_TLB_FLUSH | MC_SMMU_PTC_FLUSH => {}
             MC_SMMU_PTB_DATA => {
                 let asid = (self.regs.get(MC_SMMU_PTB_ASID) & 0x7f) as usize;
@@ -238,6 +244,7 @@ mod tests {
         mc.regs.set(MC_SMMU_CONFIG, 1);
         for (asid, ptb) in [(1u32, 0x8_0000u32), (2, 0x8_0001), (3, 0x8_0002), (4, 0x8_0003)] {
             mc.ptb[asid as usize] = ptb | SMMU_ATTR_RW;
+            mc.smmu_gen = mc.smmu_gen.wrapping_add(1);
         }
         // A 34-bit client: one ASID per 4 GiB.
         mc.regs.set(MC_SMMU_GPU_ASID, (1 << 31) | 0x0403_0201);

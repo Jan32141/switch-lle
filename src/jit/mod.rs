@@ -195,9 +195,9 @@ mod imp {
     pub struct A64Jit {
         mem: ExecMem,
         /// Keyed by (VA, PA, EL | SPSel << 2).
-        blocks: std::collections::HashMap<(u64, u64, u8), *const u8>,
+        blocks: crate::soc::FxMap<(u64, u64, u8), *const u8>,
         /// Block keys per physical page (blocks never cross pages).
-        page_blocks: std::collections::HashMap<u64, Vec<(u64, u64, u8)>>,
+        page_blocks: crate::soc::FxMap<u64, Vec<(u64, u64, u8)>>,
         /// Host TLB per core.
         htlb: Vec<Box<HostTlb>>,
         /// Direct-mapped block cache per core in front of the translation
@@ -236,13 +236,18 @@ mod imp {
         }
 
         fn invalidate_dirty(&mut self, bus: &mut Bus) {
-            self.epoch += 1;
+            let mut dropped = false;
             for page in std::mem::take(&mut bus.mem.code_pages_a64.dirty) {
                 if let Some(keys) = self.page_blocks.remove(&(page as u64)) {
+                    dropped |= !keys.is_empty();
                     for k in keys {
                         self.blocks.remove(&k);
                     }
                 }
+            }
+            // The fast caches stay valid unless blocks were dropped.
+            if dropped {
+                self.epoch += 1;
             }
         }
 
