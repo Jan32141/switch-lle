@@ -630,6 +630,9 @@ impl Ape {
         let was = self.amisc.get(off);
         self.amisc.set(off, val);
         if self.lle {
+            if off != MBOX_RECV && off != MBOX_SEND && off < 0x3000 {
+                crate::debug!("ADSP: {} AMISC {:#x} <- {:#x}", if cpu_of(ctx) == CPU_ADSP { "DSP" } else { "host" }, off, val);
+            }
             if (off == MBOX_RECV || off == MBOX_SEND) && val & MBOX_VALID != 0 {
                 crate::debug!(
                     "ADSP: {} -> mailbox {} ({:#x}: id {}, data {:#x})",
@@ -774,7 +777,11 @@ impl Mmio for Ape {
         if (AGIC_CPU_OFF..AGIC_CPU_OFF + 0x1000).contains(&off) {
             self.agic.cpu_write(cpu_of(ctx), off - AGIC_CPU_OFF, val);
         } else if (AGIC_DIST_OFF..AGIC_CPU_OFF).contains(&off) {
-            self.agic.dist_write(off - AGIC_DIST_OFF, val);
+            let o = off - AGIC_DIST_OFF;
+            if (GICD_ITARGETSR..0xc00).contains(&o) || (GICD_ISENABLER..0x200).contains(&o) {
+                crate::debug!("ADSP: {} AGIC {:#x} <- {:#x}", if cpu_of(ctx) == CPU_ADSP { "DSP" } else { "host" }, o, val);
+            }
+            self.agic.dist_write(o, val);
         } else {
             self.amisc_write(off, val, ctx);
         }
