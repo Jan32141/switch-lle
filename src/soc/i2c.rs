@@ -145,6 +145,63 @@ impl I2cDevice for WordChip {
     }
 }
 
+/// Realtek ALC5639 (RT5639) audio codec: 8-bit register addresses and
+/// 16-bit big-endian values. Writing register 0 resets it; the vendor
+/// registers identify it to the audio sysmodule.
+pub struct Rt5639 {
+    regs: [u16; 256],
+    ptr: u8,
+}
+
+const RT5639_RESET: u8 = 0x00;
+
+impl Rt5639 {
+    pub fn new() -> Rt5639 {
+        let mut c = Rt5639 { regs: [0; 256], ptr: 0 };
+        c.reset();
+        c
+    }
+
+    fn reset(&mut self) {
+        self.regs = [0; 256];
+        self.regs[0xfd] = 0x0002; // revision
+        self.regs[0xfe] = 0x10ec; // vendor: Realtek
+        self.regs[0xff] = 0x6231; // RT5639/RT5640 device ID
+    }
+}
+
+impl Default for Rt5639 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl I2cDevice for Rt5639 {
+    fn name(&self) -> &'static str {
+        "ALC5639 audio codec"
+    }
+
+    fn write(&mut self, data: &[u8], _ctx: &mut Ctx) {
+        if let Some((&reg, vals)) = data.split_first() {
+            self.ptr = reg;
+            if let [hi, lo, ..] = *vals {
+                if reg == RT5639_RESET {
+                    self.reset();
+                } else if reg < 0xfd {
+                    self.regs[reg as usize] = (hi as u16) << 8 | lo as u16;
+                }
+            }
+        }
+    }
+
+    fn read(&mut self, out: &mut [u8], _ctx: &mut Ctx) {
+        let r = self.regs[self.ptr as usize];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = if i % 2 == 0 { (r >> 8) as u8 } else { r as u8 };
+        }
+    }
+}
+
 /// BM92T30MWV USB-PD controller: 16-bit registers like [`WordChip`], plus
 /// its reset input (PdRstN, GPIO V5) and alert output (CradleIrq, GPIO K4).
 /// Coming out of reset the chip raises an alert, which the host takes as
@@ -393,6 +450,7 @@ pub const MAX17050_ADDR: u8 = 0x36;
 pub const BQ24193_ADDR: u8 = 0x6b;
 pub const TMP451_ADDR: u8 = 0x4c;
 pub const BM92T_ADDR: u8 = 0x18;
+pub const ALC5639_ADDR: u8 = 0x1c;
 
 const MAX77620_ONOFFCNFG1: u8 = 0x41;
 /// LDO0..LDO8 configuration pairs: CNFG1_Lx at 0x23 + 2x, CNFG2_Lx after it.
@@ -521,6 +579,8 @@ pub fn attach_board_devices(i2c1: &mut I2c, i2c5: &mut I2c, mariko: bool) {
 
     // USB Power Delivery controller; nothing attached.
     i2c1.attach(BM92T_ADDR, Box::new(Bm92t::new()));
+
+    i2c1.attach(ALC5639_ADDR, Box::new(Rt5639::new()));
 }
 
 #[cfg(test)]
