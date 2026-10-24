@@ -42,6 +42,7 @@ pub struct Devices {
     pub spi: [spi::Spi; 4],
     pub pcie: pcie::Pcie,
     pub ape: ape::Ape,
+    pub hda: hda::Hda,
     pub xusb_padctl: xusb_padctl::XusbPadctl,
     pub cl_dvfs: cl_dvfs::ClDvfs,
     /// Catch-all for MMIO that has no model yet.
@@ -93,6 +94,7 @@ impl Devices {
             spi: Default::default(),
             pcie: Default::default(),
             ape: Default::default(),
+            hda: Default::default(),
             xusb_padctl: xusb_padctl::XusbPadctl::new(),
             cl_dvfs: cl_dvfs::ClDvfs::new(mariko),
             unknown: stub::Stub::new("unmodelled", 0),
@@ -154,6 +156,7 @@ fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> 
         }
         pcie::BASE..pcie::END => at!(&mut dev.pcie, pcie::BASE),
         ape::AMISC_BASE..ape::AGIC_END => at!(&mut dev.ape, ape::AMISC_BASE),
+        hda::BASE..hda::END => at!(&mut dev.hda, hda::BASE),
         0x7000_e000..=0x7000_efff => at!(&mut dev.pmc, RTC_BASE),
         0x7000_f800..=0x7000_fbff => at!(&mut dev.fuse, FUSE_BASE),
         0x7000_fc00..=0x7000_fcff => at!(&mut dev.kfuse, 0x7000_fc00),
@@ -317,6 +320,8 @@ impl Bus {
             self.dev.mc.smmu_client_pd(mc::MC_SMMU_AFI_ASID)
         } else if (ape::AMISC_BASE..ape::AGIC_END).contains(&addr) {
             self.dev.mc.smmu_client_pd(mc::MC_SMMU_APE_ASID)
+        } else if (hda::BASE..hda::END).contains(&addr) {
+            self.dev.mc.smmu_client_pd(mc::MC_SMMU_HDA_ASID)
         } else {
             None
         }
@@ -503,6 +508,9 @@ impl Bus {
             }
             if (ape::AMISC_BASE..ape::AGIC_END).contains(&addr) || addr == CAR_BASE + 0x2ac {
                 self.dev.gic.set_spi(ape::HOST_IRQ, self.dev.ape.host_irq_line());
+            }
+            if (hda::BASE..hda::END).contains(&addr) {
+                self.dev.gic.set_spi(hda::HDA_IRQ, self.dev.hda.irq_line());
             }
             if (pcie::BASE..pcie::END).contains(&addr) {
                 let (intx, msi) = self.dev.pcie.interrupt_lines();

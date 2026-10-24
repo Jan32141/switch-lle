@@ -59,6 +59,8 @@ pub struct Stub {
     repeat: u32,
     touched_pages: HashSet<u32>,
     pub poll_breaker: bool,
+    /// SL_STUB_TRACE=base,len: log every access in that physical range.
+    trace: Option<(u64, u64)>,
 }
 
 impl Stub {
@@ -72,7 +74,17 @@ impl Stub {
             touched_pages: HashSet::new(),
             reported: HashSet::new(),
             poll_breaker: true,
+            trace: std::env::var("SL_STUB_TRACE").ok().and_then(|v| {
+                let (a, l) = v.split_once(',')?;
+                let p = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+                Some((p(a)?, p(l)?))
+            }),
         }
+    }
+
+    fn traced(&self, off: u32) -> bool {
+        let a = self.base + off as u64;
+        self.trace.is_some_and(|(b, l)| (b..b + l).contains(&a))
     }
 
     pub fn preset(&mut self, off: u32, v: u32) {
@@ -90,6 +102,9 @@ impl Mmio for Stub {
     fn read(&mut self, off: u32, _ctx: &mut Ctx) -> u32 {
         self.note(off);
         let v = self.regs.get(off);
+        if self.traced(off) {
+            crate::info!("stub {}: read {:#x} = {:#x}", self.name, self.base + off as u64, v);
+        }
         if off == self.last_read {
             self.repeat += 1;
             if self.poll_breaker && self.repeat == POLL_LIMIT {
@@ -114,6 +129,9 @@ impl Mmio for Stub {
 
     fn write(&mut self, off: u32, val: u32, _ctx: &mut Ctx) {
         self.note(off);
+        if self.traced(off) {
+            crate::info!("stub {}: write {:#x} <- {:#x}", self.name, self.base + off as u64, val);
+        }
         self.last_read = u32::MAX;
         self.regs.set(off, val);
     }

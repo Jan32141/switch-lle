@@ -276,6 +276,7 @@ pub struct Ape {
     gtimer: GlobalTimer,
     tmr: TegraTimer,
     reads_logged: u32,
+    tmr_acks: u64,
 }
 
 /// A9 private timer / watchdog: counts down at PERIPHCLK / (prescaler + 1).
@@ -377,6 +378,9 @@ impl DownTimer {
 #[derive(Default)]
 struct TegraTimer {
     ptv: u32,
+    /// Reload whatever PTV bit 30 says (the AMISC timer, which the host
+    /// arms once and expects to keep ticking).
+    periodic: bool,
     /// Microsecond time the current period started.
     start: u64,
     irq: bool,
@@ -392,7 +396,7 @@ impl TegraTimer {
             return;
         }
         self.irq = true;
-        if self.ptv >> 30 & 1 != 0 {
+        if self.periodic || self.ptv >> 30 & 1 != 0 {
             self.start += (now - self.start) / self.period() * self.period();
         } else {
             self.ptv &= !(1 << 31);
@@ -538,8 +542,9 @@ impl Default for Ape {
             ptimer: DownTimer::default(),
             wdt: DownTimer::default(),
             gtimer: GlobalTimer::default(),
-            tmr: TegraTimer::default(),
+            tmr: TegraTimer { periodic: true, ..Default::default() },
             reads_logged: 0,
+            tmr_acks: 0,
         }
     }
 }
@@ -714,6 +719,10 @@ impl Ape {
         }
         if off == AMISC_TMR_STATUS {
             self.tmr.update(ctx.clock.us());
+            self.tmr_acks += 1;
+            if self.tmr_acks <= 4 || self.tmr_acks % 1000 == 0 {
+                crate::debug!("ADSP: host acks AMISC timer ({})", self.tmr_acks);
+            }
             if val & TMR_STATUS_BIT != 0 {
                 self.tmr.irq = false;
             }
