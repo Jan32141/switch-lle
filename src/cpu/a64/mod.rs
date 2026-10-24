@@ -603,6 +603,11 @@ impl Core {
                         for (a, n) in ipcnames::nvdrv_reply(asid, self.id) {
                             let d = self.read_el0_bytes(bus, a, n.min(0x80) as usize);
                             extra += &format!(" out[{}] {}", n, ipcnames::hex_words(&d));
+                            if n > 0x80 {
+                                // Large structs keep results (fences) at the end.
+                                let t = self.read_el0_bytes(bus, a + n - 0x40, 0x40);
+                                extra += &format!(" .. {}", ipcnames::hex_words(&t));
+                            }
                         }
                     }
                 }
