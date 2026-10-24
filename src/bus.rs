@@ -220,6 +220,14 @@ impl Devices {
                 self.host1x.incr(id);
             }
         }
+        // Debug: extra syncpoints to increment at vblank (SL_VSYNC_EXTRA=5,..).
+        static EXTRA: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+        let extra = EXTRA.get_or_init(|| {
+            std::env::var("SL_VSYNC_EXTRA").map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect()).unwrap_or_default()
+        });
+        for &id in extra {
+            self.host1x.incr(id);
+        }
         self.update_syncpts();
     }
 
