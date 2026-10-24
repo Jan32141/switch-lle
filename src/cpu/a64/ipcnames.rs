@@ -41,8 +41,14 @@ pub fn request(asid: u64, core: usize, handle: u32, tls: &[u8]) -> String {
     if let Some(s) = &session {
         pending.insert((asid, core), format!("{}#{}", s, cmd.map_or("?".into(), |c| c.to_string())));
     }
+    // The first argument words after the command.
+    let args = w
+        .iter()
+        .position(|&v| v == 0x4943_4653)
+        .map(|i| w.iter().skip(i + 4).take(4).map(|a| format!("{:x}", a)).collect::<Vec<_>>().join(","))
+        .unwrap_or_default();
     match (session, cmd) {
-        (Some(s), Some(c)) => format!(" [{}#{}]", s, c),
+        (Some(s), Some(c)) => format!(" [{}#{} {}]", s, c, args),
         (Some(s), None) if w.first().map(|v| v & 0xffff) == Some(2) => format!(" [{} close]", s),
         (Some(s), None) => format!(" [{}]", s),
         (None, Some(c)) => format!(" [#{}]", c),
