@@ -153,7 +153,13 @@ impl Hda {
                 let sts = self.get(WAKEEN) >> 16 & !(val >> 16);
                 self.set(WAKEEN, val & 0xffff | sts << 16);
             }
-            INTSTS => {}
+            INTSTS => {
+                // Acknowledging the controller interrupt clears the RIRB's.
+                if val & 3 << 30 != 0 {
+                    let v = self.get(RIRBCTL) & !RIRBSTS_INTFL;
+                    self.set(RIRBCTL, v);
+                }
+            }
             CORBWP => {
                 if val & RP_RESET << 16 != 0 {
                     self.corb_rp = 0;

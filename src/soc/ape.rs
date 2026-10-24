@@ -60,6 +60,10 @@ pub const AGIC_END: u64 = 0x702f_b000;
 /// Tegra interrupt number of the AGIC's host output.
 pub const HOST_IRQ: usize = 102;
 
+/// AMISC_TSC: the system counter (CNTPCT), read high word first (which
+/// latches the low word), then low; AMISC_DEBUG bit 31 shows the latch.
+const AMISC_TSC: u32 = 0x48;
+const AMISC_DEBUG: u32 = 0x4c;
 const MBOX_RECV: u32 = 0x58;
 const MBOX_SEND: u32 = 0x5c;
 const MBOX_VALID: u32 = 1 << 31;
@@ -277,6 +281,8 @@ pub struct Ape {
     tmr: TegraTimer,
     reads_logged: u32,
     tmr_acks: u64,
+    /// TSC low word latched by reading the high word.
+    tsc_latch: Option<u32>,
 }
 
 /// A9 private timer / watchdog: counts down at PERIPHCLK / (prescaler + 1).
@@ -527,7 +533,15 @@ fn periph_cycles(clock: &crate::soc::Clock) -> u64 {
 impl Default for Ape {
     fn default() -> Self {
         Ape {
-            amisc: RegFile::default(),
+            amisc: {
+                let mut r = RegFile::default();
+                // ADSP_CONFIG, PERIPHBASE, L2_CONFIG, L2_REGFILEBASE
+                r.set(0x04, 0xe080_0000);
+                r.set(0x08, ADSP_PERIPH_BASE);
+                r.set(0x0c, 0x0200_0000);
+                r.set(0x10, ADSP_PERIPH_BASE + 0x2000);
+                r
+            },
             agic: Gic::new(2),
             lic: Gic::new(1),
             l2c: RegFile::default(),
@@ -545,6 +559,7 @@ impl Default for Ape {
             tmr: TegraTimer { periodic: true, ..Default::default() },
             reads_logged: 0,
             tmr_acks: 0,
+            tsc_latch: None,
         }
     }
 }
@@ -878,6 +893,19 @@ impl Mmio for Ape {
         if off == AMISC_TMR_STATUS {
             self.tmr.update(ctx.clock.us());
             return if self.tmr.irq { TMR_STATUS_BIT } else { 0 };
+        }
+        if off == AMISC_TSC {
+            return match self.tsc_latch.take() {
+                Some(lo) => lo,
+                None => {
+                    let t = ctx.clock.cntpct();
+                    self.tsc_latch = Some(t as u32);
+                    (t >> 32) as u32
+                }
+            };
+        }
+        if off == AMISC_DEBUG {
+            return (self.tsc_latch.is_some() as u32) << 31;
         }
         if (0x800..0x900).contains(&off) && self.reads_logged < 64 {
             self.reads_logged += 1;
