@@ -726,6 +726,9 @@ impl Core {
             if bus.trace_el0_on.is_some() && self.trace_el0.is_none() {
                 self.trace_el0 = bus.trace_el0_on;
             }
+            if self.el == 0 && alloc_hack::pcs().contains(&self.pc) && alloc_hack::step(self) {
+                continue;
+            }
             if !self.tracepoints.is_empty() && self.tracepoints.contains(&self.pc) {
                 let regs: Vec<String> = (0..31).map(|i| format!("x{}={:#x}", i, self.x[i])).collect();
                 crate::info!(
@@ -905,3 +908,85 @@ pub(crate) fn sext(v: u64, width: u32) -> u64 {
 
 #[cfg(test)]
 mod tests;
+
+/// Workaround (SL_ALLOC_HACK=<entry>,<check>): a process whose allocator
+/// runs dry gets the memory from a heap the emulator asks the kernel for.
+/// At `entry` (an allocation wrapper taking x0 = alignment, x1 = size) the
+/// request is noted; at `check` (where x0 is the wrapper's result, tested
+/// for NULL) a NULL result makes the core issue svcSetHeapSize on the
+/// process's behalf and, on return to `check`, x0 becomes an aligned block
+/// of the grown heap. Used for overlayDisp, whose graphics allocator is too
+/// small for its window textures under emulation.
+pub mod alloc_hack {
+    use super::{ec, Core, ExcKind};
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Default)]
+    struct Proc {
+        request: (u64, u64),
+        heap: Option<u64>,
+        used: u64,
+        pending: Option<u64>,
+    }
+
+    static PROCS: Mutex<Option<HashMap<u64, Proc>>> = Mutex::new(None);
+    const HEAP_UNIT: u64 = 0x20_0000;
+
+    /// (entry, check) program counters, if enabled.
+    pub fn pcs() -> &'static [u64] {
+        static PCS: OnceLock<Vec<u64>> = OnceLock::new();
+        PCS.get_or_init(|| {
+            std::env::var("SL_ALLOC_HACK")
+                .map(|v| {
+                    v.split(',')
+                        .filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok())
+                        .collect::<Vec<_>>()
+                })
+                .ok()
+                .filter(|v| v.len() == 2)
+                .unwrap_or_default()
+        })
+    }
+
+    /// Runs at one of the hooked pcs; true when it redirected the core.
+    pub fn step(core: &mut Core) -> bool {
+        let (entry, check) = (pcs()[0], pcs()[1]);
+        let asid = core.ttbr0[1] >> 48;
+        let mut procs = PROCS.lock().unwrap_or_else(|e| e.into_inner());
+        let p = procs.get_or_insert_with(HashMap::new).entry(asid).or_default();
+        if core.pc == entry {
+            p.request = (core.x[1], core.x[0].max(1));
+            return false;
+        }
+        if core.pc != check {
+            return false;
+        }
+        if let Some(offset) = p.pending.take() {
+            // Back from svcSetHeapSize: x0 result, x1 heap base.
+            if core.x[0] != 0 {
+                crate::warn!("alloc hack: SetHeapSize failed ({:#x})", core.x[0]);
+                core.x[0] = 0;
+                return false;
+            }
+            let base = *p.heap.get_or_insert(core.x[1]);
+            p.used = offset + p.request.0;
+            core.x[0] = base + offset;
+            crate::warn!("alloc hack: asid {:#x} gets {:#x} bytes at {:#x}", asid, p.request.0, core.x[0]);
+            return false;
+        }
+        if core.x[0] != 0 || p.request.0 == 0 {
+            return false;
+        }
+        let (size, align) = p.request;
+        let offset = (p.used + align - 1) & !(align - 1);
+        let total = (offset + size + HEAP_UNIT - 1) & !(HEAP_UNIT - 1);
+        p.pending = Some(offset);
+        // svcSetHeapSize(size = x1), returning to `check`.
+        core.x[1] = total;
+        let target = core.default_sync_target();
+        let esr = ((ec::SVC64 as u64) << 26) | (1 << 25) | 1;
+        core.take_exception(target, ExcKind::Sync, esr, None, check);
+        true
+    }
+}
