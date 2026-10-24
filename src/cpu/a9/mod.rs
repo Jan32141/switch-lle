@@ -188,10 +188,11 @@ impl A9 {
 
     /// Reset into ARM state, SVC mode, interrupts masked, at `pc`.
     pub fn reset(&mut self, pc: u32) {
-        let (periphbase, trace) = (self.periphbase, self.trace);
+        let (periphbase, trace, watch) = (self.periphbase, self.trace, std::mem::take(&mut self.watch));
         *self = A9::new();
         self.periphbase = periphbase;
         self.trace = trace;
+        self.watch = watch;
         self.halted = false;
         self.r[15] = pc & !3;
     }
