@@ -160,9 +160,9 @@ impl Core {
                             extra += &format!(" context[{}] {}", n, super::ipcnames::hex_words(&d));
                         }
                         for (a, n) in super::ipcnames::nvdrv_ioctl(asid, self.id, self.x[0] as u32, &full) {
-                            let d = self.read_el0_bytes(bus, a, n.min(0x80) as usize);
+                            let d = self.read_el0_bytes(bus, a, n.min(0x200) as usize);
                             extra += &format!(" in[{}] {}", n, super::ipcnames::hex_words(&d));
-                            if n > 0x80 {
+                            if n > 0x200 {
                                 // Large structs keep results (fences) at the end.
                                 let t = self.read_el0_bytes(bus, a + n - 0x40, 0x40);
                                 extra += &format!(" .. {}", super::ipcnames::hex_words(&t));

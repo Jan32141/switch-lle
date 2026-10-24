@@ -601,9 +601,9 @@ impl Core {
                     }
                     if svc == 0x21 {
                         for (a, n) in ipcnames::nvdrv_reply(asid, self.id) {
-                            let d = self.read_el0_bytes(bus, a, n.min(0x80) as usize);
+                            let d = self.read_el0_bytes(bus, a, n.min(0x200) as usize);
                             extra += &format!(" out[{}] {}", n, ipcnames::hex_words(&d));
-                            if n > 0x80 {
+                            if n > 0x200 {
                                 // Large structs keep results (fences) at the end.
                                 let t = self.read_el0_bytes(bus, a + n - 0x40, 0x40);
                                 extra += &format!(" .. {}", ipcnames::hex_words(&t));
@@ -727,6 +727,11 @@ impl Core {
                 self.trace_el0 = bus.trace_el0_on;
             }
             if self.el == 0 && alloc_hack::pcs().contains(&self.pc) && alloc_hack::step(self) {
+                continue;
+            }
+            if self.el == 0 && alloc_hack::skip_pcs().contains(&self.pc) && self.x[2] as u32 == u32::MAX {
+                // SL_SKIP_CALL: skip a call whose x2 (an index) is -1.
+                self.pc += 4;
                 continue;
             }
             if !self.tracepoints.is_empty() && self.tracepoints.contains(&self.pc) {
@@ -945,6 +950,17 @@ pub mod alloc_hack {
                 })
                 .ok()
                 .filter(|v| v.len() == 2)
+                .unwrap_or_default()
+        })
+    }
+
+    /// SL_SKIP_CALL=<pc>,...: calls skipped while x2 holds -1 (overlayDisp
+    /// presents window texture -1 after a failed acquire).
+    pub fn skip_pcs() -> &'static [u64] {
+        static PCS: OnceLock<Vec<u64>> = OnceLock::new();
+        PCS.get_or_init(|| {
+            std::env::var("SL_SKIP_CALL")
+                .map(|v| v.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect())
                 .unwrap_or_default()
         })
     }
