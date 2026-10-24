@@ -601,9 +601,10 @@ impl Core {
                     }
                 }
                 crate::info!(
-                    "SVC ret core{} asid {:#x} pc {:#x} svc {:#04x} -> x0={:#x} x1={:#x} x2={:#x}{}",
+                    "SVC ret core{} asid {:#x} t{:x} pc {:#x} svc {:#04x} -> x0={:#x} x1={:#x} x2={:#x}{}",
                     self.id,
                     asid,
+                    self.tpidrro_el0 & 0xffff_ffff,
                     pc,
                     svc,
                     self.x[0],

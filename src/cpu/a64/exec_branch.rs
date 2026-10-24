@@ -117,6 +117,18 @@ impl Core {
                             let tid = u64::from_le_bytes(b[0x10..0x18].try_into().unwrap());
                             extra = format!(" \"{}\" program {:016x}", String::from_utf8_lossy(&b[..end]), tid);
                         }
+                    } else if imm == 0x1c && self.x[3] == u64::MAX {
+                        // A wait without timeout: who waits (frame chain).
+                        extra = format!(" lr {:#x} bt", self.x[30]);
+                        let mut fp = self.x[29];
+                        for _ in 0..12 {
+                            let f = self.read_el0_bytes(bus, fp, 16);
+                            if f.len() < 16 || fp == 0 {
+                                break;
+                            }
+                            extra += &format!(" {:#x}", u64::from_le_bytes(f[8..16].try_into().unwrap()));
+                            fp = u64::from_le_bytes(f[0..8].try_into().unwrap());
+                        }
                     } else if imm == 0x18 || imm == 0x43 {
                         // Wait handle lists: (handles, count).
                         let (ptr, n) = if imm == 0x18 { (self.x[1], self.x[2]) } else { (self.x[1], self.x[2]) };
@@ -170,9 +182,10 @@ impl Core {
                         }
                     }
                     crate::info!(
-                        "SVC core{} asid {:#x} pc {:#x} svc {:#04x} x0={:#x} x1={:#x} x2={:#x} x3={:#x}{}",
+                        "SVC core{} asid {:#x} t{:x} pc {:#x} svc {:#04x} x0={:#x} x1={:#x} x2={:#x} x3={:#x}{}",
                         self.id,
                         asid,
+                        self.tpidrro_el0 & 0xffff_ffff,
                         self.cur_pc,
                         imm,
                         self.x[0],
