@@ -33,10 +33,16 @@ $ make -C fw && cargo run --release -- rcm fw/build/demo.bin
 ---- stopped: PowerOff
 ```
 
-## Clean-room policy
+## Sources and licensing
 
-All code in this repository was written from scratch. The design is based on
-publicly documented knowledge:
+Most code was written from public documentation (below). Some device
+behaviour is ported from GPL projects, credited in the code (notably SciresM's
+[tegra_qemu](https://github.com/SciresM/tegra_qemu) fork for the GPU and APE).
+The repository is private; distributing builds would bring in the GPL.
+
+### Documentation used
+
+The design is based on publicly documented knowledge:
 
 * the **NVIDIA Tegra X1 Technical Reference Manual** (register layouts of the
   CAR, PMC, flow controller, SE, SDMMC, I2C, GPIO, fuses, …),
@@ -97,18 +103,75 @@ vectors.
 
 * **USB / XUSB** (real RCM over USB). RCM is modelled by placing the payload
   where the BootROM would put it.
-* **TSEC** (Falcon microcontroller), used for key derivation on newer
-  package1. Needs a Falcon CPU core.
-* **GPU** (GM20B), host1x channels, NVDEC/NVENC, audio (APE/ADSP), HDMI;
-  VIC only as a high-level model.
+* **GPU rendering**: the GM20B model brings nvservices up, runs channels'
+  GPFIFOs (host syncpoints, semaphores, report semaphores) and raises the
+  non-stall interrupt on runlist submits, but executes no 3D/2D work, so
+  nothing is drawn yet. NVDEC/NVENC, HDMI; VIC only as a high-level model.
 * Joy-Con and hardware buttons (power / volume).
-* **SMMU** translation for device DMA, MC carveout enforcement.
 * **AArch32 lower ELs** (32-bit userland processes).
-* SE context save/restore (sleep), deep sleep (SC7), BPMP cache controller
-  details.
+* SE context save/restore (sleep), deep sleep (SC7).
 * Cycle accuracy. The scheduler interleaves processors in time slices, and
   time is derived from executed instructions (`--ticks-per-us`, default 408 =
   the BPMP's clock in MHz).
+
+## Current status (Horizon boot)
+
+The stock boot (hekate → package1/2 → kernel → sysmodules) runs from a
+rawnand dump, a decrypted NAND directory (`--nand`) or a firmware directory
+(`--firmware`, NAND generated from the firmware NCAs). The audio DSP (ADSP,
+Cortex-A9) boots its firmware, nvservices brings the GPU up, `am` launches
+qlaunch and overlayDisp, and qlaunch runs its main loop and launches
+`starter` (initial setup; expected with a firmware-generated NAND).
+
+Nothing is on screen yet. The open problems, in order:
+
+1. **Syncpoint 5** (nvnflinger's vsync wait) is never incremented by the
+   model; `SL_VSYNC_EXTRA=5` increments it at every vblank as a stopgap.
+2. **NVN window acquire fails** in sead-based applets (overlayDisp, starter):
+   after the first frame the framework never reaches its "acquire" state, so
+   it presents texture -1. Root cause unknown (applet focus messages from am
+   are a suspect). Worked around below so the processes keep running.
+3. **overlayDisp runs out of graphics memory** for its 1280x720 window
+   textures (its allocator is a ~2 MiB static pool). Worked around below.
+4. Then: Maxwell 3D execution (clears, textured quads) and scan-out.
+
+### Workarounds (environment variables, all off by default)
+
+Addresses are for the firmware/NAND these were found with (ASLR is
+deterministic in the emulator, so they are stable between runs).
+
+```
+SL_VSYNC_EXTRA=5                         # increment syncpoint 5 at vblank
+SL_ALLOC_HACK=0x10d59c5ea0,0x10d59c5ec0  # overlayDisp: grow heap via svcSetHeapSize when its allocator returns NULL
+SL_RET_IF_NEG=0x10d5893120,0x3f0066a0f0  # NVN present (overlayDisp, starter): return at once for texture -1
+```
+
+Full command used during development:
+
+```
+SL_VSYNC_EXTRA=5 SL_ALLOC_HACK=0x10d59c5ea0,0x10d59c5ec0 \
+SL_RET_IF_NEG=0x10d5893120,0x3f0066a0f0 \
+switch-lle rcm hekate.bin --sd sd.img --boot0 BOOT0.bin --boot1 BOOT1.bin \
+  --nand nand/ --firmware firmware/ --keys prod.keys \
+  --max-instr 22000000000 --fb-dump fb/s.png --fb-every 10000
+```
+
+qlaunch is reached after ~5.5 billion instructions (about 2–4 minutes at
+25–55 MIPS).
+
+### Tracing Horizon
+
+* `--trace-svc` / `--trace-svc-asid <asid>`: every SVC with its return. IPC
+  requests are named after the service and command (`[vi:s#1#100#3 ...]`);
+  nvdrv ioctls and vi binder parcels dump their in/out buffers, `fatal:u`
+  requests dump the CPU context, untimed waits print a backtrace.
+* `--trace-from <n>`: start tracing (and debug logging) after n instructions;
+  combine with `--log info` or `--log debug`.
+* `--log-a64 <pc>`: log registers (and an EL0 backtrace) when a core reaches
+  pc; works with the JIT. `SL_TP_DEREF=1` also dumps what x0..x4 point to.
+* `--profile`: hottest guest PCs.
+* Process asids are creation index + 7 with the dumps used here (am 0x10,
+  nvservices 0x11, nvnflinger 0x12, vi 0x13, qlaunch 0x36, overlayDisp 0x37).
 
 ## Building and running
 
@@ -212,14 +275,11 @@ BPMP tests and hundreds of random ARM/Thumb programs run on both the
 interpreter and the JIT, and the final states must match. Tests that need the toolchain skip
 themselves if it is missing.
 
-## Roadmap towards booting Atmosphère / Horizon
+## Roadmap
 
-1. Run real payloads (hekate, fusée) and model each peripheral they poll.
-   The stub/poll-breaker warnings point at what is missing (display/DSI init,
-   remaining CAR/PMC details, SD card FAT access).
-2. TSEC/Falcon core, for package1 key generation.
-3. Exosphère: SE context save, SMMU, PSCI CPU_ON paths through flow/PMC,
-   warmboot.
-4. Mesosphère/Horizon kernel: AArch32 EL0, remaining SIMD/FP, performance
-   (an AArch64 JIT like the BPMP one).
-5. GPU / host1x / display output for the boot logo and beyond.
+1. Fix the NVN window acquire problem properly (see "Current status") and
+   find the real producer of syncpoint 5, then drop the workarounds.
+2. Maxwell 3D: execute the methods qlaunch/starter use for their first frames
+   (clears, simple textured quads, shaders) well enough to see something.
+3. Display scan-out of the presented layer (`--fb-dump` / `--window`).
+4. Performance: the A64 JIT runs at 25–55 MIPS; boot to qlaunch takes minutes.
