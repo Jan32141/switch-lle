@@ -456,6 +456,9 @@ mod imp {
         fast: Vec<(u32, bool, u64, u64, u64, *const u8)>,
         epoch: u64,
         pub blocks_compiled: u64,
+        /// Instructions run in translated blocks / in the interpreter.
+        pub jit_instructions: u64,
+        pub interp_instructions: u64,
     }
 
     const A9_FAST: usize = 1 << 12;
@@ -469,6 +472,8 @@ mod imp {
                 fast: vec![(u32::MAX, false, 0, 0, 0, std::ptr::null()); A9_FAST],
                 epoch: 1,
                 blocks_compiled: 0,
+                jit_instructions: 0,
+                interp_instructions: 0,
             })
         }
 
@@ -554,9 +559,14 @@ mod imp {
                         // SAFETY: ctx points at live, exclusively borrowed state.
                         let k = unsafe { f(&mut ctx) } as u64;
                         cpu.instructions += k;
+                        self.jit_instructions += k;
                         k
                     }
-                    None => cpu.run(&mut crate::bus::AdspMem(bus), 1),
+                    None => {
+                        let k = cpu.run(&mut crate::bus::AdspMem(bus), 1);
+                        self.interp_instructions += k;
+                        k
+                    }
                 };
                 done += k;
             }

@@ -771,6 +771,13 @@ fn main() -> ExitCode {
         }
     }
     eprintln!("     SE operations: {}, MMIO accesses: {}", m.bus.dev.se.ops, m.bus.mmio_accesses);
+    #[cfg(all(target_arch = "x86_64", unix))]
+    if let Some(j) = &m.a9_jit {
+        eprintln!(
+            "     ADSP JIT: {} blocks, {} instructions translated, {} interpreted",
+            j.blocks_compiled, j.jit_instructions, j.interp_instructions
+        );
+    }
     if !m.bus.unmapped_report().is_empty() {
         eprintln!("     unmapped pages touched: {}", m.bus.unmapped_report().len());
     }
