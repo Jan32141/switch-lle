@@ -649,6 +649,7 @@ mod tests {
             irom_enabled: false,
             code_pages: Default::default(),
             code_pages_a64: Default::default(),
+            code_pages_a9: Default::default(),
         };
         let (inst, pdb, pt, page) = (0x8001_0000u64, 0x8001_1000u64, 0x8001_2000u64, 0x8002_0000u64);
         let w32 = |mem: &mut PhysMem, a: u64, v: u32| assert!(mem.write_bytes(a, &v.to_le_bytes()));
@@ -681,6 +682,7 @@ mod tests {
             irom_enabled: false,
             code_pages: Default::default(),
             code_pages_a64: Default::default(),
+            code_pages_a9: Default::default(),
         };
         // One instance block for BAR1 and the channel; its small-page
         // table maps GPU VA page n to physical page 0x80020000 + n * 0x1000.

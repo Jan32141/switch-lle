@@ -799,6 +799,9 @@ fn main() -> ExitCode {
             None => eprintln!("     no framebuffer configured by the guest"),
         }
     }
+    if m.adsp.hist.is_some() {
+        eprint!("{}", m.adsp.hist_report());
+    }
     if let Some(path) = &o.rt_dump {
         let b = &mut m.bus;
         match b.dev.gpu_render_target(&mut b.mem, &b.clock, &mut b.sig) {

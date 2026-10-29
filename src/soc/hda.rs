@@ -287,6 +287,7 @@ mod tests {
             irom_enabled: false,
             code_pages: Default::default(),
             code_pages_a64: Default::default(),
+            code_pages_a9: Default::default(),
         };
         let clock = Clock { ticks: 0, ticks_per_us: 1 };
         let mut sig = Signals::default();

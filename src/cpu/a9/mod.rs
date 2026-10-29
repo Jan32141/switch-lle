@@ -76,6 +76,11 @@ pub trait A9Mem {
     fn exclusive_armed(&self) -> bool {
         true
     }
+    /// Physical page and host address of the RAM page at `page` that code
+    /// may be translated from (None: interpret only).
+    fn code_page(&mut self, _page: u32) -> Option<(u64, *const u8)> {
+        None
+    }
 }
 
 /// Read cache: virtual page -> host page, in front of the MMU and the bus.
@@ -143,9 +148,12 @@ pub struct A9 {
     /// MMU translations: virtual page -> physical page (one-entry-per-page cache).
     tlb: Tlb,
     /// (virtual page + 1, host page address); see `fast_read`.
-    hcache: Box<[(u32, usize); HCACHE]>,
+    hcache: Box<[[usize; 2]; HCACHE]>,
     /// `A9Mem::host_gen` the read cache was filled under.
     hgen: u64,
+    /// Bumped whenever the ARM MMU configuration changes (translated code
+    /// is looked up by virtual address under this generation).
+    pub xlat_gen: u64,
     /// The same for writes (`A9Mem::host_page_w`).
     wcache: Box<[(u32, usize); HCACHE]>,
     wgen: u64,
@@ -159,6 +167,8 @@ pub struct A9 {
     pub watch: Vec<(u32, u64)>,
     /// Translation faults so far (only the first few are logged).
     faults: u64,
+    /// SL_A9_HIST=1: executed instruction classes (see `hist_key`).
+    pub hist: Option<Box<std::collections::HashMap<u32, u64>>>,
     /// Undefined-instruction and abort exceptions so far.
     aborts: u64,
 }
@@ -207,9 +217,10 @@ impl A9 {
             c15_power: 0,
             c15_diag: 0,
             tlb: Default::default(),
-            hcache: Box::new([(0, 0); HCACHE]),
+            hcache: Box::new([[0, 0]; HCACHE]),
             hgen: u64::MAX,
             wcache: Box::new([(0, 0); HCACHE]),
+            xlat_gen: 0,
             wgen: u64::MAX,
             exclusive: None,
             vfp: Default::default(),
@@ -217,6 +228,7 @@ impl A9 {
             trace: false,
             watch: Vec::new(),
             faults: 0,
+            hist: std::env::var("SL_A9_HIST").is_ok_and(|v| v == "1").then(Default::default),
             aborts: 0,
         }
     }
@@ -342,6 +354,77 @@ impl A9 {
         self.exclusive = None;
     }
 
+    // ---- support for the translator (jit/a9.rs) ----
+
+    /// Execute one instruction for translated code: `kind` 0 = ARM, 1 =
+    /// Thumb 16-bit, 2 = Thumb 32-bit. Returns true if the block must end
+    /// (the PC, mode, state or interrupt masks changed, or the core stopped).
+    pub fn jit_exec(&mut self, mem: &mut impl A9Mem, op: u32, pc: u32, kind: u32) -> bool {
+        let len = if kind == 1 { 2 } else { 4 };
+        self.cur_pc = pc;
+        self.cur_len = len;
+        let next = pc.wrapping_add(len);
+        self.r[15] = next;
+        let mask = FLAG_T | FLAG_I | FLAG_F | 0x1f | IT_MASK;
+        let before = self.cpsr & mask;
+        let xlat = self.xlat_gen;
+        match kind {
+            1 => self.exec_thumb16(mem, op as u16),
+            2 => self.exec_thumb32(mem, op),
+            _ if op >> 28 == 0xf => self.exec_arm_uncond(mem, op),
+            _ => {
+                if self.cond_passed(op >> 28) {
+                    self.exec_arm(mem, op)
+                }
+            }
+        }
+        self.r[15] != next || self.cpsr & mask != before || self.waiting || self.halted || self.xlat_gen != xlat
+    }
+
+    /// The read cache for translated code: [virtual page + 1, host page]
+    /// per entry, indexed by virtual page % 256; valid for the block about
+    /// to run (synchronised with `A9Mem::host_gen` here).
+    pub fn jit_hcache(&mut self, mem: &impl A9Mem) -> *const [usize; 2] {
+        let gen = mem.host_gen();
+        if gen != self.hgen {
+            self.hcache.fill([0, 0]);
+            self.hgen = gen;
+        }
+        self.hcache.as_ptr()
+    }
+
+    /// A load for translated code (`size` 1/2/4, `signed`): fills the read
+    /// cache on the way. None if it aborted (the exception is taken, as by
+    /// the instruction at `pc` of length `len`).
+    pub fn jit_load(&mut self, mem: &mut impl A9Mem, va: u32, size: u32, signed: bool, pc: u32, len: u32) -> Option<u32> {
+        self.cur_pc = pc;
+        self.cur_len = len;
+        let v = self.read_mem(mem, va, size).ok()?;
+        Some(match (size, signed) {
+            (1, true) => v as u8 as i8 as i32 as u32,
+            (2, true) => v as u16 as i16 as i32 as u32,
+            _ => v,
+        })
+    }
+
+    /// A store for translated code. False if it aborted.
+    pub fn jit_store(&mut self, mem: &mut impl A9Mem, va: u32, size: u32, val: u32, pc: u32, len: u32) -> bool {
+        self.cur_pc = pc;
+        self.cur_len = len;
+        self.write_mem(mem, va, size, val).is_ok()
+    }
+
+    /// Inside an IT block (translated code never is).
+    pub fn it_active(&self) -> bool {
+        self.cpsr & IT_MASK != 0
+    }
+
+    /// Physical page and host page of the code at `va`.
+    pub fn code_page(&mut self, mem: &mut impl A9Mem, va: u32) -> Option<(u64, *const u8)> {
+        let pa = self.translate(mem, va).ok()?;
+        mem.code_page(pa & !0xfff)
+    }
+
     /// Offset from the executing instruction to the next one.
     fn next_pc(&self) -> u32 {
         self.cur_pc.wrapping_add(self.cur_len)
@@ -382,7 +465,7 @@ impl A9 {
     }
 
     /// Take a pending interrupt. Returns true if one was taken.
-    fn check_interrupts(&mut self) -> bool {
+    pub(crate) fn check_interrupts(&mut self) -> bool {
         if self.fiq_line && self.cpsr & FLAG_F == 0 {
             let ret = self.r[15].wrapping_add(4);
             self.exception(VEC_FIQ, ret);
@@ -432,6 +515,9 @@ impl A9 {
                 if self.trace {
                     crate::info!("ADSP T {:08x}: {:08x}  {}", pc, op, self.reg_summary());
                 }
+                if let Some(h) = self.hist.as_mut() {
+                    *h.entry(0x2000_0000 | (op >> 20) << 1 | (op >> 15) & 1).or_default() += 1;
+                }
                 if self.it_condition_passed() {
                     self.exec_thumb32(mem, op);
                 }
@@ -445,6 +531,9 @@ impl A9 {
                     // IT starts a block; it is not itself conditional.
                     self.set_itstate((hw & 0xff) as u32);
                     return;
+                }
+                if let Some(h) = self.hist.as_mut() {
+                    *h.entry(0x1000_0000 | (hw as u32) >> 6).or_default() += 1;
                 }
                 if self.it_condition_passed() {
                     self.exec_thumb16(mem, hw);
@@ -463,6 +552,9 @@ impl A9 {
             self.r[15] = pc.wrapping_add(4);
             if self.trace {
                 crate::info!("ADSP A {:08x}: {:08x}  {}", pc, op, self.reg_summary());
+            }
+            if let Some(h) = self.hist.as_mut() {
+                *h.entry(0x3000_0000 | (op >> 20 & 0xff) << 4 | (op >> 4) & 0xf).or_default() += 1;
             }
             let cond = op >> 28;
             if cond == 0xf {
@@ -491,6 +583,26 @@ impl A9 {
         self.ifar = f.addr;
         let ret = self.cur_pc.wrapping_add(4);
         self.exception(VEC_PABT, ret);
+    }
+
+    /// The most executed instruction classes (SL_A9_HIST=1): T16 = top 10
+    /// bits, T32 = top 12 bits of the first halfword + bit 15 of the
+    /// second, A = bits 27..20 and 7..4.
+    pub fn hist_report(&self) -> String {
+        let Some(h) = &self.hist else { return String::new() };
+        let total: u64 = h.values().sum();
+        let mut v: Vec<_> = h.iter().collect();
+        v.sort_by(|a, b| b.1.cmp(a.1));
+        let mut s = format!("ADSP instruction classes ({} executed):\n", total);
+        for (k, n) in v.iter().take(60) {
+            let d = match *k >> 28 {
+                1 => format!("T16 {:04x}", (*k & 0x3ff) << 6),
+                2 => format!("T32 {:03x}x b15={}", (*k >> 1) & 0xfff, *k & 1),
+                _ => format!("A   {:02x}/{:x}", (*k >> 4) & 0xff, *k & 0xf),
+            };
+            s += &format!("  {:20} {:6.2}%\n", d, **n as f64 * 100.0 / total.max(1) as f64);
+        }
+        s
     }
 
     pub fn reg_summary(&self) -> String {
@@ -740,16 +852,16 @@ impl A9 {
         }
         let gen = mem.host_gen();
         if gen != self.hgen {
-            self.hcache.fill((0, 0));
+            self.hcache.fill([0, 0]);
             self.hgen = gen;
         }
         let vpn = va >> 12;
         let slot = vpn as usize % HCACHE;
-        let (tag, mut host) = self.hcache[slot];
-        if tag != vpn.wrapping_add(1) {
+        let [tag, mut host] = self.hcache[slot];
+        if tag != vpn as usize + 1 {
             let pa = self.translate(mem, va).ok()?;
             host = mem.host_page(pa & !0xfff)? as usize;
-            self.hcache[slot] = (vpn.wrapping_add(1), host);
+            self.hcache[slot] = [vpn as usize + 1, host];
         }
         // SAFETY: host_page returned a live 4 KiB RAM page and the access
         // stays inside it.
@@ -866,8 +978,9 @@ impl A9 {
     /// MRC/MCR p15. Returns false for unknown registers.
     fn cp15(&mut self, read: bool, opc1: u32, crn: u32, crm: u32, opc2: u32, val: &mut u32) -> bool {
         if !read && matches!(crn, 1 | 2 | 3 | 8) {
-            self.hcache.fill((0, 0));
+            self.hcache.fill([0, 0]);
             self.wcache.fill((0, 0));
+            self.xlat_gen += 1;
         }
         let reg: Option<&mut u32> = match (crn, opc1, crm, opc2) {
             (0, 0, 0, 0) => {

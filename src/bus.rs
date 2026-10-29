@@ -319,6 +319,7 @@ impl Bus {
                 irom_enabled: true,
                 code_pages: Default::default(),
                 code_pages_a64: Default::default(),
+            code_pages_a9: Default::default(),
             },
             dev: Devices::new(mariko, (dram_size >> 20) as u32),
             clock: Clock { ticks: 0, ticks_per_us: 408 },
@@ -406,6 +407,7 @@ impl Bus {
         self.clear_exclusive_others(addr, cpu);
         self.mem.code_pages.on_write(addr, size);
         self.mem.code_pages_a64.on_write(addr, size);
+        self.mem.code_pages_a9.on_write(addr, size);
         if addr >= DRAM_BASE {
             let off = addr - DRAM_BASE;
             if off + size as u64 <= self.mem.dram.size() {
@@ -775,15 +777,20 @@ impl crate::cpu::a9::A9Mem for AdspMem<'_> {
         let p = self.host_page(page)?;
         let b = &mut *self.0;
         let ppn = b.adsp_translate(page)? >> 12;
-        let code = b.mem.code_pages.is_marked(ppn) || b.mem.code_pages_a64.is_marked(ppn);
+        let code = b.mem.code_pages.is_marked(ppn) || b.mem.code_pages_a64.is_marked(ppn) || b.mem.code_pages_a9.is_marked(ppn);
         (!code).then_some(p as *mut u8)
     }
     fn host_gen_w(&self) -> u64 {
         let m = &self.0.mem;
-        self.0.dev.mc.smmu_gen << 40 ^ (m.code_pages.marks + m.code_pages_a64.marks)
+        self.0.dev.mc.smmu_gen << 40 ^ (m.code_pages.marks + m.code_pages_a64.marks + m.code_pages_a9.marks)
     }
     fn exclusive_armed(&self) -> bool {
         self.0.exclusive.iter().any(|&e| e != NO_EXCLUSIVE)
+    }
+    fn code_page(&mut self, page: u32) -> Option<(u64, *const u8)> {
+        let host = self.host_page(page)?;
+        let pa = self.0.adsp_translate(page)?;
+        Some((pa, host))
     }
     fn write(&mut self, addr: u32, size: u32, val: u32) {
         self.0.adsp_write(addr, size, val);

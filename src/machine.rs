@@ -51,6 +51,9 @@ pub struct Machine {
     pub jit: Option<crate::jit::Jit>,
     #[cfg(all(target_arch = "x86_64", unix))]
     pub a64_jit: Option<crate::jit::A64Jit>,
+    /// ADSP translator (SL_ADSP_JIT=1 while being verified).
+    #[cfg(all(target_arch = "x86_64", unix))]
+    pub a9_jit: Option<crate::jit::A9Jit>,
 }
 
 impl Machine {
@@ -74,6 +77,8 @@ impl Machine {
             jit: None,
             #[cfg(all(target_arch = "x86_64", unix))]
             a64_jit: None,
+            #[cfg(all(target_arch = "x86_64", unix))]
+            a9_jit: None,
         }
     }
 
@@ -83,6 +88,9 @@ impl Machine {
         {
             self.jit = crate::jit::Jit::new();
             self.a64_jit = crate::jit::A64Jit::new();
+            if std::env::var("SL_ADSP_JIT").is_ok_and(|v| v == "1") {
+                self.a9_jit = crate::jit::A9Jit::new();
+            }
             if self.jit.is_none() || self.a64_jit.is_none() {
                 crate::warn!("JIT: cannot map executable memory, using the interpreter");
             }
@@ -231,6 +239,12 @@ impl Machine {
         self.adsp_slices += 1;
         if self.adsp_running && !self.adsp.halted && self.adsp_slices % div == 0 {
             self.adsp.irq_line = self.bus.dev.ape.adsp_irq_line();
+            #[cfg(all(target_arch = "x86_64", unix))]
+            let n = match &mut self.a9_jit {
+                Some(jit) => jit.run(&mut self.adsp, &mut self.bus, self.slice),
+                None => self.adsp.run(&mut AdspMem(&mut self.bus), self.slice),
+            };
+            #[cfg(not(all(target_arch = "x86_64", unix)))]
             let n = self.adsp.run(&mut AdspMem(&mut self.bus), self.slice);
             ran_any |= n > 0;
             let now = self.bus.clock.us();
