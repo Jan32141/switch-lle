@@ -9,7 +9,7 @@
 //! Render targets are block linear (16x2-byte sectors in 64x8-byte GOBs,
 //! GOBs stacked `block_height` high) unless TILE_MODE bit 12 says pitch.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const MAXWELL_3D: u32 = 0xb197;
 
@@ -251,9 +251,17 @@ impl Engines {
     fn write(&mut self, ch: u32, inst: u64, sub: u32, m: usize, v: u32) {
         if m == 0 {
             if self.class.insert((ch, sub), v) != Some(v) {
-                crate::debug!("GPU: channel {} subchannel {} bound to class {:#x}", ch, sub, v);
+                crate::info!("GPU: channel {} subchannel {} bound to class {:#x}", ch, sub, v);
             }
             return;
+        }
+        let class = self.class_of(ch, sub);
+        if class != MAXWELL_3D {
+            // Methods of engines not emulated yet, once each.
+            static SEEN: std::sync::Mutex<Option<HashSet<(u32, usize)>>> = std::sync::Mutex::new(None);
+            if SEEN.lock().unwrap().get_or_insert_with(HashSet::new).insert((class, m)) {
+                crate::info!("GPU: class {:#x} method {:#x} = {:#x} (not emulated)", class, m * 4, v);
+            }
         }
         if m >= NUM_REGS {
             return;

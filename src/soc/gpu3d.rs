@@ -130,6 +130,8 @@ pub fn program_code(code: &[u8]) -> Vec<(usize, u64)> {
 struct Texture {
     /// Hash of the source data and sampler state (for draw memoization).
     hash: u64,
+    /// GPU address of the texture data.
+    va: u64,
     w: u32,
     h: u32,
     rgba: Vec<[u8; 4]>,
@@ -269,7 +271,20 @@ impl DrawIo<'_, '_> {
         if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
             crate::info!("GPU: texture {}x{} format {:#x} at {:#x} ({})", width, height, format, va, if block_linear { "block linear" } else { "pitch" });
         }
-        let t = Arc::new(Texture { hash: hash ^ data_hash(&tsc) ^ data_hash(&tic).rotate_left(17), w: width, h: height, rgba, linear: s[1] & 3 == 2, wrap: [s[0] & 7, (s[0] >> 3) & 7] });
+        // SL_TEX_DUMP=<dir>: save each newly decoded texture (RGBA as RGB,
+        // alpha as a second image).
+        if let Ok(dir) = std::env::var("SL_TEX_DUMP") {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 400 {
+                let rgb: Vec<u8> = rgba.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+                let a: Vec<u8> = rgba.iter().flat_map(|p| [p[3]; 3]).collect();
+                let stem = format!("{}/tex_{:04}_{:x}_{}x{}_f{:x}", dir, n, va, width, height, format);
+                let _ = std::fs::write(format!("{}.png", stem), crate::png::encode_rgb(width, height, &rgb));
+                let _ = std::fs::write(format!("{}_a.png", stem), crate::png::encode_rgb(width, height, &a));
+            }
+        }
+        let t = Arc::new(Texture { va, hash: hash ^ data_hash(&tsc) ^ data_hash(&tic).rotate_left(17), w: width, h: height, rgba, linear: s[1] & 3 == 2, wrap: [s[0] & 7, (s[0] >> 3) & 7] });
         if self.tex_store.len() >= 256 {
             self.tex_store.clear();
         }
@@ -952,6 +967,20 @@ impl Renderer {
         let shade_start = std::time::Instant::now();
         let pixels_before = self.pixels;
         let threads = render_threads();
+        // SL_DEBUG_TEX=<va>: log draws sampling the texture at that address.
+        let debug_draw = std::env::var("SL_DEBUG_TEX").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).is_some_and(|va| {
+            env.textures.iter().any(|(_, t)| t.as_ref().is_some_and(|t| t.va == va))
+        });
+        if debug_draw {
+            crate::info!(
+                "texdbg: draw {} rt {:#x} fmt {:#x} tris {} blend {} {:x?} ps {} insns, textures {:x?}",
+                self.draws, rt.va, rt.format, tris.len(), blend_on, b, ps.code.len(),
+                env.textures.iter().map(|(h, t)| (*h, t.as_ref().map(|t| (t.va, t.w, t.h)))).collect::<Vec<_>>()
+            );
+            for (k, o) in outs.iter().enumerate().take(4) {
+                crate::info!("texdbg:  v{} pos {:?} attrs {:?}", k, &o[0x70 / 4..0x80 / 4], &o[0x80 / 4..0x80 / 4 + 12]);
+            }
+        }
         for tri in &tris {
             let (Some(&i0), Some(&i1), Some(&i2)) = (tri.first(), tri.get(1), tri.get(2)) else { continue };
             if i2 >= screen.len() {
@@ -1006,6 +1035,9 @@ impl Renderer {
                         t.p = fresh_p;
                         t.killed = false;
                         shader::run(&mut t, &ps, &mut pio);
+                        if debug_draw && x == (minx + maxx) / 2 {
+                            crate::info!("texdbg: px ({},{}) killed {} r0-3 {:?}", x, y, t.killed, [f(t.r[0]), f(t.r[1]), f(t.r[2]), f(t.r[3])]);
+                        }
                         if t.killed {
                             continue;
                         }
