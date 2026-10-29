@@ -10,7 +10,7 @@
 use super::gpu::{gpu_read, gpu_write};
 use super::maxwell3d::{block_linear_offset, RenderTarget};
 use super::maxwell_ops::opcode;
-use super::shader::{self, Io, Thread};
+use super::shader::{self, Io, Program, Thread};
 use super::Ctx;
 use std::collections::{HashMap, HashSet};
 
@@ -400,6 +400,68 @@ impl Io for DrawIo<'_, '_> {
     }
 }
 
+/// What the pixel shader reads, loaded before shading.
+#[derive(Default)]
+struct PixelEnv {
+    cbufs: HashMap<u32, Vec<u32>>,
+    textures: HashMap<u32, Option<Texture>>,
+}
+
+/// The pixel shader's view of one triangle (one per shading thread).
+struct PixelIo<'a> {
+    env: &'a PixelEnv,
+    tri: [&'a [f32; ATTRS]; 3],
+    inv_w: [f32; 3],
+    bary: [f32; 3],
+    frag: [f32; 2],
+}
+
+impl Io for PixelIo<'_> {
+    fn attr(&mut self, addr: u32) -> f32 {
+        match addr {
+            0x70 => self.frag[0],
+            0x74 => self.frag[1],
+            _ => self.ipa(addr),
+        }
+    }
+
+    fn set_attr(&mut self, _: u32, _: f32) {}
+
+    fn ipa(&mut self, addr: u32) -> f32 {
+        let k = addr as usize / 4;
+        match addr {
+            0x70 => self.frag[0],
+            0x74 => self.frag[1],
+            0x7c => (0..3).map(|i| self.bary[i] * self.inv_w[i]).sum(),
+            _ if k < ATTRS => (0..3).map(|i| self.bary[i] * self.tri[i][k] * self.inv_w[i]).sum(),
+            _ => 0.0,
+        }
+    }
+
+    fn cbuf(&mut self, slot: u32, offset: u32) -> u32 {
+        self.env.cbufs.get(&slot).and_then(|w| w.get(offset as usize / 4)).copied().unwrap_or(0)
+    }
+
+    fn sample(&mut self, handle: u32, u: f32, v: f32) -> [f32; 4] {
+        match self.env.textures.get(&handle) {
+            Some(Some(t)) => t.sample(u, v),
+            _ => [1.0, 0.0, 1.0, 1.0],
+        }
+    }
+}
+
+/// Threads for pixel shading: SL_RENDER_THREADS, else half the host's
+/// cores (at most 4), leaving the rest of the machine responsive.
+fn render_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("SL_RENDER_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
+            std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4)
+        })
+        .max(1)
+    })
+}
+
 fn f(v: u32) -> f32 {
     f32::from_bits(v)
 }
@@ -515,6 +577,7 @@ impl Renderer {
         if progs[0].is_empty() || progs[1].is_empty() {
             return;
         }
+        let [vs, ps] = progs.map(Program::new);
 
         // Render target 0.
         let r = &regs[RT..RT + 6];
@@ -606,7 +669,7 @@ impl Renderer {
             io.vout[0x7c / 4] = 1.0;
             io.stage = 0;
             let mut t = Thread::default();
-            shader::run(&mut t, &progs[0], &mut io);
+            shader::run(&mut t, &vs, &mut io);
             outs.push(io.vout);
         }
 
@@ -629,59 +692,114 @@ impl Renderer {
             [regs[BLEND], regs[BLEND + 1], regs[BLEND + 2], regs[BLEND + 3], regs[BLEND + 4], regs[BLEND + 5], regs[BLEND + 7]]
         };
 
+        // Everything the pixel shader reads, loaded up front so rows can be
+        // shaded on several threads: its constant buffers and the textures
+        // its texture instructions name.
+        io.stage = 4;
+        let slots: Vec<u32> = cbufs.keys().filter(|k| k.0 == 4).map(|k| k.1).collect();
+        let mut env = PixelEnv::default();
+        for slot in slots {
+            env.cbufs.insert(slot, io.cbuf_words(slot).clone());
+        }
+        for (i, name) in ps.insns() {
+            if matches!(name, Some("TEXS") | Some("TEX")) {
+                let handle = ((i >> 36) & 0x1fff) as u32 * 4;
+                if !env.textures.contains_key(&handle) {
+                    io.texture(handle);
+                    env.textures.insert(handle, io.tex_cache.remove(&handle).flatten());
+                }
+            }
+        }
+
         // The render target, read as a whole and written back once.
         let mut surf = vec![0u8; rt.size() as usize];
         gpu_read(io.ctx, inst, rt.va, &mut surf);
         let (rw, rh) = (rt.pixels_wide() as i32, rt.height as i32);
-        io.stage = 4;
+        let threads = render_threads();
         for tri in &tris {
             let (Some(&i0), Some(&i1), Some(&i2)) = (tri.first(), tri.get(1), tri.get(2)) else { continue };
             if i2 >= screen.len() {
                 continue;
             }
-            let p = [screen[i0], screen[i1], screen[i2]];
-            let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
+            let mut vi = [i0, i1, i2];
+            let mut p = [screen[i0], screen[i1], screen[i2]];
+            let mut area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
             if area.abs() < 1e-6 || !area.is_finite() {
                 continue;
             }
-            io.tri = [outs[i0], outs[i1], outs[i2]];
-            io.inv_w = [p[0][2], p[1][2], p[2][2]];
+            // One winding for all triangles, so the fill rule below sees a
+            // shared edge in opposite directions from its two triangles.
+            if area < 0.0 {
+                vi.swap(1, 2);
+                p.swap(1, 2);
+                area = -area;
+            }
+            let tri_out = [&outs[vi[0]], &outs[vi[1]], &outs[vi[2]]];
             let minx = p.iter().map(|q| q[0]).fold(f32::MAX, f32::min).floor().max(0.0) as i32;
             let maxx = p.iter().map(|q| q[0]).fold(f32::MIN, f32::max).ceil().min(rw as f32) as i32;
             let miny = p.iter().map(|q| q[1]).fold(f32::MAX, f32::min).floor().max(0.0) as i32;
             let maxy = p.iter().map(|q| q[1]).fold(f32::MIN, f32::max).ceil().min(rh as f32) as i32;
-            for y in miny..maxy {
-                for x in minx..maxx {
-                    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-                    let e = |a: [f32; 3], b: [f32; 3]| (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0]);
-                    let w0 = e(p[1], p[2]) / area;
-                    let w1 = e(p[2], p[0]) / area;
-                    let w2 = e(p[0], p[1]) / area;
-                    if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                        continue;
+            if minx >= maxx || miny >= maxy {
+                continue;
+            }
+            let shade = |k: i32| -> Vec<(usize, [u8; 4])> {
+                let mut pio = PixelIo { env: &env, tri: tri_out, inv_w: [p[0][2], p[1][2], p[2][2]], bary: [0.0; 3], frag: [0.0; 2] };
+                let mut out = Vec::new();
+                let mut y = miny + k;
+                while y < maxy {
+                    for x in minx..maxx {
+                        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                        let e = |a: [f32; 3], b: [f32; 3]| (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0]);
+                        let ws = [e(p[1], p[2]), e(p[2], p[0]), e(p[0], p[1])];
+                        // Top-left style rule: a pixel exactly on an edge
+                        // belongs to only one of the triangles sharing it.
+                        let edges = [(p[1], p[2]), (p[2], p[0]), (p[0], p[1])];
+                        let inside = ws.iter().zip(edges).all(|(&w, (a, b))| {
+                            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                            w > 0.0 || (w == 0.0 && (dy > 0.0 || (dy == 0.0 && dx < 0.0)))
+                        });
+                        if !inside {
+                            continue;
+                        }
+                        pio.bary = ws.map(|w| w / area);
+                        pio.frag = [px, py];
+                        let mut t = Thread::default();
+                        shader::run(&mut t, &ps, &mut pio);
+                        if t.killed {
+                            continue;
+                        }
+                        let src: [f32; 4] = std::array::from_fn(|c| f(t.r[c]));
+                        let o = rt.offset(x as u32, y as u32) as usize;
+                        let Some(px) = surf.get(o..o + 4) else { continue };
+                        let dst = read_pixel(rt.format, px);
+                        let v = if blend_on {
+                            std::array::from_fn(|c| {
+                                let (op, sf, df) = if c < 3 || b[0] == 0 { (b[1], b[2], b[3]) } else { (b[4], b[5], b[6]) };
+                                equation(op, src[c] * factor(sf, src, dst, c), dst[c] * factor(df, src, dst, c))
+                            })
+                        } else {
+                            src
+                        };
+                        let mut bytes = [0u8; 4];
+                        write_pixel(rt.format, &mut bytes, v);
+                        out.push((o, bytes));
                     }
-                    io.bary = [w0, w1, w2];
-                    io.frag = [px, py];
-                    let mut t = Thread::default();
-                    shader::run(&mut t, &progs[1], &mut io);
-                    if t.killed {
-                        continue;
-                    }
-                    self.pixels += 1;
-                    let src: [f32; 4] = std::array::from_fn(|c| f(t.r[c]));
-                    let o = rt.offset(x as u32, y as u32) as usize;
-                    let Some(px) = surf.get_mut(o..o + 4) else { continue };
-                    let dst = read_pixel(rt.format, px);
-                    let out = if blend_on {
-                        std::array::from_fn(|c| {
-                            let (op, sf, df) = if c < 3 || b[0] == 0 { (b[1], b[2], b[3]) } else { (b[4], b[5], b[6]) };
-                            equation(op, src[c] * factor(sf, src, dst, c), dst[c] * factor(df, src, dst, c))
-                        })
-                    } else {
-                        src
-                    };
-                    write_pixel(rt.format, px, out);
+                    y += threads as i32;
                 }
+                out
+            };
+            let results: Vec<Vec<(usize, [u8; 4])>> = if threads == 1 || maxy - miny < 16 {
+                let n = threads as i32;
+                (0..n).map(&shade).collect()
+            } else {
+                std::thread::scope(|sc| {
+                    let hs: Vec<_> = (0..threads as i32).map(|k| sc.spawn(move || shade(k))).collect();
+                    hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+                })
+            };
+            for (o, bytes) in results.into_iter().flatten() {
+                surf[o..o + 4].copy_from_slice(&bytes);
+                self.pixels += 1;
             }
         }
         gpu_write(io.ctx, inst, rt.va, &surf);

@@ -173,9 +173,32 @@ fn bop(op: u64, a: bool, b: bool) -> bool {
     }
 }
 
-/// Run `code` (instructions after the program header, with control words)
-/// until EXIT. Returns false if the step limit was hit.
-pub fn run(t: &mut Thread, code: &[u64], io: &mut dyn Io) -> bool {
+/// A program decoded once: its code words (instructions after the program
+/// header, with control words) and each word's opcode name.
+pub struct Program {
+    pub code: Vec<u64>,
+    ops: Vec<Option<&'static str>>,
+}
+
+impl Program {
+    pub fn new(code: Vec<u64>) -> Program {
+        let ops = code.iter().map(|&i| opcode(i)).collect();
+        Program { code, ops }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.code.is_empty()
+    }
+
+    /// Instructions with their opcode names.
+    pub fn insns(&self) -> impl Iterator<Item = (u64, Option<&'static str>)> + '_ {
+        self.code.iter().copied().zip(self.ops.iter().copied())
+    }
+}
+
+/// Run `prog` until EXIT. Returns false if the step limit was hit.
+pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
+    let code = &prog.code[..];
     let mut pc = 0usize; // index into code (64-bit words)
     // Branch targets saved by SSY / PBK.
     let mut ssy = Vec::new();
@@ -187,7 +210,7 @@ pub fn run(t: &mut Thread, code: &[u64], io: &mut dyn Io) -> bool {
         let Some(&i) = code.get(pc) else { return true };
         let here = pc;
         pc += 1;
-        let Some(name) = opcode(i) else {
+        let Some(name) = prog.ops[here] else {
             missing("?", i);
             continue;
         };
@@ -635,7 +658,7 @@ mod tests {
             0xe300_0000_0007_000f,
         ];
         let mut t = Thread::default();
-        assert!(run(&mut t, &code, &mut NoIo));
+        assert!(run(&mut t, &Program::new(code.to_vec()), &mut NoIo));
         assert_eq!(f32::from_bits(t.r[1]), 6.0);
     }
 }
