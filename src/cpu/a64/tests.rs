@@ -927,6 +927,12 @@ fn simd_fp_pairwise() {
         faddp v4.2s, v1.2s, v2.2s
         fmaxp v5.4s, v1.4s, v2.4s
         fminp v6.4s, v1.4s, v2.4s
+        frsqrte v7.4s, v1.4s
+        frecpe v8.4s, v1.4s
+        frsqrts v9.4s, v1.4s, v2.4s
+        frecps v10.4s, v1.4s, v2.4s
+        fcmgt v11.4s, v2.4s, #0.0
+        facge v12.4s, v1.4s, v2.4s
         hlt #0
     "
     ));
@@ -936,4 +942,12 @@ fn simd_fp_pairwise() {
     assert_eq!(m.cores[0].vreg[4] >> 64, 0);
     assert_eq!([f(5, 0), f(5, 1), f(5, 2), f(5, 3)], [5.0, 4.0, 1.0, 10.0]);
     assert_eq!([f(6, 0), f(6, 1), f(6, 2), f(6, 3)], [2.0, 3.0, 0.5, -2.0]);
+    assert!((f(7, 1) - 1.0 / 2f32.sqrt()).abs() < 1e-6);
+    assert_eq!(f(8, 0), 0.2);
+    assert_eq!(f(9, 1), (3.0 - 2.0) / 2.0); // (3 - 2*1)/2
+    assert_eq!(f(10, 0), 2.0 - 5.0 * 0.5);
+    assert_eq!(m.cores[0].vreg[11] as u32, u32::MAX);
+    assert_eq!((m.cores[0].vreg[11] >> 64) as u32, 0);
+    assert_eq!((m.cores[0].vreg[12] >> 64) as u32, u32::MAX); // |3| >= |-2|
+    assert_eq!((m.cores[0].vreg[12] >> 96) as u32, 0); // |4| < |10|
 }

@@ -908,9 +908,21 @@ impl Core {
             (false, false, 0b11100) => Box::new(|a, b, _| if a == b { f64::from_bits(u64::MAX) } else { 0.0 }),
             (true, false, 0b11100) => Box::new(|a, b, _| if a >= b { f64::from_bits(u64::MAX) } else { 0.0 }),
             (true, true, 0b11100) => Box::new(|a, b, _| if a > b { f64::from_bits(u64::MAX) } else { 0.0 }),
+            (false, false, 0b11111) => Box::new(|a, b, _| 2.0 - a * b), // FRECPS
+            (false, true, 0b11111) => Box::new(|a, b, _| (3.0 - a * b) / 2.0), // FRSQRTS
+            (false, false, 0b11011) => Box::new(|a, b, _| {
+                // FMULX: 0 * inf is 2 with the product's sign.
+                if a.is_infinite() && b == 0.0 || a == 0.0 && b.is_infinite() {
+                    if a.is_sign_negative() != b.is_sign_negative() { -2.0 } else { 2.0 }
+                } else {
+                    a * b
+                }
+            }),
+            (true, false, 0b11101) => Box::new(|a, b, _| if a.abs() >= b.abs() { f64::from_bits(u64::MAX) } else { 0.0 }),
+            (true, true, 0b11101) => Box::new(|a, b, _| if a.abs() > b.abs() { f64::from_bits(u64::MAX) } else { 0.0 }),
             _ => return Err(self.undefined()),
         };
-        let is_cmp = opcode == 0b11100;
+        let is_cmp = opcode == 0b11100 || opcode == 0b11101;
         self.vmap2(rd, rn, rm, q, eb, |a, b, d| {
             let r = op(to(a), to(b), to(d));
             if is_cmp {
@@ -1046,7 +1058,7 @@ impl Core {
         let rd = bits(i, 4, 0);
         let eb = 1usize << size;
         if scalar {
-            if matches!(opcode, 0b11010 | 0b11011 | 0b11100) {
+            if matches!(opcode, 0b11010 | 0b11011 | 0b11100) || (size >= 2 && matches!(opcode, 0b11101 | 0b01100 | 0b01101 | 0b01110)) {
                 return self.simd_fp_two_misc(i, true);
             }
             // Scalar forms operate on a single element of size `eb`.
@@ -1219,6 +1231,9 @@ impl Core {
                 self.vreg[rd as usize] = v;
                 return Ok(());
             }
+            (_, 0b01100) | (_, 0b01101) | (_, 0b01110) if size >= 2 => {
+                return self.simd_fp_two_misc(i, false);
+            }
             (_, 0b11101)
             | (_, 0b11011)
             | (_, 0b11010)
@@ -1273,6 +1288,22 @@ impl Core {
             (false, true, 0b11001) => Box::new(move |v| from(round_f64(to(v), Round::Zero))),
             (true, false, 0b11000) => Box::new(move |v| from(round_f64(to(v), Round::TiesAway))),
             (true, true, 0b11001) => Box::new(move |v| from(round_f64(to(v), r))), // FRINTI
+            // FRECPE / FRSQRTE: exact values (the hardware's 8-bit estimates
+            // are refined by FRECPS / FRSQRTS steps anyway).
+            (false, true, 0b11101) => Box::new(move |v| from(1.0 / to(v))),
+            (true, true, 0b11101) => Box::new(move |v| from(1.0 / to(v).sqrt())),
+            // FCMGT / FCMGE / FCMEQ / FCMLE / FCMLT against zero.
+            (false, true, 0b01100) | (true, true, 0b01100) | (false, true, 0b01101) | (true, true, 0b01101) | (false, true, 0b01110) => {
+                let m = emask(eb);
+                let cond = match (u, opcode) {
+                    (false, 0b01100) => |x: f64| x > 0.0,
+                    (true, 0b01100) => |x: f64| x >= 0.0,
+                    (false, 0b01101) => |x: f64| x == 0.0,
+                    (true, 0b01101) => |x: f64| x <= 0.0,
+                    _ => |x: f64| x < 0.0,
+                };
+                Box::new(move |v| if cond(to(v)) { m } else { 0 })
+            }
             _ => return Err(self.undefined()),
         };
         if scalar {
