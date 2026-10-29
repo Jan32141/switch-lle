@@ -64,6 +64,18 @@ pub trait A9Mem {
     fn host_gen(&self) -> u64 {
         0
     }
+    /// As `host_page`, for writes: plain RAM whose writes need no
+    /// bookkeeping (no translated code in it). Valid while `host_gen_w` is
+    /// unchanged and no other processor has an exclusive monitor armed.
+    fn host_page_w(&mut self, _page: u32) -> Option<*mut u8> {
+        None
+    }
+    fn host_gen_w(&self) -> u64 {
+        0
+    }
+    fn exclusive_armed(&self) -> bool {
+        true
+    }
 }
 
 /// Read cache: virtual page -> host page, in front of the MMU and the bus.
@@ -134,6 +146,9 @@ pub struct A9 {
     hcache: Box<[(u32, usize); HCACHE]>,
     /// `A9Mem::host_gen` the read cache was filled under.
     hgen: u64,
+    /// The same for writes (`A9Mem::host_page_w`).
+    wcache: Box<[(u32, usize); HCACHE]>,
+    wgen: u64,
     /// Exclusive monitor: the address of the last LDREX, if still open.
     exclusive: Option<u32>,
     pub vfp: vfp::Vfp,
@@ -194,6 +209,8 @@ impl A9 {
             tlb: Default::default(),
             hcache: Box::new([(0, 0); HCACHE]),
             hgen: u64::MAX,
+            wcache: Box::new([(0, 0); HCACHE]),
+            wgen: u64::MAX,
             exclusive: None,
             vfp: Default::default(),
             reported: Default::default(),
@@ -771,7 +788,52 @@ impl A9 {
         }
     }
 
+    /// Write to plain RAM through the host-page cache; false when the
+    /// access needs the full path.
+    #[inline]
+    fn fast_write(&mut self, mem: &mut impl A9Mem, va: u32, size: u32, val: u32) -> bool {
+        // Opt-in until verified against a full boot: SL_ADSP_WCACHE=1.
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("SL_ADSP_WCACHE").is_ok_and(|v| v == "1")) {
+            return false;
+        }
+        if (va & 0xfff) + size > 0x1000 || mem.exclusive_armed() {
+            return false;
+        }
+        let gen = mem.host_gen_w();
+        if gen != self.wgen {
+            self.wcache.fill((0, 0));
+            self.wgen = gen;
+        }
+        let vpn = va >> 12;
+        let slot = vpn as usize % HCACHE;
+        let (tag, mut host) = self.wcache[slot];
+        if tag != vpn.wrapping_add(1) {
+            let Ok(pa) = self.translate(mem, va) else { return false };
+            let Some(h) = mem.host_page_w(pa & !0xfff) else { return false };
+            host = h as usize;
+            self.wcache[slot] = (vpn.wrapping_add(1), host);
+        }
+        if self.exclusive.is_some_and(|e| e & !7 == va & !7) {
+            self.exclusive = None;
+        }
+        // SAFETY: host_page_w returned a live 4 KiB RAM page and the access
+        // stays inside it.
+        let p = (host + (va & 0xfff) as usize) as *mut u8;
+        unsafe {
+            match size {
+                1 => *p = val as u8,
+                2 => *(p as *mut [u8; 2]) = (val as u16).to_le_bytes(),
+                _ => *(p as *mut [u8; 4]) = val.to_le_bytes(),
+            }
+        }
+        true
+    }
+
     fn write_mem(&mut self, mem: &mut impl A9Mem, va: u32, size: u32, val: u32) -> Result<(), ()> {
+        if self.fast_write(mem, va, size, val) {
+            return Ok(());
+        }
         if self.sctlr & SCTLR_M != 0 && (va & 0xfff) + size > 0x1000 {
             for i in 0..size {
                 self.write_mem(mem, va.wrapping_add(i), 1, val >> (8 * i) & 0xff)?;
@@ -805,6 +867,7 @@ impl A9 {
     fn cp15(&mut self, read: bool, opc1: u32, crn: u32, crm: u32, opc2: u32, val: &mut u32) -> bool {
         if !read && matches!(crn, 1 | 2 | 3 | 8) {
             self.hcache.fill((0, 0));
+            self.wcache.fill((0, 0));
         }
         let reg: Option<&mut u32> = match (crn, opc1, crm, opc2) {
             (0, 0, 0, 0) => {

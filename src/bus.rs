@@ -771,6 +771,20 @@ impl crate::cpu::a9::A9Mem for AdspMem<'_> {
     fn host_gen(&self) -> u64 {
         self.0.dev.mc.smmu_gen
     }
+    fn host_page_w(&mut self, page: u32) -> Option<*mut u8> {
+        let p = self.host_page(page)?;
+        let b = &mut *self.0;
+        let ppn = b.adsp_translate(page)? >> 12;
+        let code = b.mem.code_pages.is_marked(ppn) || b.mem.code_pages_a64.is_marked(ppn);
+        (!code).then_some(p as *mut u8)
+    }
+    fn host_gen_w(&self) -> u64 {
+        let m = &self.0.mem;
+        self.0.dev.mc.smmu_gen << 40 ^ (m.code_pages.marks + m.code_pages_a64.marks)
+    }
+    fn exclusive_armed(&self) -> bool {
+        self.0.exclusive.iter().any(|&e| e != NO_EXCLUSIVE)
+    }
     fn write(&mut self, addr: u32, size: u32, val: u32) {
         self.0.adsp_write(addr, size, val);
     }
