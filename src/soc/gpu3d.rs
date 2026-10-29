@@ -403,8 +403,10 @@ impl Io for DrawIo<'_, '_> {
 /// What the pixel shader reads, loaded before shading.
 #[derive(Default)]
 struct PixelEnv {
-    cbufs: HashMap<u32, Vec<u32>>,
-    textures: HashMap<u32, Option<Texture>>,
+    /// Indexed by slot (shaders name at most 18).
+    cbufs: Vec<Vec<u32>>,
+    /// (handle, texture): usually one or two, so a list beats hashing.
+    textures: Vec<(u32, Option<Texture>)>,
 }
 
 /// The pixel shader's view of one triangle (one per shading thread).
@@ -439,12 +441,12 @@ impl Io for PixelIo<'_> {
     }
 
     fn cbuf(&mut self, slot: u32, offset: u32) -> u32 {
-        self.env.cbufs.get(&slot).and_then(|w| w.get(offset as usize / 4)).copied().unwrap_or(0)
+        self.env.cbufs.get(slot as usize).and_then(|w| w.get(offset as usize / 4)).copied().unwrap_or(0)
     }
 
     fn sample(&mut self, handle: u32, u: f32, v: f32) -> [f32; 4] {
-        match self.env.textures.get(&handle) {
-            Some(Some(t)) => t.sample(u, v),
+        match self.env.textures.iter().find(|e| e.0 == handle) {
+            Some((_, Some(t))) => t.sample(u, v),
             _ => [1.0, 0.0, 1.0, 1.0],
         }
     }
@@ -699,14 +701,20 @@ impl Renderer {
         let slots: Vec<u32> = cbufs.keys().filter(|k| k.0 == 4).map(|k| k.1).collect();
         let mut env = PixelEnv::default();
         for slot in slots {
-            env.cbufs.insert(slot, io.cbuf_words(slot).clone());
+            let slot = slot as usize;
+            if slot < 32 {
+                if env.cbufs.len() <= slot {
+                    env.cbufs.resize(slot + 1, Vec::new());
+                }
+                env.cbufs[slot] = io.cbuf_words(slot as u32).clone();
+            }
         }
         for (i, name) in ps.insns() {
             if matches!(name, Some("TEXS") | Some("TEX")) {
                 let handle = ((i >> 36) & 0x1fff) as u32 * 4;
-                if !env.textures.contains_key(&handle) {
+                if !env.textures.iter().any(|e| e.0 == handle) {
                     io.texture(handle);
-                    env.textures.insert(handle, io.tex_cache.remove(&handle).flatten());
+                    env.textures.push((handle, io.tex_cache.remove(&handle).flatten()));
                 }
             }
         }
@@ -745,6 +753,10 @@ impl Renderer {
             let shade = |k: i32| -> Vec<(usize, [u8; 4])> {
                 let mut pio = PixelIo { env: &env, tri: tri_out, inv_w: [p[0][2], p[1][2], p[2][2]], bary: [0.0; 3], frag: [0.0; 2] };
                 let mut out = Vec::new();
+                // One thread state reused across pixels: the shaders only
+                // read registers they wrote, so only flags need resetting.
+                let mut t = Thread::default();
+                let fresh_p = t.p;
                 let mut y = miny + k;
                 while y < maxy {
                     for x in minx..maxx {
@@ -763,7 +775,8 @@ impl Renderer {
                         }
                         pio.bary = ws.map(|w| w / area);
                         pio.frag = [px, py];
-                        let mut t = Thread::default();
+                        t.p = fresh_p;
+                        t.killed = false;
                         shader::run(&mut t, &ps, &mut pio);
                         if t.killed {
                             continue;
