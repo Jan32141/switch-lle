@@ -765,3 +765,53 @@ fn simd_scalar_int_to_fp() {
     assert_eq!(x(&m, 2), 720, "scvtf s, s");
     assert_eq!(x(&m, 3), 1250, "ucvtf d, d");
 }
+
+#[test]
+fn jit_simd_matches_interpreter() {
+    need_toolchain!();
+    let src = format!(
+        "
+    _start:
+        mov x0, #(3 << 20)
+        msr cpacr_el1, x0
+        ldr x0, ={DATA:#x}
+        ld1 {{v0.16b, v1.16b, v2.16b, v3.16b}}, [x0]
+        and v4.16b, v0.16b, v1.16b
+        bic v5.16b, v0.16b, v1.16b
+        orr v6.16b, v0.16b, v1.16b
+        orn v7.16b, v0.16b, v1.16b
+        eor v8.16b, v0.16b, v1.16b
+        mov v9.16b, v2.16b
+        orr v10.8b, v0.8b, v1.8b
+        eor v11.8b, v2.8b, v3.8b
+        add v12.16b, v0.16b, v1.16b
+        add v13.8h, v0.8h, v1.8h
+        add v14.4s, v0.4s, v1.4s
+        add v15.2d, v0.2d, v1.2d
+        sub v16.4s, v0.4s, v1.4s
+        add v17.2s, v2.2s, v3.2s
+        mov v18.16b, v0.16b
+        aese v18.16b, v1.16b
+        aesmc v19.16b, v18.16b
+        mov v20.16b, v2.16b
+        aesd v20.16b, v3.16b
+        aesimc v21.16b, v20.16b
+        hlt #0
+    "
+    );
+    let data: Vec<u8> = (0..64u32).map(|i| (i.wrapping_mul(0x9d) ^ 0x5a) as u8).collect();
+    let mut results = Vec::new();
+    for jit in [false, true] {
+        let mut m = machine_with(&src);
+        m.bus.load(DATA, &data);
+        if jit {
+            m.enable_jit();
+        }
+        let r = m.run(Some(1_000_000));
+        assert_eq!(r, StopReason::CoreStopped(0));
+        results.push(m.cores[0].vreg);
+    }
+    for k in 0..32 {
+        assert_eq!(results[0][k], results[1][k], "v{} differs between interpreter and JIT", k);
+    }
+}

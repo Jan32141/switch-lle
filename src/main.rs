@@ -819,6 +819,8 @@ fn main() -> ExitCode {
             None => eprintln!("     no framebuffer configured by the guest"),
         }
     }
+    #[cfg(all(target_arch = "x86_64", unix))]
+    eprint!("{}", switch_lle::jit::a64::hist_report());
     if m.adsp.hist.is_some() {
         eprint!("{}", m.adsp.hist_report());
     }

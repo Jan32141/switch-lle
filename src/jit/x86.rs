@@ -380,6 +380,68 @@ impl Emitter {
         self.modrm(3, 4, r);
     }
 
+    // --- SSE (128-bit vector registers xmm0..xmm7) --------------------------
+
+    /// prefix [REX] 0F op /r with a memory operand [base + disp].
+    pub fn sse_rm(&mut self, prefix: u8, op: u8, xmm: u8, base: u8, disp: i32) {
+        self.b(prefix);
+        self.rex(false, xmm, 0, base, false);
+        self.b(0x0f);
+        self.b(op);
+        self.mem(xmm, base, disp);
+    }
+
+    /// prefix 0F op /r between two xmm registers.
+    pub fn sse_rr(&mut self, prefix: u8, op: u8, dst: u8, src: u8) {
+        self.b(prefix);
+        self.rex(false, dst, 0, src, false);
+        self.b(0x0f);
+        self.b(op);
+        self.modrm(3, dst, src);
+    }
+
+    /// 66 [REX] 0F 38 op /r between two xmm registers (AES-NI: aesenc DC,
+    /// aesenclast DD, aesdec DE, aesdeclast DF, aesimc DB).
+    pub fn sse38_rr(&mut self, op: u8, dst: u8, src: u8) {
+        self.b(0x66);
+        self.rex(false, dst, 0, src, false);
+        self.b(0x0f);
+        self.b(0x38);
+        self.b(op);
+        self.modrm(3, dst, src);
+    }
+
+    /// movq xmm, xmm (upper half zeroed)
+    pub fn movq_rr(&mut self, dst: u8, src: u8) {
+        self.sse_rr(0xf3, 0x7e, dst, src);
+    }
+
+    /// movdqu xmm, [base + disp]
+    pub fn movdqu_load(&mut self, xmm: u8, base: u8, disp: i32) {
+        self.sse_rm(0xf3, 0x6f, xmm, base, disp);
+    }
+
+    /// movdqu [base + disp], xmm
+    pub fn movdqu_store(&mut self, base: u8, disp: i32, xmm: u8) {
+        self.sse_rm(0xf3, 0x7f, xmm, base, disp);
+    }
+
+    /// movq xmm, [base + disp] (upper half zeroed)
+    pub fn movq_load(&mut self, xmm: u8, base: u8, disp: i32) {
+        self.sse_rm(0xf3, 0x7e, xmm, base, disp);
+    }
+
+    /// movq [base + disp], xmm
+    pub fn movq_store(&mut self, base: u8, disp: i32, xmm: u8) {
+        self.sse_rm(0x66, 0xd6, xmm, base, disp);
+    }
+
+    /// Packed integer op (66 0F op): pand DB, pandn DF, por EB, pxor EF,
+    /// padd b/w/d/q FC/FD/FE/D4, psub b/w/d/q F8/F9/FA/FB, pcmpeq b/w/d 74-76.
+    pub fn pop_rr(&mut self, op: u8, dst: u8, src: u8) {
+        self.sse_rr(0x66, op, dst, src);
+    }
+
     // --- 64-bit forms (A64 translator) ----------------------------------------
 
     /// mov [base + disp], r64

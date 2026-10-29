@@ -417,7 +417,7 @@ mod imp {
                         }
                         let htlb: *mut HostTlb = &mut **t;
                         let budget = CHAIN_BUDGET.min(n - done);
-                        let mut ctx = A64Ctx { core, bus, htlb, epoch: self.epoch, budget, last_cell: std::ptr::null_mut(), count: 0 };
+                        let mut ctx = A64Ctx { core, bus, htlb, epoch: self.epoch, budget, last_cell: std::ptr::null_mut() };
                         // SAFETY: ctx points at live, exclusively borrowed state.
                         let k = (unsafe { f(&mut ctx) }) as u64;
                         let cell = ctx.last_cell;

@@ -38,8 +38,6 @@ pub struct A64Ctx {
     /// Set by a linkable exit that could not chain: the cell to fill
     /// with the block at `core.pc`.
     pub last_cell: *mut LinkCell,
-    /// Instructions run so far by this chain of blocks (starts at 0).
-    pub count: u64,
 }
 
 /// Where a block's direct exit continues: the target block's chain entry,
@@ -145,23 +143,55 @@ pub type A64BlockFn = unsafe extern "C" fn(*mut A64Ctx) -> u32;
 extern "C" fn h_interp(ctx: *mut A64Ctx, instr: u32, pc: u64) -> u32 {
     // SAFETY: the dispatcher passes valid, exclusively owned pointers.
     let (core, bus) = unsafe { (&mut *(*ctx).core, &mut *(*ctx).bus) };
+    if hist_enabled() {
+        *HIST.lock().unwrap().get_or_insert_with(Default::default).entry(instr & 0xffe0_fc00).or_default() += 1;
+    }
     core.jit_exec(bus, instr, pc) as u32
+}
+
+/// SL_JIT_HIST=1: interpreted instructions by their top 11 bits.
+static HIST: std::sync::Mutex<Option<std::collections::HashMap<u32, u64>>> = std::sync::Mutex::new(None);
+
+fn hist_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SL_JIT_HIST").is_ok_and(|v| v == "1"))
+}
+
+/// The most frequently interpreted instruction classes (SL_JIT_HIST=1).
+pub fn hist_report() -> String {
+    let h = HIST.lock().unwrap();
+    let Some(h) = h.as_ref() else { return String::new() };
+    let total: u64 = h.values().sum();
+    let mut v: Vec<_> = h.iter().collect();
+    v.sort_by(|a, b| b.1.cmp(a.1));
+    let mut s = format!("A64 JIT interpreter fallbacks ({} total), opcode with register fields cleared:\n", total);
+    for (k, n) in v.iter().take(50) {
+        s += &format!("  {:08x}  {:6.2}%\n", k, **n as f64 * 100.0 / total.max(1) as f64);
+    }
+    s
 }
 
 const OFF_CTX_HTLB: i32 = std::mem::offset_of!(A64Ctx, htlb) as i32;
 const OFF_CTX_EPOCH: i32 = std::mem::offset_of!(A64Ctx, epoch) as i32;
 const OFF_CTX_BUDGET: i32 = std::mem::offset_of!(A64Ctx, budget) as i32;
 const OFF_CTX_LAST: i32 = std::mem::offset_of!(A64Ctx, last_cell) as i32;
-const OFF_CTX_COUNT: i32 = std::mem::offset_of!(A64Ctx, count) as i32;
 const OFF_CTX_BUS: i32 = std::mem::offset_of!(A64Ctx, bus) as i32;
 /// Host registers that hold guest registers inside a block (callee-saved,
-/// so they survive helper calls; written back before them).
-const CACHE_REGS: [u8; 3] = [RBP, R13, R15];
+/// so they survive helper calls; written back before them). R15 counts
+/// the chain's instructions.
+const CACHE_REGS: [u8; 2] = [RBP, R13];
 const OFF_HTLB_W: i32 = std::mem::offset_of!(HostTlb, w) as i32;
 const OFF_EXCL: i32 = std::mem::offset_of!(Bus, exclusive) as i32;
 const OFF_X: i32 = std::mem::offset_of!(Core, x) as i32;
 const OFF_SP: i32 = std::mem::offset_of!(Core, sp_el) as i32;
 const OFF_PC: i32 = std::mem::offset_of!(Core, pc) as i32;
+const OFF_VREG: i32 = std::mem::offset_of!(Core, vreg) as i32;
+const OFF_CPACR: i32 = std::mem::offset_of!(Core, cpacr_el1) as i32;
+const OFF_CPTR2: i32 = std::mem::offset_of!(Core, cptr_el2) as i32;
+const OFF_CPTR3: i32 = std::mem::offset_of!(Core, cptr_el3) as i32;
+/// xmm register numbers.
+const XMM0: u8 = 0;
+const XMM1: u8 = 1;
 const OFF_N: i32 = std::mem::offset_of!(Core, n) as i32;
 const OFF_Z: i32 = std::mem::offset_of!(Core, z) as i32;
 const OFF_C: i32 = std::mem::offset_of!(Core, c) as i32;
@@ -224,6 +254,8 @@ impl Translator<'_> {
         e.mov_rr64(R12, RDI);
         e.code.extend_from_slice(&[0x48, 0x8b, 0x1f]); // mov rbx, [rdi]
         e.load64(R14, RDI, OFF_CTX_HTLB);
+        // r15d counts the instructions run by this chain of blocks.
+        e.alu_rr(Alu::Xor, R15, R15);
     }
 
     fn cache_off(&self, g: u32) -> i32 {
@@ -284,13 +316,12 @@ impl Translator<'_> {
         };
         self.writeback();
         let e = &mut self.e;
-        e.add64_mem_imm(R12, OFF_CTX_COUNT, n as i32);
+        e.alu_ri(Alu::Add, R15, n);
         e.mov_ri64(RAX, cell as u64);
         e.load64(RCX, RAX, 8);
         e.cmp_rm64(RCX, R12, OFF_CTX_EPOCH);
         let stale = e.jcc_fwd(cc::NE);
-        e.load64(RCX, R12, OFF_CTX_COUNT);
-        e.cmp_rm64(RCX, R12, OFF_CTX_BUDGET);
+        e.cmp_rm64(R15, R12, OFF_CTX_BUDGET);
         let spent = e.jcc_fwd(cc::AE);
         e.load64(RAX, RAX, 0);
         e.jmp_reg(RAX);
@@ -613,10 +644,119 @@ impl Translator<'_> {
         Some(Flow::Continue)
     }
 
+    /// Jump to the returned label unless FP/SIMD is enabled for this EL
+    /// without traps (then the interpreter raises the trap).
+    fn fp_guard(&mut self) -> Label {
+        let e = &mut self.e;
+        e.load64(RAX, RBX, OFF_CPACR);
+        e.shift_ri64(Shift::Shr, RAX, 20);
+        e.alu_ri(Alu::And, RAX, 3);
+        e.alu_ri(Alu::Cmp, RAX, 3);
+        let off = e.jcc_fwd(cc::NE);
+        e.load64(RAX, RBX, OFF_CPTR3);
+        e.load64(RCX, RBX, OFF_CPTR2);
+        e.alu_rr64(Alu::Or, RAX, RCX);
+        e.bt_ri64(RAX, 10);
+        let trap = e.jcc_fwd(cc::B);
+        // Both lead to the same slow path.
+        let skip = e.jmp_fwd();
+        e.bind(off);
+        e.bind(trap);
+        let slow = e.jmp_fwd();
+        e.bind(skip);
+        slow
+    }
+
+    /// Native SIMD: vector logic, add/sub and AES. None: interpreter.
+    fn simd(&mut self, i: u32, pc: u64, idx: u32) -> Option<Flow> {
+        let q = bit(i, 30);
+        let (rd, rn, rm) = (bits(i, 4, 0), bits(i, 9, 5), bits(i, 20, 16));
+        let v = |r: u32| OFF_VREG + 16 * r as i32;
+        enum Op {
+            Logic(bool, u32),
+            AddSub(bool, u32),
+            Aes(u32),
+        }
+        let op = if i & 0x9f20_fc00 == 0x0e20_1c00 && !(bit(i, 29) && bits(i, 23, 22) != 0) {
+            Op::Logic(bit(i, 29), bits(i, 23, 22))
+        } else if i & 0x9f20_fc00 == 0x0e20_8400 && (q || bits(i, 23, 22) != 3) {
+            Op::AddSub(bit(i, 29), bits(i, 23, 22))
+        } else if i & 0xffff_cc00 == 0x4e28_4800 && host_aes() {
+            Op::Aes(bits(i, 13, 12))
+        } else {
+            return None;
+        };
+        let slow = self.fp_guard();
+        let e = &mut self.e;
+        match op {
+            Op::Logic(u, opc) => {
+                e.movdqu_load(XMM0, RBX, v(rn));
+                e.movdqu_load(XMM1, RBX, v(rm));
+                match (u, opc) {
+                    (false, 0) => e.pop_rr(0xdb, XMM0, XMM1), // AND
+                    (false, 1) => {
+                        // BIC: n & !m
+                        e.pop_rr(0xdf, XMM1, XMM0);
+                        e.sse_rr(0x66, 0x6f, XMM0, XMM1); // movdqa xmm0, xmm1
+                    }
+                    (false, 2) => e.pop_rr(0xeb, XMM0, XMM1), // ORR (MOV)
+                    (false, _) => {
+                        // ORN: n | !m
+                        e.sse_rr(0x66, 0x76, 2, 2); // pcmpeqd xmm2, xmm2 = all ones
+                        e.pop_rr(0xef, XMM1, 2);
+                        e.pop_rr(0xeb, XMM0, XMM1);
+                    }
+                    _ => e.pop_rr(0xef, XMM0, XMM1), // EOR
+                }
+            }
+            Op::AddSub(sub, size) => {
+                e.movdqu_load(XMM0, RBX, v(rn));
+                e.movdqu_load(XMM1, RBX, v(rm));
+                let opc = if sub { [0xf8, 0xf9, 0xfa, 0xfb] } else { [0xfc, 0xfd, 0xfe, 0xd4] }[size as usize];
+                e.pop_rr(opc, XMM0, XMM1);
+            }
+            Op::Aes(k) => {
+                e.sse_rr(0x66, 0xef, XMM1, XMM1); // pxor xmm1, xmm1 (zero key)
+                match k {
+                    0 | 1 => {
+                        // AESE / AESD: (d ^ n) through the last round
+                        e.movdqu_load(XMM0, RBX, v(rd));
+                        e.movdqu_load(2, RBX, v(rn));
+                        e.pop_rr(0xef, XMM0, 2);
+                        e.sse38_rr(if k == 0 { 0xdd } else { 0xdf }, XMM0, XMM1);
+                    }
+                    2 => {
+                        // AESMC: aesenc(aesdeclast(n, 0), 0)
+                        e.movdqu_load(XMM0, RBX, v(rn));
+                        e.sse38_rr(0xdf, XMM0, XMM1);
+                        e.sse38_rr(0xdc, XMM0, XMM1);
+                    }
+                    _ => {
+                        e.movdqu_load(XMM0, RBX, v(rn));
+                        e.sse38_rr(0xdb, XMM0, XMM0); // AESIMC
+                    }
+                }
+            }
+        }
+        let e = &mut self.e;
+        if !q {
+            e.movq_rr(XMM0, XMM0);
+        }
+        e.movdqu_store(RBX, v(rd), XMM0);
+        let done = e.jmp_fwd();
+        e.bind(slow);
+        self.interp(i, pc, idx, false);
+        self.e.bind(done);
+        Some(Flow::Continue)
+    }
+
     /// Native translation if supported.
     fn native(&mut self, i: u32, pc: u64, idx: u32) -> Option<Flow> {
         if i & 0x0a00_0000 == 0x0800_0000 {
             return self.ldst(i, pc, idx);
+        }
+        if i & 0x0e00_0000 == 0x0e00_0000 && simd_enabled() {
+            return self.simd(i, pc, idx);
         }
         let sf = bit(i, 31);
         // ADD/SUB (immediate)
@@ -870,7 +1010,7 @@ impl Translator<'_> {
         for (l, n) in std::mem::take(&mut self.exits) {
             self.e.bind(l);
             self.writeback();
-            self.e.load64(RAX, R12, OFF_CTX_COUNT);
+            self.e.mov_rr(RAX, R15);
             if n != 0 {
                 self.e.alu_ri(Alu::Add, RAX, n);
             }
@@ -926,10 +1066,21 @@ pub fn compile(core: &Core, bus: &mut Bus, pc: u64, pa: u64, cells: &mut LinkCel
     Compiled { code: t.finish(), len: n }
 }
 
+/// SL_JIT_SIMD=0 leaves all SIMD instructions to the interpreter.
+fn simd_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SL_JIT_SIMD").map_or(true, |v| v != "0"))
+}
+
+fn host_aes() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| std::arch::is_x86_feature_detected!("aes") && std::arch::is_x86_feature_detected!("sse2"))
+}
+
 /// SL_JIT_REGCACHE=1 keeps a block's three most used guest registers in
 /// host registers. Off by default: with many interpreter fallbacks per
 /// block the write-back/reload around each costs more than it saves
-/// (boot to 5.5e9: 95 s -> 105 s).
+/// (boot to 5.5e9: 95 s -> 105 s with three registers).
 fn cache_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SL_JIT_REGCACHE").is_ok_and(|v| v == "1"))
