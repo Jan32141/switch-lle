@@ -392,9 +392,14 @@ pub fn run<I: Io + ?Sized>(t: &mut Thread, prog: &Program, io: &mut I) -> bool {
             }
             Op::TEXS => {
                 let (ra, rb) = (bits(i, 8, 8), bits(i, 20, 8));
+                // Coordinates per encoding (Eden's TEXS): 1D, 2D (a, b),
+                // 2D with LOD/depth compare (a, a+1), 2D arrays (layer in
+                // a, coordinates a+1 and b; layer 0 is what is decoded),
+                // 3D/cube (a, a+1, b; sampled as 2D).
                 let (u, v) = match bits(i, 53, 4) {
                     0 => (f(t.x(ra)), 0.0),
                     1 | 2 => (f(t.x(ra)), f(t.x(rb))),
+                    7..=9 => (f(t.x(ra + 1)), f(t.x(rb))),
                     _ => (f(t.x(ra)), f(t.x(ra + 1))),
                 };
                 let s = io.sample(bits(i, 36, 13) as u32 * 4, u, v);
