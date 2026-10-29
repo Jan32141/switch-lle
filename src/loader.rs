@@ -165,6 +165,13 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
         let z = crate::soc::gpio::port_index("Z");
         m.bus.dev.gpio.set_input(z, 1, false);
     }
+    // SL_JOYCON=1: Joy-Con attached on both rails (detect lines H6 right,
+    // E6 left are active low).
+    if std::env::var("SL_JOYCON").is_ok_and(|v| v == "1") {
+        use crate::soc::gpio::port_index;
+        m.bus.dev.gpio.set_input(port_index("H"), 6, false);
+        m.bus.dev.gpio.set_input(port_index("E"), 6, false);
+    }
 
     if let Some(path) = &cfg.keys {
         apply_key_file(&mut m, path)?;

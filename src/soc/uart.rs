@@ -95,6 +95,14 @@ impl Mmio for Uart {
     }
 
     fn write(&mut self, off: u32, val: u32, _ctx: &mut Ctx) {
+        // SL_UART_LOG=1: register writes and bytes sent on UARTs B-D
+        // (the Joy-Con rails), the first few thousand.
+        if self.port != 'A' && std::env::var_os("SL_UART_LOG").is_some() {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3000 {
+                crate::info!("uart{}: reg {:#04x} <- {:#04x} (lcr {:#x})", self.port, off, val, self.lcr);
+            }
+        }
         match off {
             THR_RBR_DLL if self.lcr & LCR_DLAB != 0 => self.dll = val & 0xff,
             THR_RBR_DLL => self.tx(val as u8),
