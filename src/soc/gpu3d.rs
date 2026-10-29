@@ -44,6 +44,26 @@ pub struct Renderer {
     seen: HashSet<u64>,
     pub draws: u64,
     pub pixels: u64,
+    /// Decoded textures kept across draws (see `TexStore`).
+    textures: TexStore,
+}
+
+/// Decoded textures by (texture header, sampler words): each with a hash
+/// of the data it was decoded from, so a texture rewritten in memory is
+/// decoded again.
+type TexStore = HashMap<([u32; 8], [u32; 2]), (u64, Texture)>;
+
+/// A fast (non-cryptographic) hash of texture data.
+fn data_hash(data: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ data.len() as u64;
+    let mut chunks = data.chunks_exact(8);
+    for c in &mut chunks {
+        h = (h ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+    }
+    for &b in chunks.remainder() {
+        h = (h ^ b as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    h
 }
 
 /// Instructions of a program up to its end: words at multiples of 4 are
@@ -76,6 +96,7 @@ pub fn program_code(code: &[u8]) -> Vec<(usize, u64)> {
 }
 
 /// A decoded texture (RGBA8) with its sampler state.
+#[derive(Clone)]
 struct Texture {
     w: u32,
     h: u32,
@@ -94,6 +115,7 @@ struct DrawIo<'a, 'c> {
     cb_cache: HashMap<(u32, u32), Vec<u32>>,
     stage: u32,
     tex_cache: HashMap<u32, Option<Texture>>,
+    tex_store: &'a mut TexStore,
     /// Vertex stage: inputs (attribute words) and outputs.
     vin: [f32; ATTRS],
     vout: [f32; ATTRS],
@@ -166,6 +188,13 @@ impl DrawIo<'_, '_> {
         }
         let mut data = vec![0u8; size as usize];
         gpu_read(self.ctx, self.inst, va, &mut data);
+        let key = (w, [s[0], s[1]]);
+        let hash = data_hash(&data);
+        if let Some((h, t)) = self.tex_store.get(&key) {
+            if *h == hash {
+                return Some(t.clone());
+            }
+        }
         let mut rgba = vec![[0u8; 4]; (width * height) as usize];
         for by in 0..blocks_h {
             for bx in 0..blocks_w {
@@ -196,7 +225,12 @@ impl DrawIo<'_, '_> {
         if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
             crate::info!("GPU: texture {}x{} format {:#x} at {:#x} ({})", width, height, format, va, if block_linear { "block linear" } else { "pitch" });
         }
-        Some(Texture { w: width, h: height, rgba, linear: s[1] & 3 == 2, wrap: [s[0] & 7, (s[0] >> 3) & 7] })
+        let t = Texture { w: width, h: height, rgba, linear: s[1] & 3 == 2, wrap: [s[0] & 7, (s[0] >> 3) & 7] };
+        if self.tex_store.len() >= 256 {
+            self.tex_store.clear();
+        }
+        self.tex_store.insert(key, (hash, t.clone()));
+        Some(t)
     }
 }
 
@@ -621,6 +655,7 @@ impl Renderer {
             }
         };
 
+        let mut textures = std::mem::take(&mut self.textures);
         let mut io = DrawIo {
             ctx,
             inst,
@@ -629,6 +664,7 @@ impl Renderer {
             cb_cache: HashMap::new(),
             stage: 0,
             tex_cache: HashMap::new(),
+            tex_store: &mut textures,
             vin: [0.0; ATTRS],
             vout: [0.0; ATTRS],
             tri: [[0.0; ATTRS]; 3],
@@ -840,6 +876,8 @@ impl Renderer {
             let pa = super::gpu::gmmu_translate(io.ctx, inst, rt.va);
             crate::info!("GPU: drew {} triangles into {:#x} (PA {:#x?}; {} pixels shaded so far)", tris.len(), rt.va, pa, self.pixels);
         }
+        drop(io);
+        self.textures = textures;
     }
 }
 
