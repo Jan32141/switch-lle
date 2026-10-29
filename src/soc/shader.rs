@@ -24,6 +24,10 @@ pub trait Io {
     /// Sample texture `handle` (constant-buffer offset of its handle) at
     /// (u, v), returning RGBA.
     fn sample(&mut self, handle: u32, u: f32, v: f32) -> [f32; 4];
+    /// Global memory read (LDG) at GPU virtual address `addr`.
+    fn global(&mut self, _addr: u64, out: &mut [u8]) {
+        out.fill(0);
+    }
 }
 
 pub struct Thread {
@@ -188,7 +192,7 @@ macro_rules! ops {
         }
     };
 }
-ops!(ALD, AST, BAR, BFE_cbuf, BFE_imm, BFE_reg, BRA, BRK, BRX, DEPBAR, EXIT, F2F_cbuf, F2F_imm, F2F_reg, F2I_cbuf, F2I_imm, F2I_reg, FADD32I, FADD_cbuf, FADD_imm, FADD_reg, FFMA32I, FFMA_cr, FFMA_imm, FFMA_rc, FFMA_reg, FMNMX_cbuf, FMNMX_imm, FMNMX_reg, FMUL32I, FMUL_cbuf, FMUL_imm, FMUL_reg, FSETP_cbuf, FSETP_imm, FSETP_reg, FSET_cbuf, FSET_imm, FSET_reg, I2F_cbuf, I2F_imm, I2F_reg, IADD32I, IADD3_cbuf, IADD3_imm, IADD3_reg, IADD_cbuf, IADD_imm, IADD_reg, ICMP_cr, ICMP_imm, ICMP_rc, ICMP_reg, IMNMX_cbuf, IMNMX_imm, IMNMX_reg, IPA, ISCADD_cbuf, ISCADD_imm, ISCADD_reg, ISETP_cbuf, ISETP_imm, ISETP_reg, ISET_cbuf, ISET_imm, ISET_reg, KIL, LDC, LOP32I, LOP_cbuf, LOP_imm, LOP_reg, MEMBAR, MOV32I, MOV_cbuf, MOV_imm, MOV_reg, MUFU, NOP, PBK, R2P_cbuf, R2P_imm, R2P_reg, RRO_cbuf, RRO_reg, SEL_cbuf, SEL_imm, SEL_reg, SHL_cbuf, SHL_imm, SHL_reg, SHR_cbuf, SHR_imm, SHR_reg, SSY, SYNC, TEX, TEXS);
+ops!(LDG, ALD, AST, BAR, BFE_cbuf, BFE_imm, BFE_reg, BRA, BRK, BRX, DEPBAR, EXIT, F2F_cbuf, F2F_imm, F2F_reg, F2I_cbuf, F2I_imm, F2I_reg, FADD32I, FADD_cbuf, FADD_imm, FADD_reg, FFMA32I, FFMA_cr, FFMA_imm, FFMA_rc, FFMA_reg, FMNMX_cbuf, FMNMX_imm, FMNMX_reg, FMUL32I, FMUL_cbuf, FMUL_imm, FMUL_reg, FSETP_cbuf, FSETP_imm, FSETP_reg, FSET_cbuf, FSET_imm, FSET_reg, I2F_cbuf, I2F_imm, I2F_reg, IADD32I, IADD3_cbuf, IADD3_imm, IADD3_reg, IADD_cbuf, IADD_imm, IADD_reg, ICMP_cr, ICMP_imm, ICMP_rc, ICMP_reg, IMNMX_cbuf, IMNMX_imm, IMNMX_reg, IPA, ISCADD_cbuf, ISCADD_imm, ISCADD_reg, ISETP_cbuf, ISETP_imm, ISETP_reg, ISET_cbuf, ISET_imm, ISET_reg, KIL, LDC, LOP32I, LOP_cbuf, LOP_imm, LOP_reg, MEMBAR, MOV32I, MOV_cbuf, MOV_imm, MOV_reg, MUFU, NOP, PBK, R2P_cbuf, R2P_imm, R2P_reg, RRO_cbuf, RRO_reg, SEL_cbuf, SEL_imm, SEL_reg, SHL_cbuf, SHL_imm, SHL_reg, SHR_cbuf, SHR_imm, SHR_reg, SSY, SYNC, TEX, TEXS);
 
 /// A program decoded once: its code words (instructions after the program
 /// header, with control words) and each word's opcode name.
@@ -645,6 +649,42 @@ pub fn run<I: Io + ?Sized>(t: &mut Thread, prog: &Program, io: &mut I) -> bool {
                     if bit(i, 48) && cnt < 32 && raw >> (cnt - 1) & 1 != 0 { raw | (u32::MAX << cnt) } else { raw }
                 };
                 t.set(d, v);
+            }
+            Op::LDG => {
+                // Address: Ra (Ra:Ra+1 with .E) + signed 24-bit offset.
+                let ra = bits(i, 8, 8);
+                let base = if ra as usize == RZ {
+                    0
+                } else if bit(i, 45) {
+                    t.x(ra) as u64 | (t.x(ra + 1) as u64) << 32
+                } else {
+                    t.x(ra) as u64
+                };
+                let off = if ra as usize == RZ { bits(i, 20, 24) } else { ((bits(i, 20, 24) << 40) as i64 >> 40) as u64 };
+                let addr = base.wrapping_add(off);
+                let size = bits(i, 48, 3);
+                let n = match size {
+                    0 | 1 => 1,
+                    2 | 3 => 2,
+                    4 => 4,
+                    5 => 8,
+                    _ => 16,
+                };
+                let mut buf = [0u8; 16];
+                io.global(addr, &mut buf[..n]);
+                let w = |k: usize| u32::from_le_bytes(buf[4 * k..4 * k + 4].try_into().unwrap());
+                match size {
+                    0 => t.set(d, buf[0] as u32),
+                    1 => t.set(d, buf[0] as i8 as i32 as u32),
+                    2 => t.set(d, u16::from_le_bytes([buf[0], buf[1]]) as u32),
+                    3 => t.set(d, i16::from_le_bytes([buf[0], buf[1]]) as i32 as u32),
+                    4 => t.set(d, w(0)),
+                    _ => {
+                        for k in 0..n / 4 {
+                            t.set(d + k as u64, w(k));
+                        }
+                    }
+                }
             }
             Op::FSET_reg | Op::FSET_cbuf | Op::FSET_imm => {
                 let b = match op {

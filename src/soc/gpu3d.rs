@@ -485,6 +485,10 @@ impl Io for DrawIo<'_, '_> {
         self.cbuf_words(slot).get(offset as usize / 4).copied().unwrap_or(0)
     }
 
+    fn global(&mut self, addr: u64, out: &mut [u8]) {
+        gpu_read(self.ctx, self.inst, addr, out);
+    }
+
     fn sample(&mut self, handle: u32, u: f32, v: f32) -> [f32; 4] {
         match self.texture(handle) {
             Some(t) => t.sample(u, v),
@@ -790,6 +794,10 @@ impl Renderer {
                     io.vin[0x80 / 4 + 4 * a + c] = v[c];
                 }
             }
+            // System values: instance ID (0x2f8) and vertex ID (0x2fc), as
+            // integers.
+            io.vin[0x2f8 / 4] = f32::from_bits(0);
+            io.vin[0x2fc / 4] = f32::from_bits(idx);
             io.vout = [0.0; ATTRS];
             io.vout[0x7c / 4] = 1.0;
             io.stage = 0;
@@ -977,6 +985,15 @@ impl Renderer {
                 self.draws, rt.va, rt.format, tris.len(), blend_on, b, ps.code.len(),
                 env.textures.iter().map(|(h, t)| (*h, t.as_ref().map(|t| (t.va, t.w, t.h)))).collect::<Vec<_>>()
             );
+            static VS_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !VS_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                for (k, (i, n)) in vs.insns().enumerate() {
+                    if k % 4 != 0 {
+                        crate::info!("texdbg: vs {:3} {:016x} {}", k, i, n.unwrap_or("?"));
+                    }
+                }
+                crate::info!("texdbg: indices {:?} vb_first {} attribs {:x?}", &indices[..indices.len().min(8)], regs[VB_FIRST], (0..8).map(|a| regs[VERTEX_ATTRIB + a]).collect::<Vec<_>>());
+            }
             for (k, o) in outs.iter().enumerate().take(4) {
                 crate::info!("texdbg:  v{} pos {:?} attrs {:?}", k, &o[0x70 / 4..0x80 / 4], &o[0x80 / 4..0x80 / 4 + 12]);
             }
