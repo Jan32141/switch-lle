@@ -478,7 +478,11 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
             }
             if last_present.elapsed() >= std::time::Duration::from_millis(33) {
                 last_present = std::time::Instant::now();
-                let frame = match screen_rgb(m, false) {
+                // Until Horizon's compositor reaches the display, show the
+                // GPU's last drawn frame when there is one.
+                let b = &mut m.bus;
+                let drawn = b.dev.gpu_draw_target(&mut b.mem, &b.clock, &mut b.sig);
+                let frame = match drawn.or_else(|| screen_rgb(m, false)) {
                     Some((1280, 720, rgb)) => rgb,
                     _ => vec![0u8; 1280 * 720 * 3], // no picture yet (or not landscape)
                 };

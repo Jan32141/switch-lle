@@ -198,6 +198,8 @@ pub struct Engines {
     regs: HashMap<(u32, u32), Vec<u32>>,
     /// The render target last drawn to, with its channel's instance block.
     pub last_rt: Option<(RenderTarget, u64)>,
+    /// The render target last drawn to (not merely cleared).
+    pub last_draw_rt: Option<(RenderTarget, u64)>,
     /// Last fill per surface address (pattern), to skip repeated clears.
     filled: HashMap<u64, Vec<u8>>,
     /// Per channel: macro code, macro entry points, upload cursors.
@@ -302,6 +304,7 @@ impl Engines {
                 let rt = RenderTarget { va: (r[0] as u64 & 0xff) << 32 | r[1] as u64, width: r[2], height: r[3], format: r[4], tile_mode: r[5] };
                 if rt.va != 0 && rt.width != 0 {
                     self.last_rt = Some((rt, inst));
+                    self.last_draw_rt = Some((rt, inst));
                 }
                 self.actions.push(Action::Draw { regs, cbufs });
             }

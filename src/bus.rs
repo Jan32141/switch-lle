@@ -195,6 +195,13 @@ impl Devices {
         self.gpu.render_target_rgb(&mut ctx)
     }
 
+    /// The GPU render target last drawn to, as RGB.
+    pub fn gpu_draw_target(&mut self, mem: &mut crate::soc::PhysMem, clock: &crate::soc::Clock, sig: &mut crate::soc::Signals) -> Option<(u32, u32, Vec<u8>)> {
+        let iommu = self.mc.smmu_client_pd(mc::MC_SMMU_GPU_ASID);
+        let mut ctx = Ctx { mem, clock, sig, cpu: crate::soc::REQ_DMA, iommu };
+        self.gpu.draw_target_rgb(&mut ctx)
+    }
+
     /// Drive the interrupt controller line of SD/eMMC controller `i`.
     pub fn update_sdmmc_irq(&mut self, i: usize) {
         let level = self.sdmmc[i].interrupt_line();

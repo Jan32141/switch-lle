@@ -243,6 +243,16 @@ impl Gpu {
     /// The last render target, de-tiled to RGB (width, height, pixels).
     pub fn render_target_rgb(&self, ctx: &mut Ctx) -> Option<(u32, u32, Vec<u8>)> {
         let (rt, inst) = self.engines.last_rt?;
+        Self::target_rgb(ctx, rt, inst)
+    }
+
+    /// The render target last drawn to, de-tiled to RGB.
+    pub fn draw_target_rgb(&self, ctx: &mut Ctx) -> Option<(u32, u32, Vec<u8>)> {
+        let (rt, inst) = self.engines.last_draw_rt?;
+        Self::target_rgb(ctx, rt, inst)
+    }
+
+    fn target_rgb(ctx: &mut Ctx, rt: super::maxwell3d::RenderTarget, inst: u64) -> Option<(u32, u32, Vec<u8>)> {
         let mut raw = vec![0u8; rt.size() as usize];
         gpu_read(ctx, inst, rt.va, &mut raw);
         let (w, h, bpp) = (rt.pixels_wide(), rt.height, rt.bytes_per_pixel() as usize);
