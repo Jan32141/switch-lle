@@ -108,7 +108,7 @@ impl Thread {
     }
 }
 
-fn cbuf(io: &mut dyn Io, i: u64) -> u32 {
+fn cbuf<I: Io + ?Sized>(io: &mut I, i: u64) -> u32 {
     io.cbuf(bits(i, 34, 5) as u32, bits(i, 20, 14) as u32 * 4)
 }
 
@@ -215,13 +215,36 @@ impl Program {
     }
 }
 
+/// A branch-target stack (SSY/PBK) without heap allocation.
+#[derive(Default)]
+struct Stack {
+    v: [usize; 16],
+    n: usize,
+}
+
+impl Stack {
+    #[inline]
+    fn push(&mut self, t: usize) {
+        if self.n < self.v.len() {
+            self.v[self.n] = t;
+            self.n += 1;
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<usize> {
+        self.n = self.n.checked_sub(1)?;
+        Some(self.v[self.n])
+    }
+}
+
 /// Run `prog` until EXIT. Returns false if the step limit was hit.
-pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
+pub fn run<I: Io + ?Sized>(t: &mut Thread, prog: &Program, io: &mut I) -> bool {
     let code = &prog.code[..];
     let mut pc = 0usize; // index into code (64-bit words)
     // Branch targets saved by SSY / PBK.
-    let mut ssy = Vec::new();
-    let mut pbk = Vec::new();
+    let mut ssy = Stack::default();
+    let mut pbk = Stack::default();
     for _ in 0..100_000 {
         if pc % 4 == 0 {
             pc += 1; // scheduling word

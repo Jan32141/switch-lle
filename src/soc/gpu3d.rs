@@ -52,6 +52,9 @@ pub struct Renderer {
     memo: HashMap<u64, Vec<u8>>,
     /// Draws answered from `memo`.
     pub memo_hits: u64,
+    /// SL_SHADE_PROFILE: per pixel program (draws, pixels, ns, ops).
+    shade_profile: HashMap<u64, (u64, u64, u64, String)>,
+    shaded_draws: u64,
     /// Host copies of render targets by address (see `draw_inner`).
     surfaces: HashMap<u64, Vec<u8>>,
     /// Decoded shader programs by address, with a hash of their code.
@@ -946,6 +949,8 @@ impl Renderer {
             }
         }
 
+        let shade_start = std::time::Instant::now();
+        let pixels_before = self.pixels;
         let threads = render_threads();
         for tri in &tris {
             let (Some(&i0), Some(&i1), Some(&i2)) = (tri.first(), tri.get(1), tri.get(2)) else { continue };
@@ -1036,6 +1041,26 @@ impl Renderer {
             for (o, bytes) in results.into_iter().flatten() {
                 surf[o..o + 4].copy_from_slice(&bytes);
                 self.pixels += 1;
+            }
+        }
+        if std::env::var_os("SL_SHADE_PROFILE").is_some() {
+            let key = ps.code.as_ptr() as u64;
+            let e = self.shade_profile.entry(key).or_insert((0, 0, 0, String::new()));
+            e.0 += 1;
+            e.1 += self.pixels - pixels_before;
+            e.2 += shade_start.elapsed().as_nanos() as u64;
+            if e.3.is_empty() {
+                let mut ops: Vec<&str> = ps.insns().map(|(_, n)| n.unwrap_or("?")).collect();
+                ops.retain(|n| *n != "NOP");
+                e.3 = format!("{} insns: {}", ops.len(), ops.join(" "));
+            }
+            self.shaded_draws += 1;
+            if self.shaded_draws % 500 == 0 {
+                let mut v: Vec<_> = self.shade_profile.values().collect();
+                v.sort_by(|a, b| b.2.cmp(&a.2));
+                for (d, px, ns, ops) in v.iter().take(6) {
+                    crate::info!("shade: {:.0} ms, {} draws, {:.2}M px, {:.0} ns/px; {}", *ns as f64 / 1e6, d, *px as f64 / 1e6, *ns as f64 / (*px).max(1) as f64, ops);
+                }
             }
         }
         let mut result = Vec::with_capacity(spans.iter().map(|s| s.1).sum());
