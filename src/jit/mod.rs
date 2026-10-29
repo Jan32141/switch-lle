@@ -413,13 +413,14 @@ mod imp {
                             t.asid = asid;
                         }
                         let htlb: *mut HostTlb = &mut **t;
-                        // Near debugging hooks every block returns here.
-                        let budget = if hooks.is_empty() { CHAIN_BUDGET.min(n - done) } else { 0 };
+                        let budget = CHAIN_BUDGET.min(n - done);
                         let mut ctx = A64Ctx { core, bus, htlb, epoch: self.epoch, budget, last_cell: std::ptr::null_mut() };
                         // SAFETY: ctx points at live, exclusively borrowed state.
                         let k = (unsafe { f(&mut ctx) }) as u64;
                         let cell = ctx.last_cell;
-                        if !cell.is_null() && hooks.is_empty() {
+                        // Blocks near debugging hooks are only entered from here.
+                        let near_hook = hooks.iter().any(|&t| t.wrapping_sub(core.pc) < window);
+                        if !cell.is_null() && !near_hook {
                             // Link the exit to the block at the new pc.
                             if let Some(next) = self.lookup(core, bus) {
                                 // SAFETY: cells live as long as the JIT; the

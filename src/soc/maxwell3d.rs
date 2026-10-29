@@ -18,6 +18,15 @@ const RT: usize = 0x200;
 const RT_STRIDE: usize = 0x10;
 const CLEAR_COLOR: usize = 0x360;
 const CLEAR_BUFFERS: usize = 0x674;
+/// Draw state (non-indexed vertex range, index buffer range) and the
+/// method that starts a draw.
+const VB_FIRST: usize = 0x35d;
+const VB_COUNT: usize = 0x35e;
+const IB_FORMAT: usize = 0x5f6;
+const IB_FIRST: usize = 0x5f7;
+const IB_COUNT: usize = 0x5f8;
+const VERTEX_BEGIN: usize = 0x586;
+const VERTEX_END: usize = 0x585;
 /// Macro (MME) upload and binding.
 const MACRO_UPLOAD_ADDRESS: usize = 0x45;
 const MACRO_UPLOAD_DATA: usize = 0x46;
@@ -167,6 +176,8 @@ fn f16_to_f32(h: u16) -> f32 {
 pub enum Action {
     /// Fill `size` bytes at GPU VA `va` with `pattern` repeated.
     Fill { va: u64, size: u64, pattern: Vec<u8> },
+    /// Run a draw with this snapshot of the 3D registers.
+    Draw { regs: Vec<u32> },
 }
 
 /// Engine state of all channels' subchannels.
@@ -271,6 +282,21 @@ impl Engines {
                 mme.bind += 1;
             }
             CLEAR_BUFFERS => self.clear(ch, inst, sub, v),
+            VERTEX_END => {
+                let regs = self.regs[&(ch, sub)].clone();
+                self.actions.push(Action::Draw { regs });
+            }
+            VERTEX_BEGIN => {
+                static DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let k = DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if k < 40 || k.is_power_of_two() {
+                    let r = &self.regs[&(ch, sub)];
+                    crate::info!(
+                        "GPU: draw #{} ch {} topology {:#x} vertices {}+{} indices {}+{} (fmt {:#x})",
+                        k, ch, v, r[VB_FIRST], r[VB_COUNT], r[IB_FIRST], r[IB_COUNT], r[IB_FORMAT]
+                    );
+                }
+            }
             _ => {}
         }
     }

@@ -222,6 +222,7 @@ impl Gpu {
         for a in std::mem::take(&mut self.engines.actions) {
             match a {
                 super::maxwell3d::Action::Fill { va, size, pattern } => gpu_fill(ctx, inst, va, size, &pattern),
+                super::maxwell3d::Action::Draw { regs } => self.renderer.draw(ctx, inst, &regs),
             }
         }
     }
@@ -303,6 +304,7 @@ pub struct Gpu {
     methods_seen: HashSet<(u32, u32, u32)>,
     /// Engines bound to the channels' subchannels (Maxwell 3D, ...).
     pub engines: super::maxwell3d::Engines,
+    pub renderer: super::gpu3d::Renderer,
 }
 
 impl Gpu {
@@ -318,6 +320,7 @@ impl Gpu {
             chan_state: Default::default(),
             methods_seen: HashSet::new(),
             engines: Default::default(),
+            renderer: Default::default(),
         }
     }
 
