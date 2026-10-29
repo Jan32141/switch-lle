@@ -875,6 +875,24 @@ impl Core {
         let eb = if sz { 8 } else { 4 };
         let to = |v: u64| if sz { f64::from_bits(v) } else { f32::from_bits(v as u32) as f64 };
         let from = |f: f64| if sz { f.to_bits() } else { (f as f32).to_bits() as u64 };
+        // Pairwise: FADDP, FMAXNMP/FMINNMP, FMAXP/FMINP. Element i of the
+        // result combines elements 2i, 2i+1 of the concatenation Vm:Vn.
+        let pairwise: Option<fn(f64, f64) -> f64> = match (u, a_bit, opcode) {
+            (true, false, 0b11010) => Some(|a, b| a + b),
+            (true, false, 0b11000) | (true, false, 0b11110) => Some(f64::max),
+            (true, true, 0b11000) | (true, true, 0b11110) => Some(f64::min),
+            _ => None,
+        };
+        if let Some(op) = pairwise {
+            let n = (if q { 16 } else { 8 }) / eb;
+            let src: Vec<u64> = (0..n).map(|e| self.velem(rn, e, eb)).chain((0..n).map(|e| self.velem(rm, e, eb))).collect();
+            let out: Vec<u64> = (0..n).map(|e| from(op(to(src[2 * e]), to(src[2 * e + 1])))).collect();
+            for (e, v) in out.into_iter().enumerate() {
+                self.set_velem(rd, e, eb, v);
+            }
+            self.vfinish(rd, q);
+            return Ok(());
+        }
         let op: Box<dyn Fn(f64, f64, f64) -> f64> = match (u, a_bit, opcode) {
             (false, false, 0b11010) => Box::new(|a, b, _| a + b),
             (false, true, 0b11010) => Box::new(|a, b, _| a - b),

@@ -905,3 +905,35 @@ fn jit_integer_extras_match_interpreter() {
         assert_eq!(results[0][k], results[1][k], "x{} differs between interpreter and JIT", k);
     }
 }
+
+#[test]
+fn simd_fp_pairwise() {
+    need_toolchain!();
+    let m = run(&format!(
+        "
+    _start:
+        mov x0, #(3 << 20)
+        msr cpacr_el1, x0
+        ldr x0, ={DATA:#x}
+        ldr x1, =0x4000000040a00000 // [5.0, 2.0]
+        ldr x2, =0x4080000040400000 // [3.0, 4.0]
+        mov v1.d[0], x1
+        mov v1.d[1], x2
+        ldr x1, =0x3f8000003f000000 // [0.5, 1.0]
+        ldr x2, =0x41200000c0000000 // [-2.0, 10.0]
+        mov v2.d[0], x1
+        mov v2.d[1], x2
+        faddp v3.4s, v1.4s, v2.4s
+        faddp v4.2s, v1.2s, v2.2s
+        fmaxp v5.4s, v1.4s, v2.4s
+        fminp v6.4s, v1.4s, v2.4s
+        hlt #0
+    "
+    ));
+    let f = |r: usize, e: usize| f32::from_bits((m.cores[0].vreg[r] >> (32 * e)) as u32);
+    assert_eq!([f(3, 0), f(3, 1), f(3, 2), f(3, 3)], [7.0, 7.0, 1.5, 8.0]);
+    assert_eq!([f(4, 0), f(4, 1)], [7.0, 1.5]);
+    assert_eq!(m.cores[0].vreg[4] >> 64, 0);
+    assert_eq!([f(5, 0), f(5, 1), f(5, 2), f(5, 3)], [5.0, 4.0, 1.0, 10.0]);
+    assert_eq!([f(6, 0), f(6, 1), f(6, 2), f(6, 3)], [2.0, 3.0, 0.5, -2.0]);
+}
