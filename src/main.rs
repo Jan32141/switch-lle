@@ -506,6 +506,15 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                     "no framebuffer yet".into()
                 }
             );
+            // The frame --window would show (same code path), for checking.
+            {
+                let b = &mut m.bus;
+                let drawn = b.dev.gpu_draw_target(&mut b.mem, &b.clock, &mut b.sig);
+                if let Some((w, h, rgb)) = drawn.or_else(|| screen_rgb(m, false)) {
+                    let path = format!("{}-win-{:04}.png", stem.display(), n);
+                    let _ = std::fs::write(&path, switch_lle::png::encode_rgb(w, h, &rgb));
+                }
+            }
             if let Some(rt) = &o.rt_dump {
                 let b = &mut m.bus;
                 if let Some((w, h, rgb)) = b.dev.gpu_render_target(&mut b.mem, &b.clock, &mut b.sig) {
