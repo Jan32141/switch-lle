@@ -505,6 +505,99 @@ pub fn run(t: &mut Thread, code: &[u64], io: &mut dyn Io) -> bool {
                 };
                 t.setf(d, if bit(i, 50) { sat(v) } else { v });
             }
+            "BRX" => {
+                // Indirect: next instruction + Ra + offset (bytes).
+                let off = ((bits(i, 20, 24) as u32) << 8) as i32 >> 8;
+                let tgt = (here as i64 + 1) * 8 + off as i64 + t.reg8(i) as i32 as i64;
+                pc = (tgt / 8) as usize;
+            }
+            "ISCADD_reg" | "ISCADD_cbuf" | "ISCADD_imm" => {
+                let b = match name {
+                    "ISCADD_reg" => t.reg20(i),
+                    "ISCADD_cbuf" => cbuf(io, i),
+                    _ => imm20(i),
+                };
+                let a = t.reg8(i);
+                let a = if bit(i, 49) { a.wrapping_neg() } else { a };
+                let b = if bit(i, 48) { b.wrapping_neg() } else { b };
+                t.set(d, (a << bits(i, 39, 5)).wrapping_add(b));
+            }
+            "LDC" => {
+                let off = (bits(i, 20, 16) as u16 as i16) as i32;
+                let addr = t.reg8(i).wrapping_add(off as u32);
+                let (slot, offset) = match bits(i, 44, 2) {
+                    2 => (bits(i, 36, 5) as u32 + (addr >> 16), addr & 0xffff),
+                    _ => (bits(i, 36, 5) as u32, addr),
+                };
+                let word = io.cbuf(slot, offset & !3);
+                let sh = (offset & 3) * 8;
+                match bits(i, 48, 3) {
+                    0 => t.set(d, (word >> sh) & 0xff),
+                    1 => t.set(d, ((word >> sh) as u8 as i8) as i32 as u32),
+                    2 => t.set(d, (word >> sh) & 0xffff),
+                    3 => t.set(d, ((word >> sh) as u16 as i16) as i32 as u32),
+                    5 => {
+                        t.set(d, word);
+                        let hi = io.cbuf(slot, (offset & !3) + 4);
+                        t.set(d + 1, hi);
+                    }
+                    _ => t.set(d, word),
+                }
+            }
+            "R2P_imm" | "R2P_reg" | "R2P_cbuf" => {
+                let mask = match name {
+                    "R2P_reg" => t.reg20(i),
+                    "R2P_cbuf" => cbuf(io, i),
+                    _ => imm20(i),
+                };
+                let src = t.reg8(i);
+                let base = bits(i, 41, 2) * 8;
+                if !bit(i, 40) {
+                    for k in 0..7 {
+                        if mask >> k & 1 != 0 {
+                            t.set_pred(k, src >> (base + k) & 1 != 0);
+                        }
+                    }
+                }
+            }
+            "BFE_reg" | "BFE_cbuf" | "BFE_imm" => {
+                let b = match name {
+                    "BFE_reg" => t.reg20(i),
+                    "BFE_cbuf" => cbuf(io, i),
+                    _ => imm20(i),
+                };
+                let mut a = t.reg8(i);
+                if bit(i, 40) {
+                    a = a.reverse_bits();
+                }
+                let (off, cnt) = (b & 0xff, (b >> 8) & 0xff);
+                let v = if cnt == 0 || off >= 32 {
+                    0
+                } else {
+                    let cnt = cnt.min(32 - off);
+                    let raw = (a >> off) & if cnt >= 32 { u32::MAX } else { (1 << cnt) - 1 };
+                    if bit(i, 48) && cnt < 32 && raw >> (cnt - 1) & 1 != 0 { raw | (u32::MAX << cnt) } else { raw }
+                };
+                t.set(d, v);
+            }
+            "IMNMX_reg" | "IMNMX_cbuf" | "IMNMX_imm" => {
+                let b = match name {
+                    "IMNMX_reg" => t.reg20(i),
+                    "IMNMX_cbuf" => cbuf(io, i),
+                    _ => imm20(i),
+                };
+                let a = t.reg8(i);
+                let min = t.pred(bits(i, 39, 3), bit(i, 42));
+                let v = if bit(i, 48) {
+                    let (a, b) = (a as i32, b as i32);
+                    (if min { a.min(b) } else { a.max(b) }) as u32
+                } else if min {
+                    a.min(b)
+                } else {
+                    a.max(b)
+                };
+                t.set(d, v);
+            }
             _ => missing(name, i),
         }
     }
