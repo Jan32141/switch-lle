@@ -546,8 +546,28 @@ pub fn run<I: Io + ?Sized>(t: &mut Thread, prog: &Program, io: &mut I) -> bool {
                     Op::I2F_cbuf => cbuf(io, i),
                     _ => imm20(i),
                 };
+                // Source: a byte (selector 0-3) or halfword (0 or 2) of the
+                // register, or all of it; then abs/neg (Eden's I2F).
                 let signed = bit(i, 13);
-                t.setf(d, if signed { b as i32 as f32 } else { b as f32 });
+                let sel = bits(i, 41, 2) as u32 * 8;
+                let width = match bits(i, 10, 2) {
+                    0 => 8,
+                    1 => 16,
+                    _ => 32,
+                };
+                let raw = if width == 32 { b } else { (b >> sel) & ((1u32 << width) - 1) };
+                let mut v = if signed {
+                    (((raw as i64) << (64 - width)) >> (64 - width)) as f64
+                } else {
+                    raw as f64
+                };
+                if bit(i, 49) {
+                    v = v.abs();
+                }
+                if bit(i, 45) {
+                    v = -v;
+                }
+                t.setf(d, v as f32);
             }
             Op::F2I_reg | Op::F2I_cbuf | Op::F2I_imm => {
                 let b = match op {
