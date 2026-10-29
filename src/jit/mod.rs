@@ -294,7 +294,7 @@ mod imp {
         /// Run up to about `n` instructions (blocks run to their end), with
         /// the same contract as `Core::run`.
         pub fn run(&mut self, core: &mut Core, bus: &mut Bus, n: u64) -> u64 {
-            if core.trace || core.trace_el0.is_some() || !core.breakpoints.is_empty() || !core.watch.is_empty() || !core.dumps.is_empty() || core.trace_el0_at.is_some() {
+            if core.trace || core.trace_el0.is_some() || !core.breakpoints.is_empty() || !core.watch.is_empty() || core.trace_el0_at.is_some() {
                 return core.run(bus, n);
             }
             let mut done = 0;
@@ -325,7 +325,7 @@ mod imp {
                 // Near a tracepoint, step in the interpreter so it fires
                 // (a block starting here could run across it).
                 let window = (a64::MAX_BLOCK * 4) as u64;
-                if core.tracepoints.iter().chain(crate::cpu::a64::alloc_hack::pcs()).chain(crate::cpu::a64::alloc_hack::skip_pcs()).chain(crate::cpu::a64::alloc_hack::ret_pcs()).any(|&t| t.wrapping_sub(core.pc) < window) {
+                if core.tracepoints.iter().chain(core.dumps.iter().map(|d| &d.0)).chain(crate::cpu::a64::alloc_hack::pcs()).chain(crate::cpu::a64::alloc_hack::skip_pcs()).chain(crate::cpu::a64::alloc_hack::ret_pcs()).any(|&t| t.wrapping_sub(core.pc) < window) {
                     done += core.run(bus, 1);
                     continue;
                 }
