@@ -12,6 +12,11 @@ use super::{Ctx, Mmio, RegFile};
 /// Every condition (register write safe, frame done, ...) has been met by
 /// the time the write lands, so the increment is immediate.
 const CMD_GENERAL_INCR_SYNCPT: u32 = 0x000;
+/// DC_CMD_WIN_A/B/C_INCR_SYNCPT: [15:8] condition, [7:0] syncpoint, for a
+/// window's update. The driver hands these out as flip-completion fences:
+/// any condition but 0 (immediate) is met once the update has been latched,
+/// i.e. at the next vertical blank.
+const CMD_WIN_INCR_SYNCPT: [u32; 3] = [0x008 * 4, 0x010 * 4, 0x018 * 4];
 /// DC_CMD_CONT_SYNCPT_VSYNC: [8] enable, [7:0] syncpoint incremented at
 /// every vertical blank.
 const CMD_CONT_SYNCPT_VSYNC: u32 = 0x028 * 4;
@@ -43,6 +48,8 @@ pub struct Display {
     win: [RegFile; NUM_WINDOWS],
     /// Syncpoint increments requested and not yet passed to host1x.
     pub syncpt_incrs: Vec<usize>,
+    /// Window update syncpoints that fire at the next vertical blank.
+    pending_incrs: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -56,13 +63,15 @@ pub struct FbInfo {
 
 impl Display {
     pub fn new() -> Display {
-        Display { regs: RegFile::default(), win: Default::default(), syncpt_incrs: Vec::new() }
+        Display { regs: RegFile::default(), win: Default::default(), syncpt_incrs: Vec::new(), pending_incrs: Vec::new() }
     }
 
     /// A frame has been scanned out: raise frame end and vertical blank.
     pub fn frame(&mut self) {
         let v = self.regs.get(CMD_INT_STATUS) | INT_FRAME_END | INT_VBLANK;
         self.regs.set(CMD_INT_STATUS, v);
+        // Window updates requested since the last frame are now latched.
+        self.syncpt_incrs.append(&mut self.pending_incrs);
     }
 
     /// The controller's interrupt output.
@@ -153,11 +162,21 @@ impl Mmio for Display {
                 crate::debug!("DC: window {} framebuffer at {:#x}", (b'A' + w as u8) as char, val);
             }
         } else {
+            if off < 0x30 * 4 && std::env::var_os("SL_HOST1X_LOG").is_some() {
+                crate::info!("display: reg {:#05x} <- {:#x}", off / 4, val);
+            }
             if off == CMD_GENERAL_INCR_SYNCPT || off == CMD_CONT_SYNCPT_VSYNC {
                 crate::debug!("display: {} <- {:#x}", if off == 0 { "GENERAL_INCR_SYNCPT" } else { "CONT_SYNCPT_VSYNC" }, val);
             }
             if off == CMD_GENERAL_INCR_SYNCPT {
                 self.syncpt_incrs.push((val & 0xff) as usize);
+            }
+            if CMD_WIN_INCR_SYNCPT.contains(&off) {
+                if (val >> 8) & 0xff == 0 {
+                    self.syncpt_incrs.push((val & 0xff) as usize);
+                } else {
+                    self.pending_incrs.push((val & 0xff) as usize);
+                }
             }
             if (0x37 * 4..=0x3b * 4).contains(&off) && off != CMD_INT_STATUS {
                 crate::debug!("DC: int reg {:#x} <- {:#x}", off / 4, val);

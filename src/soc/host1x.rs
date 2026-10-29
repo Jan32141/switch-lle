@@ -67,6 +67,15 @@ impl Host1x {
         self.value.get(id).copied().unwrap_or(0)
     }
 
+    /// Increment syncpoint `id` (from the CPU or a device); `source` names
+    /// the requester for SL_SYNCPT_TRACE.
+    pub fn incr_from(&mut self, id: usize, source: &str) {
+        if traced(id) {
+            crate::info!("host1x: syncpoint {:#x} {} -> {} (by {})", id, self.syncpt(id), self.syncpt(id).wrapping_add(1), source);
+        }
+        self.incr(id);
+    }
+
     /// Increment syncpoint `id` (from the CPU or a device).
     pub fn incr(&mut self, id: usize) {
         if id < NUM_SYNCPTS && self.value[id] < 4 {
@@ -95,8 +104,14 @@ impl Host1x {
     /// A register write (no device context needed).
     fn store(&mut self, off: u32, val: u32) {
         if let Some(i) = index(off, SYNCPT, NUM_SYNCPTS) {
+            if traced(i) {
+                crate::info!("host1x: syncpoint {:#x} set to {} (was {})", i, val, self.value[i]);
+            }
             self.value[i] = val;
         } else if let Some(i) = index(off, INT_THRESH, NUM_SYNCPTS) {
+            if traced(i) {
+                crate::info!("host1x: syncpoint {:#x} threshold {} (now {})", i, val, self.value[i]);
+            }
             crate::debug!("host1x: syncpoint {} threshold {} (now {})", i, val, self.value[i]);
             self.thresh[i] = val;
             // A threshold that is already reached does not fire by itself;
@@ -104,7 +119,7 @@ impl Host1x {
         } else if let Some(w) = index(off, CPU_INCR, WORDS) {
             for b in 0..32 {
                 if val & (1 << b) != 0 {
-                    self.incr(w * 32 + b);
+                    self.incr_from(w * 32 + b, "cpu");
                 }
             }
         } else if let Some(w) = index(off, INT_STATUS, WORDS) {
@@ -126,6 +141,14 @@ impl Mmio for Host1x {
     }
 
     fn write(&mut self, off: u32, val: u32, _ctx: &mut Ctx) {
+        // SL_HOST1X_LOG=1: log writes outside the syncpoint unit
+        // (channels, command DMA), the first few hundred.
+        if off < SYNC && std::env::var_os("SL_HOST1X_LOG").is_some() {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300 {
+                crate::info!("host1x: write {:#x} <- {:#x}", off, val);
+            }
+        }
         self.store(off, val);
     }
 
@@ -181,4 +204,30 @@ mod tests {
         h.store(INT_DISABLE + 4, 1 << 1);
         assert_eq!(h.peek(INT_ENABLE + 4), 0);
     }
+}
+
+/// SL_SYNCPT_TRACE=<id>[,<id>...] (hex with 0x or decimal) or `all`: log increments
+/// and threshold writes of these syncpoints.
+pub fn traced(id: usize) -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var("SL_SYNCPT_TRACE").is_ok_and(|v| v == "all")) {
+        return true;
+    }
+    static IDS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    let ids = IDS.get_or_init(|| {
+        std::env::var("SL_SYNCPT_TRACE")
+            .map(|v| {
+                v.split(',')
+                    .filter_map(|s| {
+                        let s = s.trim();
+                        match s.strip_prefix("0x") {
+                            Some(h) => usize::from_str_radix(h, 16).ok(),
+                            None => s.parse().ok(),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    ids.contains(&id)
 }

@@ -213,11 +213,11 @@ impl Devices {
     pub fn update_syncpts(&mut self) {
         for d in self.display.iter_mut() {
             for id in d.syncpt_incrs.drain(..) {
-                self.host1x.incr(id);
+                self.host1x.incr_from(id, "display GENERAL_INCR_SYNCPT");
             }
         }
         for id in self.gpu.syncpt_incrs.drain(..) {
-            self.host1x.incr(id as usize);
+            self.host1x.incr_from(id as usize, "gpu");
         }
         for (i, irq) in display::DC_IRQS.iter().enumerate() {
             self.gic.set_spi(*irq, self.display[i].interrupt_line());
@@ -232,7 +232,10 @@ impl Devices {
         for i in 0..self.display.len() {
             self.display[i].frame();
             if let Some(id) = self.display[i].vsync_syncpt() {
-                self.host1x.incr(id);
+                self.host1x.incr_from(id, "display vsync");
+            }
+            for id in std::mem::take(&mut self.display[i].syncpt_incrs) {
+                self.host1x.incr_from(id, "display window update");
             }
         }
         // Debug: extra syncpoints to increment at vblank (SL_VSYNC_EXTRA=5,..).
@@ -241,7 +244,7 @@ impl Devices {
             std::env::var("SL_VSYNC_EXTRA").map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect()).unwrap_or_default()
         });
         for &id in extra {
-            self.host1x.incr(id);
+            self.host1x.incr_from(id, "SL_VSYNC_EXTRA");
         }
         self.update_syncpts();
     }
