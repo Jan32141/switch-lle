@@ -1056,16 +1056,18 @@ impl Core {
                 (false, 0b01011) => sx(a, eb).unsigned_abs(),
                 (true, 0b01011) => (sx(a, eb) as u64).wrapping_neg(),
                 (false, 0b11101) if size >> 1 == 0 => {
-                    // SCVTF scalar
+                    // SCVTF scalar ([22] = double; the operand is a whole
+                    // 32/64-bit element, not `eb` bytes)
                     if size & 1 == 0 {
-                        ((sx(a, 4) as f32).to_bits()) as u64
+                        ((self.velem(rn, 0, 4) as u32 as i32 as f32).to_bits()) as u64
                     } else {
                         (self.velem(rn, 0, 8) as i64 as f64).to_bits()
                     }
                 }
                 (true, 0b11101) if size >> 1 == 0 => {
+                    // UCVTF scalar
                     if size & 1 == 0 {
-                        ((a as u32 as f32).to_bits()) as u64
+                        ((self.velem(rn, 0, 4) as u32 as f32).to_bits()) as u64
                     } else {
                         (self.velem(rn, 0, 8) as f64).to_bits()
                     }

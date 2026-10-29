@@ -17,8 +17,15 @@ pub const MAXWELL_3D: u32 = 0xb197;
 const RT: usize = 0x200;
 const RT_STRIDE: usize = 0x10;
 const CLEAR_COLOR: usize = 0x360;
-const RT_CONTROL: usize = 0x487;
 const CLEAR_BUFFERS: usize = 0x674;
+/// Macro (MME) upload and binding.
+const MACRO_UPLOAD_ADDRESS: usize = 0x45;
+const MACRO_UPLOAD_DATA: usize = 0x46;
+const MACRO_START_ADDR_BIND: usize = 0x47;
+const MACRO_START_ADDR: usize = 0x48;
+/// Methods from here on call macro (m - 0xe00) / 2: the even method starts
+/// a call with its first parameter, the odd one adds parameters.
+const MACRO_CALLS: usize = 0xe00;
 pub const NUM_REGS: usize = 0x1000;
 
 /// A render target as programmed in RT(i).
@@ -158,7 +165,6 @@ fn f16_to_f32(h: u16) -> f32 {
 
 /// What a method write asks the GPU model to do.
 pub enum Action {
-    None,
     /// Fill `size` bytes at GPU VA `va` with `pattern` repeated.
     Fill { va: u64, size: u64, pattern: Vec<u8> },
 }
@@ -174,33 +180,108 @@ pub struct Engines {
     pub last_rt: Option<(RenderTarget, u64)>,
     /// Last fill per surface address (pattern), to skip repeated clears.
     filled: HashMap<u64, Vec<u8>>,
+    /// Per channel: macro code, macro entry points, upload cursors.
+    mme: HashMap<u32, Mme>,
+    /// A macro call being collected: (channel, subchannel, macro, params).
+    pending_call: Option<(u32, u32, usize, Vec<u32>)>,
+    /// Work for the GPU model, drained after each method.
+    pub actions: Vec<Action>,
+}
+
+#[derive(Default)]
+struct Mme {
+    code: Vec<u32>,
+    entry: Vec<u32>,
+    upload: usize,
+    bind: usize,
 }
 
 impl Engines {
-    /// A method write (word offset `m`) to subchannel `sub` of `ch`.
-    pub fn method(&mut self, ch: u32, inst: u64, sub: u32, m: u32, v: u32) -> Action {
+    /// A method write (word offset `m`) to subchannel `sub` of `ch`; work
+    /// for the GPU model is queued in `actions`.
+    pub fn method(&mut self, ch: u32, inst: u64, sub: u32, m: u32, v: u32) {
+        let m = m as usize;
+        if m >= MACRO_CALLS && m < NUM_REGS && self.class_of(ch, sub) == MAXWELL_3D {
+            let idx = (m - MACRO_CALLS) / 2;
+            match &mut self.pending_call {
+                Some((c, s, i, params)) if m & 1 == 1 && *c == ch && *s == sub && *i == idx => params.push(v),
+                _ => {
+                    self.flush(ch, inst);
+                    self.pending_call = Some((ch, sub, idx, vec![v]));
+                }
+            }
+            return;
+        }
+        self.flush(ch, inst);
+        self.write(ch, inst, sub, m, v);
+    }
+
+    /// Run a collected macro call (at the next other method, or the end of
+    /// a pushbuffer).
+    pub fn flush(&mut self, ch: u32, inst: u64) {
+        let Some((c, sub, idx, params)) = self.pending_call.take() else { return };
+        let _ = ch;
+        self.run_macro(c, inst, sub, idx, &params);
+    }
+
+    fn write(&mut self, ch: u32, inst: u64, sub: u32, m: usize, v: u32) {
         if m == 0 {
             if self.class.insert((ch, sub), v) != Some(v) {
                 crate::debug!("GPU: channel {} subchannel {} bound to class {:#x}", ch, sub, v);
             }
-            return Action::None;
+            return;
         }
-        let m = m as usize;
         if m >= NUM_REGS {
-            return Action::None;
+            return;
         }
         let is_3d = self.class_of(ch, sub) == MAXWELL_3D;
+        // SL_GPU_TRACE=<lo>-<hi>: log 3D register writes in a word range.
+        static TRACE: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+        if let Some((lo, hi)) = *TRACE.get_or_init(|| {
+            let v = std::env::var("SL_GPU_TRACE").ok()?;
+            let (a, b) = v.split_once('-')?;
+            Some((usize::from_str_radix(a.trim_start_matches("0x"), 16).ok()?, usize::from_str_radix(b.trim_start_matches("0x"), 16).ok()?))
+        }) {
+            if (lo..=hi).contains(&m) {
+                crate::info!("GPU: ch {} sub {} reg {:#x} <- {:#x}", ch, sub, m, v);
+            }
+        }
         let regs = self.regs.entry((ch, sub)).or_insert_with(|| vec![0; NUM_REGS]);
         regs[m] = v;
-        if !is_3d || m != CLEAR_BUFFERS {
-            return Action::None;
+        if !is_3d {
+            return;
         }
+        match m {
+            MACRO_UPLOAD_ADDRESS => self.mme.entry(ch).or_default().upload = v as usize,
+            MACRO_UPLOAD_DATA => {
+                let mme = self.mme.entry(ch).or_default();
+                if mme.code.len() <= mme.upload {
+                    mme.code.resize(mme.upload + 1, 0);
+                }
+                mme.code[mme.upload] = v;
+                mme.upload += 1;
+            }
+            MACRO_START_ADDR_BIND => self.mme.entry(ch).or_default().bind = v as usize,
+            MACRO_START_ADDR => {
+                let mme = self.mme.entry(ch).or_default();
+                if mme.entry.len() <= mme.bind {
+                    mme.entry.resize(mme.bind + 1, 0);
+                }
+                mme.entry[mme.bind] = v;
+                mme.bind += 1;
+            }
+            CLEAR_BUFFERS => self.clear(ch, inst, sub, v),
+            _ => {}
+        }
+    }
+
+    fn clear(&mut self, ch: u32, inst: u64, sub: u32, v: u32) {
+        let Some(regs) = self.regs.get(&(ch, sub)) else { return };
         // CLEAR_BUFFERS: [0] Z, [1] S, [5:2] RGBA, [9:6] render target.
         if v & 0x3c == 0 {
-            return Action::None;
+            return;
         }
         let idx = ((v >> 6) & 0xf) as usize;
-        let _count = regs[RT_CONTROL] & 0xf;
         let r = &regs[RT + idx * RT_STRIDE..RT + idx * RT_STRIDE + 6];
         let rt = RenderTarget {
             va: (r[0] as u64 & 0xff) << 32 | r[1] as u64,
@@ -214,7 +295,7 @@ impl Engines {
             crate::debug!("GPU: channel {} CLEAR_BUFFERS {:#x} rt{} {:x?}", ch, v, idx, &regs[RT + idx * RT_STRIDE..RT + idx * RT_STRIDE + 8]);
         }
         if rt.va == 0 || rt.width == 0 || rt.height == 0 || rt.format == 0 {
-            return Action::None;
+            return;
         }
         let rgba = [0, 1, 2, 3].map(|i| f32::from_bits(regs[CLEAR_COLOR + i]));
         let pattern = pack_color(rt.format, rgba);
@@ -226,10 +307,129 @@ impl Engines {
         }
         self.last_rt = Some((rt, inst));
         if self.filled.get(&rt.va) == Some(&pattern) {
-            return Action::None;
+            return;
         }
         self.filled.insert(rt.va, pattern.clone());
-        Action::Fill { va: rt.va, size: rt.size(), pattern }
+        self.actions.push(Action::Fill { va: rt.va, size: rt.size(), pattern });
+    }
+
+    /// Execute macro `idx` (Maxwell MME): 8 registers (r0 = 0), r1 starts
+    /// with the first parameter; results can set a method address and send
+    /// values to it (as method writes on the same subchannel).
+    fn run_macro(&mut self, ch: u32, inst: u64, sub: u32, idx: usize, params: &[u32]) {
+        let Some(mme) = self.mme.get(&ch) else { return };
+        let Some(&start) = mme.entry.get(idx) else {
+            crate::warn!("GPU: macro {} called but not bound", idx);
+            return;
+        };
+        let code = mme.code.clone();
+        let mut r = [0u32; 8];
+        r[1] = params.first().copied().unwrap_or(0);
+        let mut next_param = 1usize;
+        let mut method_addr = 0u32; // [11:0] method, [17:12] increment
+        let mut carry = false;
+        let mut pc = start as usize;
+        let mut delayed: Option<usize> = None;
+        let mut exit_after_delay = false;
+        for _ in 0..1_000_000 {
+            let Some(&op) = code.get(pc) else { break };
+            let base = pc;
+            pc += 1;
+            if let Some(d) = delayed.take() {
+                pc = d;
+            }
+            let operation = op & 7;
+            let result_op = (op >> 4) & 7;
+            let is_exit = op & 0x80 != 0;
+            let dst = ((op >> 8) & 7) as usize;
+            let src_a = r[((op >> 11) & 7) as usize];
+            let src_b = r[((op >> 14) & 7) as usize];
+            let imm = ((op as i32) >> 14) as u32; // signed 18-bit
+            let bf_src = (op >> 17) & 0x1f;
+            let bf_size = (op >> 22) & 0x1f;
+            let bf_dst = (op >> 27) & 0x1f;
+            let mask = if bf_size >= 32 { u32::MAX } else { (1u32 << bf_size) - 1 };
+            let result = match operation {
+                0 => {
+                    let alu = (op >> 17) & 0x1f;
+                    let (res, c) = match alu {
+                        0 => { let w = src_a as u64 + src_b as u64; (w as u32, w >> 32 != 0) }
+                        1 => { let w = src_a as u64 + src_b as u64 + carry as u64; (w as u32, w >> 32 != 0) }
+                        2 => { let w = (src_a as u64).wrapping_sub(src_b as u64); (w as u32, w < 0x1_0000_0000) }
+                        3 => { let w = (src_a as u64).wrapping_sub(src_b as u64).wrapping_sub(!carry as u64); (w as u32, w < 0x1_0000_0000) }
+                        8 => (src_a ^ src_b, carry),
+                        9 => (src_a | src_b, carry),
+                        10 => (src_a & src_b, carry),
+                        11 => (src_a & !src_b, carry),
+                        12 => (!(src_a & src_b), carry),
+                        _ => (0, carry),
+                    };
+                    carry = c;
+                    Some(res)
+                }
+                1 => Some(src_a.wrapping_add(imm)),
+                2 => {
+                    let v = (src_b >> bf_src) & mask;
+                    Some((src_a & !(mask << bf_dst)) | (v << bf_dst))
+                }
+                3 => Some(((src_a >> (src_b & 0x1f)) & mask) << bf_dst),
+                4 => Some(((src_a >> bf_src) & mask) << (src_b & 0x1f)),
+                5 => {
+                    let reg = (src_a.wrapping_add(imm) as usize) & (NUM_REGS - 1);
+                    Some(self.regs.get(&(ch, sub)).map_or(0, |regs| regs[reg]))
+                }
+                7 => {
+                    // Branch: [4] on not-zero, [5] annul (no delay slot).
+                    let taken = if (op >> 4) & 1 == 0 { src_a == 0 } else { src_a != 0 };
+                    if taken {
+                        let target = (base as i64 + imm as i32 as i64) as usize;
+                        if (op >> 5) & 1 != 0 {
+                            pc = target;
+                        } else {
+                            delayed = Some(target);
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            };
+            if let Some(res) = result {
+                let mut fetch = || {
+                    let p = params.get(next_param).copied().unwrap_or(0);
+                    next_param += 1;
+                    p
+                };
+                let set = |r: &mut [u32; 8], v: u32| {
+                    if dst != 0 {
+                        r[dst] = v;
+                    }
+                };
+                let mut sends: Vec<u32> = Vec::new();
+                match result_op {
+                    0 => { let p = fetch(); set(&mut r, p); }
+                    1 => set(&mut r, res),
+                    2 => { set(&mut r, res); method_addr = res; }
+                    3 => { let p = fetch(); set(&mut r, p); sends.push(res); }
+                    4 => { set(&mut r, res); sends.push(res); }
+                    5 => { let p = fetch(); set(&mut r, p); method_addr = res; }
+                    6 => { set(&mut r, res); method_addr = res; let p = fetch(); sends.push(p); }
+                    _ => { set(&mut r, res); method_addr = res; sends.push((res >> 12) & 0x3f); }
+                }
+                for val in sends {
+                    let m = (method_addr & 0xfff) as usize;
+                    self.write(ch, inst, sub, m, val);
+                    let inc = (method_addr >> 12) & 0x3f;
+                    method_addr = (method_addr & !0xfff) | ((m as u32 + inc) & 0xfff);
+                }
+            }
+            if exit_after_delay {
+                return;
+            }
+            if is_exit {
+                // The exit has a delay slot.
+                exit_after_delay = true;
+            }
+        }
     }
 
     /// The class bound to a subchannel; without SET_OBJECT, NVN's fixed
@@ -278,15 +478,40 @@ mod tests {
         for (i, c) in [0.0f32, 0.5, 1.0, 1.0].iter().enumerate() {
             e.method(0, 0, 0, (CLEAR_COLOR + i) as u32, c.to_bits());
         }
-        match e.method(0, 0, 0, CLEAR_BUFFERS as u32, 0x3c) {
-            Action::Fill { va, size, pattern } => {
+        e.method(0, 0, 0, CLEAR_BUFFERS as u32, 0x3c);
+        match e.actions.pop() {
+            Some(Action::Fill { va, size, pattern }) => {
                 assert_eq!(va, 0x5_001d_0000);
                 assert_eq!(size, 1280 * 4 * 768);
                 assert_eq!(pattern, vec![0, 128, 255, 255]);
             }
-            Action::None => panic!("no fill"),
+            _ => panic!("no fill"),
         }
         // The same clear again is skipped.
-        assert!(matches!(e.method(0, 0, 0, CLEAR_BUFFERS as u32, 0x3c), Action::None));
+        e.method(0, 0, 0, CLEAR_BUFFERS as u32, 0x3c);
+        assert!(e.actions.is_empty());
+    }
+
+    #[test]
+    fn macro_forwards_its_parameter() {
+        // Macro 0: r1 (first parameter) -> method CLEAR_BUFFERS via
+        // "move and set method, send": r2 = 0x674 | inc 0 << 12, then send r1.
+        let mut e = Engines::default();
+        let addi = |dst: u32, src: u32, imm: i32, res: u32| (imm as u32) << 14 | src << 11 | dst << 8 | res << 4 | 1;
+        let code = [
+            addi(2, 0, CLEAR_BUFFERS as i32, 2), // r2 = 0x674, method address
+            // r0 + r1 with "move and send": sends r1 to the method.
+            (1 << 14) | (1 << 8) | (4 << 4) | 0x80, // ALU add r0+r1 -> r1, send, exit
+            0,                                      // delay slot
+        ];
+        e.method(0, 0, 0, MACRO_UPLOAD_ADDRESS as u32, 0);
+        for c in code {
+            e.method(0, 0, 0, MACRO_UPLOAD_DATA as u32, c);
+        }
+        e.method(0, 0, 0, MACRO_START_ADDR_BIND as u32, 0);
+        e.method(0, 0, 0, MACRO_START_ADDR as u32, 0);
+        e.method(0, 0, 0, MACRO_CALLS as u32, 0x3c);
+        e.flush(0, 0);
+        assert_eq!(e.regs[&(0, 0)][CLEAR_BUFFERS], 0x3c);
     }
 }

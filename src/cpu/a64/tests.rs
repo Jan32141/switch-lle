@@ -32,6 +32,9 @@ fn machine_with(src: &str) -> Machine {
 
 fn run(src: &str) -> Machine {
     let mut m = machine_with(src);
+    if std::env::var("A64_JIT").is_ok() {
+        m.enable_jit();
+    }
     let r = m.run(Some(5_000_000));
     assert_eq!(r, StopReason::CoreStopped(0), "program did not reach HLT; pc={:#x}", m.cores[0].pc);
     m
@@ -654,4 +657,111 @@ fn simd_scalar_fp_to_int() {
     assert_eq!(x(&m, 3), 3);
     assert_eq!(x(&m, 4), 0); // negative saturates to 0
     assert_eq!(x(&m, 5), 3);
+}
+
+#[test]
+fn halfword_and_bitfield_ops_keep_16_bits() {
+    need_toolchain!();
+    let m = run(&format!("
+    _start:
+        ldr x0, ={DATA:#x}
+        mov sp, x0
+        mov w1, #0x2d0
+        movk w1, #0x500, lsl #16
+        // bitfield insert / extract of 16-bit fields
+        mov w2, #0
+        bfi w2, w1, #0, #16
+        ubfx w3, w1, #16, #16
+        sbfx w4, w1, #0, #12
+        mov w5, #0xffff0000
+        bfxil w5, w1, #0, #16
+        uxth w6, w1
+        lsr w7, w1, #16
+        and w8, w7, #0xffff
+        // halfword memory round trip
+        mov x9, sp
+        sub x9, x9, #64
+        strh w1, [x9]
+        ldrh w10, [x9]
+        strh w7, [x9, #2]
+        ldr w11, [x9]
+        ldurh w12, [x9, #2]
+        ldrsh w13, [x9]
+        // SIMD halfword lanes
+        dup v0.8h, w1
+        umov w14, v0.h[3]
+        ins v1.h[2], w7
+        umov w15, v1.h[2]
+        fmov s2, w1
+        mov h3, v2.h[0]
+        fmov w16, s3
+        // halfword pair via stp/ldp
+        stp w1, w7, [x9, #8]
+        ldrh w17, [x9, #12]
+        hlt #0
+    "));
+    assert_eq!(x(&m, 2), 0x2d0, "bfi");
+    assert_eq!(x(&m, 3), 0x500, "ubfx");
+    assert_eq!(x(&m, 4), 0x2d0, "sbfx");
+    assert_eq!(x(&m, 5), 0xffff_02d0, "bfxil");
+    assert_eq!(x(&m, 6), 0x2d0, "uxth");
+    assert_eq!(x(&m, 8), 0x500, "and");
+    assert_eq!(x(&m, 10), 0x2d0, "ldrh");
+    assert_eq!(x(&m, 11), 0x0500_02d0, "strh pair");
+    assert_eq!(x(&m, 12), 0x500, "ldurh");
+    assert_eq!(x(&m, 13), 0x2d0, "ldrsh");
+    assert_eq!(x(&m, 14), 0x2d0, "dup/umov h");
+    assert_eq!(x(&m, 15), 0x500, "ins/umov h");
+    assert_eq!(x(&m, 16), 0x2d0, "mov h");
+    assert_eq!(x(&m, 17), 0x500, "ldrh after stp");
+}
+
+#[test]
+fn fp_to_int_conversions_keep_full_width() {
+    need_toolchain!();
+    let m = run("
+    _start:
+        mov w0, #1280
+        ucvtf s0, w0
+        fcvtzu w1, s0
+        mov w0, #720
+        scvtf s1, w0
+        fcvtzs w2, s1
+        fcvtzu x3, s0
+        fmov d2, #2.5
+        ldr x4, =0x4093880000000000   // 1250.0
+        fmov d3, x4
+        fcvtzu w5, d3
+        fcvtzs x6, d3
+        hlt #0
+    ");
+    assert_eq!(x(&m, 1), 1280, "fcvtzu w, s");
+    assert_eq!(x(&m, 2), 720, "fcvtzs w, s");
+    assert_eq!(x(&m, 3), 1280, "fcvtzu x, s");
+    assert_eq!(x(&m, 5), 1250, "fcvtzu w, d");
+    assert_eq!(x(&m, 6), 1250, "fcvtzs x, d");
+}
+
+#[test]
+fn simd_scalar_int_to_fp() {
+    need_toolchain!();
+    let m = run("
+    _start:
+        mov w0, #1280
+        fmov s0, w0
+        ucvtf s1, s0
+        fcvtzu w1, s1
+        mov w0, #720
+        fmov s2, w0
+        scvtf s3, s2
+        fcvtzs w2, s3
+        mov x0, #1250
+        fmov d4, x0
+        ucvtf d5, d4
+        fcvtzu x3, d5
+        hlt #0
+    ");
+    assert_eq!(x(&m, 1), 1280, "ucvtf s, s");
+    assert_eq!(x(&m, 2), 720, "scvtf s, s");
+    assert_eq!(x(&m, 3), 1250, "ucvtf d, d");
 }

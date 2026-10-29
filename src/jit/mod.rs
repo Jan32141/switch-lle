@@ -325,7 +325,7 @@ mod imp {
                 // Near a tracepoint, step in the interpreter so it fires
                 // (a block starting here could run across it).
                 let window = (a64::MAX_BLOCK * 4) as u64;
-                if core.tracepoints.iter().chain(core.dumps.iter().map(|d| &d.0)).chain(crate::cpu::a64::alloc_hack::pcs()).chain(crate::cpu::a64::alloc_hack::skip_pcs()).chain(crate::cpu::a64::alloc_hack::ret_pcs()).any(|&t| t.wrapping_sub(core.pc) < window) {
+                if core.tracepoints.iter().chain(core.dumps.iter().map(|d| &d.0)).chain(crate::cpu::a64::alloc_hack::pcs()).chain(crate::cpu::a64::alloc_hack::skip_pcs()).chain(crate::cpu::a64::alloc_hack::ret_pcs()).chain(crate::cpu::a64::alloc_hack::jumps().iter().map(|j| &j.0)).any(|&t| t.wrapping_sub(core.pc) < window) {
                     done += core.run(bus, 1);
                     continue;
                 }

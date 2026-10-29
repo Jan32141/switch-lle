@@ -218,6 +218,14 @@ pub fn gpu_read(ctx: &mut Ctx, inst: u64, va: u64, out: &mut [u8]) {
 }
 
 impl Gpu {
+    fn run_actions(&mut self, inst: u64, ctx: &mut Ctx) {
+        for a in std::mem::take(&mut self.engines.actions) {
+            match a {
+                super::maxwell3d::Action::Fill { va, size, pattern } => gpu_fill(ctx, inst, va, size, &pattern),
+            }
+        }
+    }
+
     /// The last render target, de-tiled to RGB (width, height, pixels).
     pub fn render_target_rgb(&self, ctx: &mut Ctx) -> Option<(u32, u32, Vec<u8>)> {
         let (rt, inst) = self.engines.last_rt?;
@@ -492,6 +500,9 @@ impl Gpu {
                 _ => {}
             }
         }
+        // A macro call ends with its pushbuffer.
+        self.engines.flush(ch, inst);
+        self.run_actions(inst, ctx);
     }
 
     /// One method write to a subchannel.
@@ -502,9 +513,8 @@ impl Gpu {
         }
         let arg = |g: &Self, k: u32| g.chan_state.get(&(ch, k)).copied().unwrap_or(0);
         if m == 0 || m >= 0x40 {
-            if let super::maxwell3d::Action::Fill { va, size, pattern } = self.engines.method(ch, inst, sub, m, v) {
-                gpu_fill(ctx, inst, va, size, &pattern);
-            }
+            self.engines.method(ch, inst, sub, m, v);
+            self.run_actions(inst, ctx);
         }
         match m {
             // SyncpointB: [0] increment, [15:8] syncpoint (A holds the payload).

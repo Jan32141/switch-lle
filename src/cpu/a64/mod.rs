@@ -734,6 +734,13 @@ impl Core {
                 self.pc += 4;
                 continue;
             }
+            if self.el == 0 {
+                if let Some(&(_, to)) = alloc_hack::jumps().iter().find(|j| j.0 == self.pc) {
+                    // SL_JUMP=<from>:<to>,...: continue at `to` instead.
+                    self.pc = to;
+                    continue;
+                }
+            }
             if self.el == 0 && alloc_hack::ret_pcs().contains(&self.pc) && self.x[2] as u32 == u32::MAX {
                 // SL_RET_IF_NEG: return at once from a function called
                 // with x2 (an index) = -1.
@@ -753,6 +760,8 @@ impl Core {
                     self.sp(),
                     regs.join(" ")
                 );
+                let v: Vec<String> = (0..8).map(|i| format!("v{}={:#x}", i, self.vreg[i])).collect();
+                crate::info!("  {}", v.join(" "));
                 if self.el == 0 {
                     crate::info!("  backtrace{}", self.el0_backtrace(bus));
                     // SL_TP_DEREF=1: also dump what x0..x4 point to.
@@ -967,6 +976,17 @@ pub mod alloc_hack {
         PCS.get_or_init(|| {
             std::env::var("SL_SKIP_CALL")
                 .map(|v| v.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect())
+                .unwrap_or_default()
+        })
+    }
+
+    /// SL_JUMP=<from>:<to>,...: EL0 control transfers forced by the user.
+    pub fn jumps() -> &'static [(u64, u64)] {
+        static J: OnceLock<Vec<(u64, u64)>> = OnceLock::new();
+        J.get_or_init(|| {
+            let hex = |a: &str| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok();
+            std::env::var("SL_JUMP")
+                .map(|v| v.split(',').filter_map(|p| p.split_once(':')).filter_map(|(f, t)| Some((hex(f)?, hex(t)?))).collect())
                 .unwrap_or_default()
         })
     }
