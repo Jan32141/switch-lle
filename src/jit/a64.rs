@@ -518,9 +518,117 @@ impl Translator<'_> {
 
     /// Integer loads/stores (single and pair) with a host-TLB fast path;
     /// the slow path fills the host TLB and interprets the instruction.
+    /// SIMD&FP loads/stores with an immediate offset: LDP/STP (S, D, Q),
+    /// LDR/STR (unsigned offset), LDUR/STUR and pre/post-indexed forms.
+    fn ldst_simd(&mut self, i: u32, pc: u64, idx: u32) -> Option<Flow> {
+        let (rt, rn) = (bits(i, 4, 0), bits(i, 9, 5));
+        let (size, pair, load, imm, wbmode, rt2): (u32, bool, bool, i64, u32, u32);
+        if i & 0x3e00_0000 == 0x2c00_0000 {
+            let opc = bits(i, 31, 30);
+            if opc == 3 {
+                return None;
+            }
+            size = 4 << opc;
+            pair = true;
+            load = bit(i, 22);
+            rt2 = bits(i, 14, 10);
+            imm = sext(bits(i, 21, 15) as u64, 7) as i64 * size as i64;
+            wbmode = match bits(i, 24, 23) {
+                1 => 1,
+                3 => 2,
+                _ => 0,
+            };
+            if load && rt == rt2 {
+                return None;
+            }
+        } else {
+            let sz = bits(i, 31, 30);
+            let opc = bits(i, 23, 22);
+            size = if opc >= 2 {
+                if sz != 0 {
+                    return None;
+                }
+                16
+            } else {
+                1 << sz
+            };
+            pair = false;
+            rt2 = 0;
+            load = opc & 1 != 0;
+            if i & 0x3f00_0000 == 0x3d00_0000 {
+                imm = (bits(i, 21, 10) as i64) * size as i64;
+                wbmode = 0;
+            } else if i & 0x3f20_0000 == 0x3c00_0000 {
+                imm = sext(bits(i, 20, 12) as u64, 9) as i64;
+                wbmode = match bits(i, 11, 10) {
+                    0 => 0,
+                    1 => 1,
+                    3 => 2,
+                    _ => return None,
+                };
+            } else {
+                return None;
+            }
+        }
+        let vr = |r: u32| OFF_VREG + 16 * r as i32;
+        let guard = self.fp_guard();
+        self.ld(RSI, rn, true);
+        if wbmode != 1 && imm != 0 {
+            self.e.alu_ri64(Alu::Add, RSI, imm as i32);
+        }
+        let span = if pair { 2 * size } else { size };
+        let slow = self.fast_access(span, !load);
+        let regs: &[(u32, i32)] = if pair { &[(rt, 0), (rt2, size as i32)] } else { &[(rt, 0)] };
+        for &(r, o) in regs {
+            let e = &mut self.e;
+            match (load, size) {
+                (true, 16) => {
+                    e.movdqu_load(XMM0, RAX, o);
+                    e.movdqu_store(RBX, vr(r), XMM0);
+                }
+                (true, _) => {
+                    // Scalar loads clear the rest of the register.
+                    e.load_sized(RCX, RAX, o, size as u8, 0);
+                    e.store64(RBX, vr(r), RCX);
+                    e.alu_rr(Alu::Xor, RCX, RCX);
+                    e.store64(RBX, vr(r) + 8, RCX);
+                }
+                (false, 16) => {
+                    e.movdqu_load(XMM0, RBX, vr(r));
+                    e.movdqu_store(RAX, o, XMM0);
+                }
+                (false, _) => {
+                    e.load_sized(RCX, RBX, vr(r), size as u8, 0);
+                    e.store_sized(RAX, o, RCX, size as u8);
+                }
+            }
+        }
+        if wbmode != 0 {
+            if wbmode == 1 {
+                self.e.alu_ri64(Alu::Add, RSI, imm as i32);
+            }
+            self.st(rn, RSI, true, true);
+        }
+        let done = self.e.jmp_fwd();
+        for l in slow {
+            self.e.bind(l);
+        }
+        let e = &mut self.e;
+        e.mov_rr64(RDI, R12);
+        // rsi = VA already
+        e.mov_ri(RDX, !load as u32);
+        e.call_abs(h_fill as *const () as u64);
+        let interp_now = self.e.jmp_fwd();
+        self.e.bind(guard);
+        self.e.bind(interp_now);
+        self.interp(i, pc, idx, false);
+        self.e.bind(done);
+        Some(Flow::Continue)
+    }
+
     fn ldst(&mut self, i: u32, pc: u64, idx: u32) -> Option<Flow> {
         if bit(i, 26) {
-            return None;
+            return if simd_enabled() { self.ldst_simd(i, pc, idx) } else { None };
         }
         let rt = bits(i, 4, 0);
         let rn = bits(i, 9, 5);

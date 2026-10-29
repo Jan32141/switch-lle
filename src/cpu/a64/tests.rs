@@ -821,6 +821,20 @@ fn jit_simd_matches_interpreter() {
         mov v30.d[1], x3
         mov v31.d[0], x4
         mov v31.d[1], x5
+        add x6, x0, #0x40
+        stp q0, q1, [x6]
+        stp d2, d3, [x6, #32]!
+        str s4, [x6, #16]
+        stur q5, [x6, #-8]
+        str q6, [x6], #48
+        ldp q7, q8, [x0, #0x40]
+        ldr d9, [x0, #0x60]
+        ldp s10, s11, [x0, #0x44]
+        ldur q12, [x0, #0x63]
+        ldr q13, [x0], #16
+        ldr q14, [x0, #0x10]!
+        mov v15.d[0], x0
+        mov v15.d[1], x6
         hlt #0
     "
     );
