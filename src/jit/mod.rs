@@ -23,7 +23,7 @@ pub use imp::{A64Jit, Jit};
 
 #[cfg(all(target_arch = "x86_64", unix))]
 mod imp {
-    use super::a64::{self, A64BlockFn, A64Ctx, HEntry, HostTlb, HTLB_ENTRIES};
+    use super::a64::{self, A64BlockFn, A64Ctx, HEntry, HostTlb, LinkCell, LinkCells, HTLB_ENTRIES};
     use super::arm7::{cache_index, compile, BlockFn, CacheEntry, JitCtx, CACHE_BITS, CACHE_EMPTY};
     use crate::cpu::a64::mmu::Access;
     use crate::cpu::a64::Core;
@@ -213,7 +213,14 @@ mod imp {
         /// Code-page marks seen (new code pages drop all write entries).
         marks_seen: u64,
         pub blocks_compiled: u64,
+        /// Direct-exit link cells of the translated blocks.
+        cells: LinkCells,
+        chain_offset: usize,
     }
+
+    /// Instructions a chain of linked blocks may run before returning to
+    /// the dispatcher (bounds interrupt latency).
+    const CHAIN_BUDGET: u64 = 4096;
 
     impl A64Jit {
         pub fn new() -> Option<A64Jit> {
@@ -227,6 +234,8 @@ mod imp {
                 epoch: 1,
                 marks_seen: 0,
                 blocks_compiled: 0,
+                cells: LinkCells::new(1 << 20),
+                chain_offset: a64::chain_offset(),
             })
         }
 
@@ -239,6 +248,7 @@ mod imp {
             self.page_blocks.clear();
             bus.mem.code_pages_a64.clear_all();
             self.mem.reset();
+            self.cells.reset();
         }
 
         fn invalidate_dirty(&mut self, bus: &mut Bus) {
@@ -303,11 +313,12 @@ mod imp {
             let code = match self.blocks.get(&key) {
                 Some(c) => *c,
                 None => {
-                    let c = a64::compile(core, bus, pc, pa);
+                    let mut c = a64::compile(core, bus, pc, pa, &mut self.cells);
                     let code = match self.mem.push(&c.code) {
                         Some(p) => p,
                         None => {
                             self.flush(bus);
+                            c = a64::compile(core, bus, pc, pa, &mut self.cells);
                             self.mem.push(&c.code)?
                         }
                     };
@@ -402,9 +413,21 @@ mod imp {
                             t.asid = asid;
                         }
                         let htlb: *mut HostTlb = &mut **t;
-                        let mut ctx = A64Ctx { core, bus, htlb };
+                        // Near debugging hooks every block returns here.
+                        let budget = if hooks.is_empty() { CHAIN_BUDGET.min(n - done) } else { 0 };
+                        let mut ctx = A64Ctx { core, bus, htlb, epoch: self.epoch, budget, last_cell: std::ptr::null_mut() };
                         // SAFETY: ctx points at live, exclusively borrowed state.
-                        (unsafe { f(&mut ctx) }) as u64
+                        let k = (unsafe { f(&mut ctx) }) as u64;
+                        let cell = ctx.last_cell;
+                        if !cell.is_null() && hooks.is_empty() {
+                            // Link the exit to the block at the new pc.
+                            if let Some(next) = self.lookup(core, bus) {
+                                // SAFETY: cells live as long as the JIT; the
+                                // lookup may have flushed, which the epoch shows.
+                                unsafe { *cell = LinkCell { code: next as u64 + self.chain_offset as u64, epoch: self.epoch } };
+                            }
+                        }
+                        k
                     }
                     None => {
                         core.step(bus);

@@ -274,9 +274,13 @@ impl Machine {
     }
 
     fn run_core_master(&mut self, i: usize) -> u64 {
+        fn chunk() -> u64 {
+            static C: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            *C.get_or_init(|| std::env::var("SL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256))
+        }
         let mut n = 0;
         while n < self.slice {
-            let k = self.run_core(i, 16.min(self.slice - n));
+            let k = self.run_core(i, chunk().min(self.slice - n));
             if k == 0 {
                 break;
             }

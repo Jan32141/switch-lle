@@ -31,6 +31,46 @@ pub struct A64Ctx {
     pub core: *mut Core,
     pub bus: *mut Bus,
     pub htlb: *mut HostTlb,
+    /// The JIT epoch: link cells filled under another one are stale.
+    pub epoch: u64,
+    /// Chained blocks stop once this many instructions have run.
+    pub budget: u64,
+    /// Set by a linkable exit that could not chain: the cell to fill
+    /// with the block at `core.pc`.
+    pub last_cell: *mut LinkCell,
+}
+
+/// Where a block's direct exit continues: the target block's chain entry,
+/// valid while `epoch` is the JIT's.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct LinkCell {
+    pub code: u64,
+    pub epoch: u64,
+}
+
+/// Link cells for the translated blocks; they never move, and are
+/// recycled when the code buffer is.
+pub struct LinkCells {
+    cells: Box<[LinkCell]>,
+    used: usize,
+}
+
+impl LinkCells {
+    pub fn new(n: usize) -> LinkCells {
+        LinkCells { cells: vec![LinkCell::default(); n].into_boxed_slice(), used: 0 }
+    }
+
+    fn alloc(&mut self) -> Option<*mut LinkCell> {
+        let c = self.cells.get_mut(self.used)?;
+        *c = LinkCell::default();
+        self.used += 1;
+        Some(c)
+    }
+
+    pub fn reset(&mut self) {
+        self.used = 0;
+    }
 }
 
 /// Host TLB: guest page -> host address of a RAM page, per access kind.
@@ -107,6 +147,9 @@ extern "C" fn h_interp(ctx: *mut A64Ctx, instr: u32, pc: u64) -> u32 {
 }
 
 const OFF_CTX_HTLB: i32 = std::mem::offset_of!(A64Ctx, htlb) as i32;
+const OFF_CTX_EPOCH: i32 = std::mem::offset_of!(A64Ctx, epoch) as i32;
+const OFF_CTX_BUDGET: i32 = std::mem::offset_of!(A64Ctx, budget) as i32;
+const OFF_CTX_LAST: i32 = std::mem::offset_of!(A64Ctx, last_cell) as i32;
 const OFF_HTLB_W: i32 = std::mem::offset_of!(HostTlb, w) as i32;
 const OFF_EXCL: i32 = std::mem::offset_of!(Bus, exclusive) as i32;
 const OFF_X: i32 = std::mem::offset_of!(Core, x) as i32;
@@ -144,8 +187,11 @@ pub struct Compiled {
     pub len: u32,
 }
 
-struct Translator {
+struct Translator<'a> {
     e: Emitter,
+    cells: &'a mut LinkCells,
+    /// First guest pc of the block (direct exits within its page chain).
+    start: u64,
     /// Exits: (jump to patch, instruction count to return).
     exits: Vec<(Label, u32)>,
     /// Offset of the current stack pointer (sp_el[EL or 0]).
@@ -159,7 +205,7 @@ enum Flow {
     End,
 }
 
-impl Translator {
+impl Translator<'_> {
     fn prologue(&mut self) {
         let e = &mut self.e;
         for r in [RBX, RBP, R12, R13, R14, R15] {
@@ -170,6 +216,8 @@ impl Translator {
         e.code.extend_from_slice(&[0x48, 0x8b, 0x1f]); // mov rbx, [rdi]
         e.code.extend_from_slice(&[0x4c, 0x8b, 0x6f, 0x08]); // mov r13, [rdi+8]
         e.load64(R14, RDI, OFF_CTX_HTLB);
+        // r15d counts the instructions run by this chain of blocks.
+        e.alu_rr(Alu::Xor, R15, R15);
     }
 
     fn epilogue(&mut self) {
@@ -190,6 +238,32 @@ impl Translator {
     fn set_pc_imm(&mut self, pc: u64) {
         self.e.mov_ri64(RAX, pc);
         self.e.store64(RBX, OFF_PC, RAX);
+    }
+
+    /// Continue at `target` after `n` instructions: jump straight into
+    /// the target block when it is in this page (same translation and
+    /// mode) and linked, else return to the dispatcher.
+    fn exit_to(&mut self, target: u64, n: u32) {
+        self.set_pc_imm(target);
+        let cell = if (target ^ self.start) >> 12 == 0 { self.cells.alloc() } else { None };
+        let Some(cell) = cell else {
+            self.exit(n);
+            return;
+        };
+        let e = &mut self.e;
+        e.alu_ri(Alu::Add, R15, n);
+        e.mov_ri64(RAX, cell as u64);
+        e.load64(RCX, RAX, 8);
+        e.cmp_rm64(RCX, R12, OFF_CTX_EPOCH);
+        let stale = e.jcc_fwd(cc::NE);
+        e.cmp_rm64(R15, R12, OFF_CTX_BUDGET);
+        let spent = e.jcc_fwd(cc::AE);
+        e.load64(RAX, RAX, 0);
+        e.jmp_reg(RAX);
+        e.bind(stale);
+        e.bind(spent);
+        e.store64(R12, OFF_CTX_LAST, RAX);
+        self.exit(0);
     }
 
     /// Load Xn (31 = SP if `sp`, else XZR).
@@ -305,11 +379,9 @@ impl Translator {
     /// through to pc + 4; ends the block.
     fn cond_branch(&mut self, c: u8, target: u64, pc: u64, idx: u32) -> Flow {
         let taken = self.e.jcc_fwd(c);
-        self.set_pc_imm(pc.wrapping_add(4));
-        self.exit(idx + 1);
+        self.exit_to(pc.wrapping_add(4), idx + 1);
         self.e.bind(taken);
-        self.set_pc_imm(target);
-        self.exit(idx + 1);
+        self.exit_to(target, idx + 1);
         Flow::End
     }
 
@@ -706,8 +778,7 @@ impl Translator {
                 self.e.mov_ri64(RAX, pc.wrapping_add(4));
                 self.e.store64(RBX, OFF_X + 8 * 30, RAX);
             }
-            self.set_pc_imm(target);
-            self.exit(idx + 1);
+            self.exit_to(target, idx + 1);
             return Some(Flow::End);
         }
         // B.cond
@@ -757,7 +828,10 @@ impl Translator {
         let mut ret_points = Vec::new();
         for (l, n) in std::mem::take(&mut self.exits) {
             self.e.bind(l);
-            self.e.mov_ri(RAX, n);
+            self.e.mov_rr(RAX, R15);
+            if n != 0 {
+                self.e.alu_ri(Alu::Add, RAX, n);
+            }
             ret_points.push(self.e.jmp_fwd());
         }
         for l in ret_points {
@@ -770,9 +844,9 @@ impl Translator {
 
 /// Translate the block at guest `pc` (physical `pa`, in RAM) for the core's
 /// current EL/SPSel.
-pub fn compile(core: &Core, bus: &mut Bus, pc: u64, pa: u64) -> Compiled {
+pub fn compile(core: &Core, bus: &mut Bus, pc: u64, pa: u64, cells: &mut LinkCells) -> Compiled {
     let sp_index = if core.spsel { core.el as i32 } else { 0 };
-    let mut t = Translator { e: Emitter::new(), exits: Vec::new(), sp_off: OFF_SP + 8 * sp_index, el: core.el };
+    let mut t = Translator { e: Emitter::new(), cells, start: pc, exits: Vec::new(), sp_off: OFF_SP + 8 * sp_index, el: core.el };
     t.prologue();
     let page_left = ((0x1000 - (pc & 0xfff)) / 4) as usize;
     let max = MAX_BLOCK.min(page_left);
@@ -786,10 +860,17 @@ pub fn compile(core: &Core, bus: &mut Bus, pc: u64, pa: u64) -> Compiled {
             break;
         }
         if n as usize >= max {
-            t.set_pc_imm(pc.wrapping_add(4 * n as u64));
-            t.exit(n);
+            t.exit_to(pc.wrapping_add(4 * n as u64), n);
             break;
         }
     }
     Compiled { code: t.finish(), len: n }
+}
+
+/// Offset of a block's chain entry: just past the prologue.
+pub fn chain_offset() -> usize {
+    let mut cells = LinkCells::new(0);
+    let mut t = Translator { e: Emitter::new(), cells: &mut cells, start: 0, exits: Vec::new(), sp_off: 0, el: 0 };
+    t.prologue();
+    t.e.code.len()
 }

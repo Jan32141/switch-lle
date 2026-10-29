@@ -99,8 +99,11 @@ impl Emitter {
 
     /// ModRM for [base + disp32] (base must not be rsp/r12).
     fn mem(&mut self, reg: u8, base: u8, disp: i32) {
-        debug_assert!(base & 7 != 4, "rsp/r12 base needs a SIB byte");
         self.modrm(2, reg, base);
+        if base & 7 == 4 {
+            // rsp/r12 as base needs a SIB byte (no index).
+            self.b(0x24);
+        }
         self.d32(disp as u32);
     }
 
