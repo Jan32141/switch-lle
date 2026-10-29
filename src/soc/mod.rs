@@ -6,6 +6,7 @@
 //! Tegra drivers) – no code from any existing emulator or firmware.
 
 pub mod apb_misc;
+pub mod apbdma;
 pub mod ape;
 pub mod bcm4356;
 pub mod bpmp_cache;
@@ -28,6 +29,7 @@ pub mod kfuse;
 pub mod map;
 pub mod max77620_rtc;
 pub mod gpu3d;
+pub mod joycon;
 pub mod shader;
 pub mod maxwell3d;
 pub mod maxwell_ops;

@@ -171,6 +171,7 @@ impl Machine {
     }
 
     fn update_interrupts(&mut self) {
+        self.bus.service_dma();
         for i in 0..self.bus.dev.sdmmc.len() {
             if self.bus.dev.sdmmc[i].tick(self.bus.clock.ticks) {
                 self.bus.dev.update_sdmmc_irq(i);

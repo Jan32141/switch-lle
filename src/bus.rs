@@ -14,6 +14,7 @@ pub struct Devices {
     pub flow: flow::Flow,
     pub timer: timer::Timer,
     pub uart: [uart::Uart; 5],
+    pub apbdma: crate::soc::apbdma::ApbDma,
     pub fuse: fuse::Fuse,
     pub kfuse: kfuse::Kfuse,
     pub tsec: tsec::Tsec,
@@ -67,6 +68,7 @@ impl Devices {
             flow: flow::Flow::new(),
             timer: timer::Timer::new(),
             uart: ['A', 'B', 'C', 'D', 'E'].map(uart::Uart::new),
+            apbdma: Default::default(),
             fuse: fuse::Fuse::new(),
             kfuse: Default::default(),
             tsec: Default::default(),
@@ -135,6 +137,7 @@ fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> 
         0x6000_d000..=0x6000_dfff => at!(&mut dev.gpio, GPIO_BASE),
         0x6000_f000..=0x6000_ffff => at!(&mut dev.evp, EVP_BASE),
         0x7000_0000..=0x7000_3fff => at!(&mut dev.apb_misc, APB_MISC_BASE),
+        0x6002_0000..=0x6002_3fff => at!(&mut dev.apbdma, 0x6002_0000),
         0x7000_6000..=0x7000_64ff => {
             let off = a - UART_BASE;
             for (i, base) in UART_OFFSETS.iter().enumerate() {
@@ -174,6 +177,9 @@ fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> 
     }
     f(&mut dev.unknown, a as u32)
 }
+
+/// Tegra interrupt numbers of UART A..D.
+const UART_IRQS: [usize; 4] = [36, 37, 46, 90];
 
 /// `Bus::exclusive` value of a requester without a reservation.
 pub const NO_EXCLUSIVE: u64 = u64::MAX;
@@ -322,6 +328,104 @@ pub struct Bus {
 }
 
 impl Bus {
+    /// Read (or write, if `write`) memory as the APB DMA controller: its
+    /// addresses go through the SMMU client PPCS (MC_SMMU_PPCS_ASID 0x270)
+    /// when that is enabled, else they are physical.
+    fn apbdma_access(&mut self, addr: u64, buf: &mut [u8], write: bool) {
+        let pd = self.dev.mc.smmu_client_pd(mc::MC_SMMU_PPCS_ASID);
+        let mut done = 0usize;
+        while done < buf.len() {
+            let a = addr + done as u64;
+            let n = ((0x1000 - (a & 0xfff)) as usize).min(buf.len() - done);
+            let pa = match pd {
+                Some(pd) => mc::smmu_translate(&self.mem, pd[0], a),
+                None => Some(a),
+            };
+            if let Some(pa) = pa {
+                if write {
+                    self.mem.write_bytes(pa, &buf[done..done + n]);
+                } else {
+                    self.mem.read_bytes(pa, &mut buf[done..done + n]);
+                }
+            }
+            done += n;
+        }
+    }
+
+    /// Move data for APB DMA channels serving the UARTs and update the
+    /// UART and DMA interrupt lines.
+    pub fn service_dma(&mut self) {
+        use crate::soc::apbdma::{CSR_DIR, IRQ_BASE, NUM_CHANNELS};
+        let now = self.clock.us();
+        for u in self.dev.uart.iter_mut() {
+            if u.joycon.is_some() {
+                u.tick(now);
+            }
+        }
+        for n in 0..NUM_CHANNELS {
+            let c = self.dev.apbdma.ch[n];
+            if !c.active() {
+                continue;
+            }
+            let u = match c.req_sel() {
+                8 => 0,
+                9 => 1,
+                10 => 2,
+                19 => 3,
+                _ => continue,
+            };
+            // Only the Joy-Con rails are serviced so far.
+            if self.dev.uart[u].joycon.is_none() {
+                continue;
+            }
+            let len = c.len();
+            let addr = c.ahb_ptr as u64 + c.done as u64;
+            if c.csr & CSR_DIR != 0 {
+                // Memory -> UART: hand everything to the transmitter, then
+                // complete once the line has sent it.
+                if let Some(due) = c.tx_due {
+                    if self.clock.us() >= due {
+                        self.dev.apbdma.ch[n].tx_due = None;
+                        self.dev.apbdma.ch[n].complete();
+                    }
+                    continue;
+                }
+                let mut buf = vec![0u8; (len - c.done) as usize];
+                self.apbdma_access(addr, &mut buf, false);
+                if std::env::var_os("SL_UART_LOG").is_some() {
+                    crate::info!("apbdma: ch{} -> uart{} {:02x?}", n, u, &buf[..buf.len().min(48)]);
+                }
+                self.dev.uart[u].transmit(&buf);
+                self.dev.apbdma.ch[n].tx_due = Some(self.dev.uart[u].tx_busy_until);
+            } else {
+                // UART -> memory, in whole words (a partial word stays in
+                // the FIFO for the driver to read).
+                let room = len - c.done;
+                let take = (self.dev.uart[u].rx.len() as u32).min(room) & !3;
+                if take == 0 {
+                    continue;
+                }
+                let data: Vec<u8> = self.dev.uart[u].rx.drain(..take as usize).collect();
+                let mut data = data;
+                self.apbdma_access(addr, &mut data, true);
+                let ch = &mut self.dev.apbdma.ch[n];
+                ch.done += take;
+                if ch.done >= len {
+                    ch.complete();
+                }
+            }
+        }
+        for n in 0..NUM_CHANNELS {
+            self.dev.gic.set_spi(IRQ_BASE + n, self.dev.apbdma.irq(n));
+        }
+        // Only rails with a Joy-Con have modelled interrupts so far.
+        for (u, irq) in UART_IRQS.iter().enumerate() {
+            if self.dev.uart[u].joycon.is_some() {
+                self.dev.gic.set_spi(*irq, self.dev.uart[u].interrupt_line());
+            }
+        }
+    }
+
     pub fn new(mariko: bool, dram_size: u64) -> Bus {
         Bus {
             mem: PhysMem {

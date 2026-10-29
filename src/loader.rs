@@ -171,6 +171,8 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
         use crate::soc::gpio::port_index;
         m.bus.dev.gpio.set_input(port_index("H"), 6, false);
         m.bus.dev.gpio.set_input(port_index("E"), 6, false);
+        m.bus.dev.uart[1].joycon = Some(crate::soc::joycon::JoyCon::new(true));
+        m.bus.dev.uart[2].joycon = Some(crate::soc::joycon::JoyCon::new(false));
     }
 
     if let Some(path) = &cfg.keys {
