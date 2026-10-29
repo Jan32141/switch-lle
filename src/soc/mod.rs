@@ -201,7 +201,13 @@ impl Ctx<'_> {
                     self.mem.read_bytes(pa, &mut out[done..done + n]);
                 }
                 None => {
-                    crate::warn!("SMMU: DMA read fault at IOVA {:#x}", a);
+                    // These repeat for every page of an unmapped buffer on
+                    // each use; print the first few and then every 10000th.
+                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if k < 20 || k % 10000 == 0 {
+                        crate::warn!("SMMU: DMA read fault at IOVA {:#x} ({} so far)", a, k + 1);
+                    }
                     out[done..done + n].fill(0);
                 }
             }
