@@ -817,6 +817,19 @@ impl Renderer {
         // draws over) produces the same pixels: UI redraws the same frame
         // over and over, so reuse the result instead of shading again.
         let memo_key = {
+            if std::env::var_os("SL_MEMO_DEBUG").is_some() {
+                let cb: Vec<u64> = env.cbufs.iter().map(|w| data_hash(&w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())).collect();
+                crate::info!(
+                    "memo: draw {} rt {:#x} band {:#x}+{:#x} surf {:016x} regs {:016x} outs {:016x} ps {:016x} cb {:x?} tex {:x?}",
+                    self.draws, rt.va, base, surf.len(),
+                    data_hash(&surf),
+                    data_hash(&regs.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()),
+                    data_hash(&outs.iter().flatten().flat_map(|v| v.to_bits().to_le_bytes()).collect::<Vec<u8>>()),
+                    data_hash(&ps.code.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()),
+                    cb,
+                    env.textures.iter().map(|(h, t)| (*h, t.as_ref().map_or(0, |t| t.hash))).collect::<Vec<_>>()
+                );
+            }
             let mut h = data_hash(&surf);
             let mut mix = |v: u64| h = (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(31);
             mix(rt.va ^ (base as u64) << 40);
