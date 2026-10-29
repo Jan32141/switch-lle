@@ -401,7 +401,7 @@ mod imp {
                 let el = core.el as usize & 3;
                 let k = match self.lookup(core, bus) {
                     Some(f) => {
-                        let marks = bus.mem.code_pages.marks + bus.mem.code_pages_a64.marks;
+                        let marks = bus.mem.code_pages.marks + bus.mem.code_pages_a64.marks + bus.mem.gpu_pages.marks;
                         if marks != self.marks_seen {
                             self.marks_seen = marks;
                             for t in self.htlb.iter_mut() {

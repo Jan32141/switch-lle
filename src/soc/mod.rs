@@ -120,6 +120,9 @@ pub struct PhysMem {
     pub code_pages_a64: crate::jit::code_pages::CodePages,
     /// Pages holding translated ADSP code.
     pub code_pages_a9: crate::jit::code_pages::CodePages,
+    /// Pages the GPU renderer keeps decoded data for (textures): a write
+    /// clears the page's bit, telling the renderer to check it again.
+    pub gpu_pages: crate::jit::code_pages::CodePages,
 }
 
 impl PhysMem {
@@ -153,6 +156,7 @@ impl PhysMem {
         self.code_pages.on_write(addr, data.len());
         self.code_pages_a64.on_write(addr, data.len());
         self.code_pages_a9.on_write(addr, data.len());
+        self.gpu_pages.on_write(addr, data.len());
         if addr >= map::IRAM_BASE && addr + len <= map::IRAM_BASE + map::IRAM_SIZE {
             let o = (addr - map::IRAM_BASE) as usize;
             self.iram.data[o..o + data.len()].copy_from_slice(data);

@@ -268,6 +268,20 @@ impl Gpu {
     }
 }
 
+/// The physical address behind GPU virtual address `va` (GMMU, then the
+/// SMMU for translated apertures).
+pub fn gpu_phys(ctx: &mut Ctx, inst: u64, va: u64) -> Option<u64> {
+    let a = gmmu_translate(ctx, inst, va)?;
+    if a & SMMU_ADDRESS == 0 {
+        return Some(a);
+    }
+    let a = a & (SMMU_ADDRESS - 1);
+    match ctx.iommu {
+        None => Some(a),
+        Some(pds) => super::mc::smmu_translate(ctx.mem, pds[(a >> 32) as usize & 3], a & 0xffff_ffff),
+    }
+}
+
 fn dma_read(ctx: &mut Ctx, addr: u64, out: &mut [u8]) {
     if addr & SMMU_ADDRESS != 0 {
         ctx.dma_read(addr & (SMMU_ADDRESS - 1), out);
@@ -660,6 +674,7 @@ mod tests {
             code_pages: Default::default(),
             code_pages_a64: Default::default(),
             code_pages_a9: Default::default(),
+            gpu_pages: Default::default(),
         };
         let (inst, pdb, pt, page) = (0x8001_0000u64, 0x8001_1000u64, 0x8001_2000u64, 0x8002_0000u64);
         let w32 = |mem: &mut PhysMem, a: u64, v: u32| assert!(mem.write_bytes(a, &v.to_le_bytes()));
@@ -693,6 +708,7 @@ mod tests {
             code_pages: Default::default(),
             code_pages_a64: Default::default(),
             code_pages_a9: Default::default(),
+            gpu_pages: Default::default(),
         };
         // One instance block for BAR1 and the channel; its small-page
         // table maps GPU VA page n to physical page 0x80020000 + n * 0x1000.

@@ -122,7 +122,8 @@ extern "C" fn h_fill(ctx: *mut A64Ctx, va: u64, write: u32) {
     if page < DRAM_BASE || page + 0x1000 > DRAM_BASE + bus.mem.dram.size() {
         return;
     }
-    if write != 0 && (bus.mem.code_pages_a64.is_marked(pa >> 12) || bus.mem.code_pages.is_marked(pa >> 12)) {
+    let m = &bus.mem;
+    if write != 0 && (m.code_pages_a64.is_marked(pa >> 12) || m.code_pages.is_marked(pa >> 12) || m.gpu_pages.is_marked(pa >> 12)) {
         return;
     }
     let host = bus.mem.dram.host_ptr(page - DRAM_BASE) as u64;

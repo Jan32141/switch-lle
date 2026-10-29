@@ -63,7 +63,22 @@ pub struct Renderer {
 /// Decoded textures by (texture header, sampler words): each with a hash
 /// of the data it was decoded from, so a texture rewritten in memory is
 /// decoded again.
-type TexStore = HashMap<([u32; 8], [u32; 2]), (u64, Arc<Texture>)>;
+type TexStore = HashMap<([u32; 8], [u32; 2]), (u64, Arc<Texture>, Vec<u64>)>;
+
+/// The physical pages behind `size` bytes at GPU address `va` (empty if
+/// any is unmapped).
+fn phys_pages(ctx: &mut Ctx, inst: u64, va: u64, size: u64) -> Vec<u64> {
+    let mut pages = Vec::new();
+    let mut a = va & !0xfff;
+    while a < va + size {
+        match super::gpu::gpu_phys(ctx, inst, a) {
+            Some(pa) => pages.push(pa >> 12),
+            None => return Vec::new(),
+        }
+        a += 0x1000;
+    }
+    pages
+}
 
 /// A fast (non-cryptographic) hash of texture data.
 fn data_hash(data: &[u8]) -> u64 {
@@ -200,12 +215,24 @@ impl DrawIo<'_, '_> {
         if va == 0 || size == 0 || size > 64 << 20 {
             return None;
         }
+        let key = (w, [s[0], s[1]]);
+        // Unwritten since it was decoded (every page still watched): reuse
+        // without reading it.
+        if let Some((_, t, pages)) = self.tex_store.get(&key) {
+            if !pages.is_empty() && pages.iter().all(|&p| self.ctx.mem.gpu_pages.is_marked(p)) {
+                return Some(t.clone());
+            }
+        }
         let mut data = vec![0u8; size as usize];
         gpu_read(self.ctx, self.inst, va, &mut data);
-        let key = (w, [s[0], s[1]]);
         let hash = data_hash(&data);
-        if let Some((h, t)) = self.tex_store.get(&key) {
+        let pages = phys_pages(self.ctx, self.inst, va, size);
+        for &p in &pages {
+            self.ctx.mem.gpu_pages.mark(p as u32);
+        }
+        if let Some((h, t, watched)) = self.tex_store.get_mut(&key) {
             if *h == hash {
+                *watched = pages;
                 return Some(t.clone());
             }
         }
@@ -243,7 +270,7 @@ impl DrawIo<'_, '_> {
         if self.tex_store.len() >= 256 {
             self.tex_store.clear();
         }
-        self.tex_store.insert(key, (hash, t.clone()));
+        self.tex_store.insert(key, (hash, t.clone(), pages));
         Some(t)
     }
 }
@@ -609,6 +636,9 @@ impl Renderer {
 
     fn draw_inner(&mut self, ctx: &mut Ctx, inst: u64, regs: &[u32], cbufs: &HashMap<(u32, u32), (u64, u32)>) {
         self.draws += 1;
+        // Only the watch bits matter here; the list of written pages is
+        // not used.
+        ctx.mem.gpu_pages.dirty.clear();
         // Programs: VertexB (stage 1) and Pixel (stage 5).
         let base = (regs[PROGRAM_REGION] as u64) << 32 | regs[PROGRAM_REGION + 1] as u64;
         let mut progs: [Option<Arc<Program>>; 2] = Default::default();
