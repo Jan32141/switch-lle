@@ -785,6 +785,53 @@ impl Translator<'_> {
         slow
     }
 
+    /// SHA256H / SHA256H2 / SHA256SU1 (`three`, opcode 4/5/6) and
+    /// SHA256SU0 on SHA-NI. ARM keeps the state as ABCD / EFGH (element 0
+    /// = a / e); sha256rnds2 wants ABEF / CDGH (dword 3 = a / c).
+    fn sha256_native(&mut self, three: bool, opc: u32, rd: u32, rn: u32, rm: u32) {
+        let v = |r: u32| OFF_VREG + 16 * r as i32;
+        let e = &mut self.e;
+        if !three {
+            // SHA256SU0: W0..3 + sigma0(W1..4)
+            e.movdqu_load(1, RBX, v(rd));
+            e.movdqu_load(2, RBX, v(rn));
+            e.sha_rr(0xcc, 1, 2);
+            e.movdqu_store(RBX, v(rd), 1);
+            return;
+        }
+        if opc == 6 {
+            // SHA256SU1: d + W9..12 (n1, n2, n3, m0), then sigma1 of m.
+            e.movdqu_load(1, RBX, v(rd));
+            e.movdqu_load(2, RBX, v(rn));
+            e.movdqu_load(3, RBX, v(rm));
+            e.sse_rr(0x66, 0x6f, 4, 3);
+            e.palignr(4, 2, 4);
+            e.pop_rr(0xfe, 1, 4);
+            e.sha_rr(0xcd, 1, 3);
+            e.movdqu_store(RBX, v(rd), 1);
+            return;
+        }
+        // H: X = Vd (ABCD), Y = Vn (EFGH); H2: X = Vn, Y = Vd.
+        let (x, y) = if opc == 4 { (rd, rn) } else { (rn, rd) };
+        e.movdqu_load(1, RBX, v(x));
+        e.movdqu_load(2, RBX, v(y));
+        e.pshufd(1, 1, 0x1b); // [d, c, b, a]
+        e.pshufd(2, 2, 0x1b); // [h, g, f, e]
+        e.sse_rr(0x66, 0x6f, 3, 2);
+        e.sse_rr(0x66, 0x6d, 3, 1); // punpckhqdq: ABEF = [f, e, b, a]
+        e.sse_rr(0x66, 0x6f, 4, 2);
+        e.sse_rr(0x66, 0x6c, 4, 1); // punpcklqdq: CDGH = [h, g, d, c]
+        e.movdqu_load(XMM0, RBX, v(rm));
+        e.sha_rr(0xcb, 4, 3);
+        e.pshufd(XMM0, XMM0, 0x0e);
+        e.sha_rr(0xcb, 3, 4);
+        e.pshufd(3, 3, 0x1b); // [a, b, e, f]
+        e.pshufd(4, 4, 0x1b); // [c, d, g, h]
+        e.sse_rr(0x66, 0x6f, 1, 3);
+        e.sse_rr(0x66, if opc == 4 { 0x6c } else { 0x6d }, 1, 4);
+        e.movdqu_store(RBX, v(rd), 1);
+    }
+
     /// Native SIMD: vector logic, add/sub and AES. None: interpreter.
     fn simd(&mut self, i: u32, pc: u64, idx: u32) -> Option<Flow> {
         let q = bit(i, 30);
@@ -838,6 +885,15 @@ impl Translator<'_> {
             return Some(Flow::Continue);
         }
         if let Op::Sha(three) = op {
+            let opc = if three { bits(i, 14, 12) } else { bits(i, 16, 12) };
+            if host_sha() && ((three && (4..=6).contains(&opc)) || (!three && opc == 2)) {
+                self.sha256_native(three, opc, rd, rn, rm);
+                let done = self.e.jmp_fwd();
+                self.e.bind(slow);
+                self.interp(i, pc, idx, false);
+                self.e.bind(done);
+                return Some(Flow::Continue);
+            }
             // Registers live in the core: write back / reload around the call.
             self.writeback();
             let e = &mut self.e;
@@ -1334,6 +1390,11 @@ pub fn compile(core: &Core, bus: &mut Bus, pc: u64, pa: u64, cells: &mut LinkCel
 fn simd_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SL_JIT_SIMD").map_or(true, |v| v != "0"))
+}
+
+fn host_sha() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| std::arch::is_x86_feature_detected!("sha") && std::arch::is_x86_feature_detected!("ssse3"))
 }
 
 fn host_ssse3() -> bool {

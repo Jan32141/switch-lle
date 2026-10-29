@@ -419,6 +419,33 @@ impl Emitter {
         self.modrm(3, dst, src);
     }
 
+    /// NP 0F 38 op /r between xmm registers (SHA: sha256rnds2 CB with
+    /// xmm0 implicit, sha256msg1 CC, sha256msg2 CD).
+    pub fn sha_rr(&mut self, op: u8, dst: u8, src: u8) {
+        self.rex(false, dst, 0, src, false);
+        self.b(0x0f);
+        self.b(0x38);
+        self.b(op);
+        self.modrm(3, dst, src);
+    }
+
+    /// pshufd xmm, xmm, imm8
+    pub fn pshufd(&mut self, dst: u8, src: u8, imm: u8) {
+        self.sse_rr(0x66, 0x70, dst, src);
+        self.b(imm);
+    }
+
+    /// palignr xmm, xmm, imm8 (dst:src >> imm bytes)
+    pub fn palignr(&mut self, dst: u8, src: u8, imm: u8) {
+        self.b(0x66);
+        self.rex(false, dst, 0, src, false);
+        self.b(0x0f);
+        self.b(0x3a);
+        self.b(0x0f);
+        self.modrm(3, dst, src);
+        self.b(imm);
+    }
+
     /// bswap r32 / r64
     pub fn bswap(&mut self, r: u8, w64: bool) {
         self.rex(w64, 0, 0, r, false);
