@@ -52,6 +52,8 @@ pub struct Renderer {
     memo: HashMap<u64, Vec<u8>>,
     /// Draws answered from `memo`.
     pub memo_hits: u64,
+    /// Host copies of render targets by address (see `draw_inner`).
+    surfaces: HashMap<u64, Vec<u8>>,
     /// Decoded shader programs by address, with a hash of their code.
     programs: HashMap<u64, (u64, Arc<Program>)>,
     /// Decoded textures kept across draws (see `TexStore`).
@@ -616,17 +618,23 @@ impl Renderer {
                 continue;
             }
             let va = base + p[1] as u64;
-            let mut raw = vec![0u8; SPH_SIZE + MAX_CODE];
-            gpu_read(ctx, inst, va, &mut raw);
-            // Decoded programs are kept by address and a hash of the code.
-            let hash = data_hash(&raw);
-            let prog = match self.programs.get(&va) {
-                Some((h, prog)) if *h == hash => prog.clone(),
-                _ => {
+            // Decoded programs are kept by address and a hash of their
+            // header and code: only those bytes are read to check them.
+            let cached = self.programs.get(&va).and_then(|(h, prog)| {
+                let mut raw = vec![0u8; SPH_SIZE + prog.code.len() * 8];
+                gpu_read(ctx, inst, va, &mut raw);
+                (data_hash(&raw) == *h).then(|| prog.clone())
+            });
+            let prog = match cached {
+                Some(prog) => prog,
+                None => {
+                    let mut raw = vec![0u8; SPH_SIZE + MAX_CODE];
+                    gpu_read(ctx, inst, va, &mut raw);
                     let code = program_code(&raw[SPH_SIZE..]);
                     self.survey(va, stage, &raw, &code, (p[0] >> 4) & 0xf);
                     let len = code.last().map_or(0, |c| c.0 / 8 + 1);
                     let words: Vec<u64> = raw[SPH_SIZE..].chunks_exact(8).take(len).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect();
+                    let hash = data_hash(&raw[..SPH_SIZE + words.len() * 8]);
                     let prog = Arc::new(Program::new(words));
                     if self.programs.len() >= 1024 {
                         self.programs.clear();
@@ -786,31 +794,68 @@ impl Renderer {
             }
         }
 
-        // The render target, read as a whole and written back once.
-        // Only the band of rows the triangles cover is read and written
-        // back: whole block rows (8 GOB lines times the block height) so
-        // the band is one contiguous range.
+        // Only the parts of the render target the triangles cover are read
+        // and written back: whole GOBs (64 bytes x 8 rows) for block-linear
+        // targets, row pieces for pitch-linear ones. `surf` is a host copy
+        // of the target kept between draws; only these spans of it are
+        // current.
         let (rw, rh) = (rt.pixels_wide() as i32, rt.height as i32);
-        let (mut ylo, mut yhi) = (rh, 0);
+        let (mut xlo, mut xhi, mut ylo, mut yhi) = (rw, 0, rh, 0);
         for tri in &tris {
             for &v in tri {
                 if let Some(q) = screen.get(v) {
-                    if q[1].is_finite() {
+                    if q[0].is_finite() && q[1].is_finite() {
+                        xlo = xlo.min(q[0].floor().max(0.0) as i32);
+                        xhi = xhi.max((q[0].ceil() as i32).min(rw));
                         ylo = ylo.min(q[1].floor().max(0.0) as i32);
                         yhi = yhi.max((q[1].ceil() as i32).min(rh));
                     }
                 }
             }
         }
-        let band_rows = if rt.pitch_linear() { 1 } else { 8 * rt.block_height() };
-        let band_bytes = if rt.pitch_linear() { rt.width as u64 } else { rt.size() / (rt.height as u64).div_ceil(band_rows as u64).max(1) };
-        let base = if ylo < yhi { (ylo as u32 / band_rows) as u64 * band_bytes } else { 0 };
-        let end = if ylo < yhi { (((yhi as u32 - 1) / band_rows + 1) as u64 * band_bytes).min(rt.size()) } else { 0 };
         let dump = std::env::var_os("SL_DRAW_DUMP").is_some();
-        let (base, end) = if dump { (0, rt.size()) } else { (base, end) };
-        let mut surf = vec![0u8; (end - base) as usize];
-        gpu_read(io.ctx, inst, rt.va + base, &mut surf);
-        let base = base as usize;
+        if dump {
+            (xlo, xhi, ylo, yhi) = (0, rw, 0, rh);
+        }
+        let size = rt.size() as usize;
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        if xlo < xhi && ylo < yhi {
+            let bpp = rt.bytes_per_pixel();
+            let (xlo, xhi, ylo, yhi) = (xlo as u32, xhi as u32, ylo as u32, yhi as u32);
+            if rt.pitch_linear() {
+                for y in ylo..yhi {
+                    spans.push(((y * rt.width + xlo * bpp) as usize, ((xhi - xlo) * bpp) as usize));
+                }
+            } else {
+                let gobs_wide = (rt.width * bpp).div_ceil(64);
+                let bh = rt.block_height();
+                for gx in (xlo * bpp / 64)..=((xhi * bpp - 1) / 64) {
+                    for gy in (ylo / 8)..=((yhi - 1) / 8) {
+                        let o = block_linear_offset(gx * 64, gy * 8, gobs_wide, bh) as usize;
+                        match spans.last_mut() {
+                            Some(last) if last.0 + last.1 == o => last.1 += 512,
+                            _ => spans.push((o, 512)),
+                        }
+                    }
+                }
+            }
+            spans.retain_mut(|sp| {
+                sp.1 = sp.1.min(size.saturating_sub(sp.0));
+                sp.1 > 0
+            });
+        }
+        let mut surf = self.surfaces.remove(&rt.va).unwrap_or_default();
+        surf.resize(size, 0);
+        for &(o, n) in &spans {
+            gpu_read(io.ctx, inst, rt.va + o as u64, &mut surf[o..o + n]);
+        }
+        let spans_hash = || {
+            let mut h = 0u64;
+            for &(o, n) in &spans {
+                h = (h ^ data_hash(&surf[o..o + n]) ^ (o as u64) << 32).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23);
+            }
+            h
+        };
 
         // A draw whose inputs all match an earlier one (registers, vertex
         // results, pixel program, constants, textures and the pixels it
@@ -821,8 +866,8 @@ impl Renderer {
                 let cb: Vec<u64> = env.cbufs.iter().map(|w| data_hash(&w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())).collect();
                 crate::info!(
                     "memo: draw {} rt {:#x} band {:#x}+{:#x} surf {:016x} regs {:016x} outs {:016x} ps {:016x} cb {:x?} tex {:x?}",
-                    self.draws, rt.va, base, surf.len(),
-                    data_hash(&surf),
+                    self.draws, rt.va, spans.first().map_or(0, |s| s.0), spans.iter().map(|s| s.1).sum::<usize>(),
+                    spans_hash(),
                     data_hash(&regs.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()),
                     data_hash(&outs.iter().flatten().flat_map(|v| v.to_bits().to_le_bytes()).collect::<Vec<u8>>()),
                     data_hash(&ps.code.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()),
@@ -830,10 +875,20 @@ impl Renderer {
                     env.textures.iter().map(|(h, t)| (*h, t.as_ref().map_or(0, |t| t.hash))).collect::<Vec<_>>()
                 );
             }
-            let mut h = data_hash(&surf);
+            let mut h = spans_hash();
             let mut mix = |v: u64| h = (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(31);
-            mix(rt.va ^ (base as u64) << 40);
-            mix(data_hash(&regs.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()));
+            mix(rt.va ^ (spans.len() as u64) << 40);
+            // Only the registers shading depends on: other state (counters,
+            // addresses already folded into the vertex results, textures
+            // and constants below) changes from draw to draw without
+            // changing the pixels.
+            let state: Vec<u32> = [rt.width, rt.height, rt.format, rt.tile_mode, blend_on as u32, topology]
+                .into_iter()
+                .chain(b)
+                .chain(vp.iter().map(|v| v.to_bits()))
+                .chain(indices.iter().copied())
+                .collect();
+            mix(data_hash(&state.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()));
             mix(data_hash(&outs.iter().flatten().flat_map(|v| v.to_bits().to_le_bytes()).collect::<Vec<u8>>()));
             mix(data_hash(&ps.code.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()));
             for (slot, words) in env.cbufs.iter().enumerate() {
@@ -847,8 +902,13 @@ impl Renderer {
             h
         };
         if let Some(result) = self.memo.get(&memo_key) {
-            if result.len() == surf.len() {
-                gpu_write(io.ctx, inst, rt.va + base as u64, result);
+            if result.len() == spans.iter().map(|s| s.1).sum::<usize>() {
+                let mut k = 0;
+                for &(o, n) in &spans {
+                    gpu_write(io.ctx, inst, rt.va + o as u64, &result[k..k + n]);
+                    k += n;
+                }
+                self.surfaces.insert(rt.va, surf);
                 self.memo_hits += 1;
                 drop(io);
                 self.textures = textures;
@@ -916,7 +976,7 @@ impl Renderer {
                         }
                         let src: [f32; 4] = std::array::from_fn(|c| f(t.r[c]));
                         let o = rt.offset(x as u32, y as u32) as usize;
-                        let Some(px) = o.checked_sub(base).and_then(|o| surf.get(o..o + 4)) else { continue };
+                        let Some(px) = surf.get(o..o + 4) else { continue };
                         let dst = read_pixel(rt.format, px);
                         let v = if blend_on {
                             std::array::from_fn(|c| {
@@ -944,16 +1004,20 @@ impl Renderer {
                 })
             };
             for (o, bytes) in results.into_iter().flatten() {
-                surf[o - base..o - base + 4].copy_from_slice(&bytes);
+                surf[o..o + 4].copy_from_slice(&bytes);
                 self.pixels += 1;
             }
         }
-        gpu_write(io.ctx, inst, rt.va + base as u64, &surf);
+        let mut result = Vec::with_capacity(spans.iter().map(|s| s.1).sum());
+        for &(o, n) in &spans {
+            gpu_write(io.ctx, inst, rt.va + o as u64, &surf[o..o + n]);
+            result.extend_from_slice(&surf[o..o + n]);
+        }
         // Keep at most ~64 MiB of results.
-        if self.memo.values().map(|v| v.len()).sum::<usize>() + surf.len() > 64 << 20 {
+        if self.memo.values().map(|v| v.len()).sum::<usize>() + result.len() > 64 << 20 {
             self.memo.clear();
         }
-        self.memo.insert(memo_key, surf.clone());
+        self.memo.insert(memo_key, result);
         // SL_DRAW_DUMP=<dir>: save the render target after draws 1, 2, 4,
         // 8, ... and every 64th.
         if let Ok(dir) = std::env::var("SL_DRAW_DUMP") {
@@ -980,6 +1044,7 @@ impl Renderer {
         }
         drop(io);
         self.textures = textures;
+        self.surfaces.insert(rt.va, surf);
     }
 }
 
