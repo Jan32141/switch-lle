@@ -171,6 +171,14 @@ pub fn hist_report() -> String {
     s
 }
 
+/// SHA1/SHA256 (FP access checked by the caller): 3-register forms when
+/// `three` is non-zero.
+extern "C" fn h_sha(ctx: *mut A64Ctx, instr: u32, three: u32) {
+    // SAFETY: the dispatcher passes valid, exclusively owned pointers.
+    let core = unsafe { &mut *(*ctx).core };
+    core.jit_sha(instr, three != 0);
+}
+
 const OFF_CTX_HTLB: i32 = std::mem::offset_of!(A64Ctx, htlb) as i32;
 const OFF_CTX_EPOCH: i32 = std::mem::offset_of!(A64Ctx, epoch) as i32;
 const OFF_CTX_BUDGET: i32 = std::mem::offset_of!(A64Ctx, budget) as i32;
@@ -676,6 +684,7 @@ impl Translator<'_> {
             Logic(bool, u32),
             AddSub(bool, u32),
             Aes(u32),
+            Sha(bool),
         }
         let op = if i & 0x9f20_fc00 == 0x0e20_1c00 && !(bit(i, 29) && bits(i, 23, 22) != 0) {
             Op::Logic(bit(i, 29), bits(i, 23, 22))
@@ -683,10 +692,29 @@ impl Translator<'_> {
             Op::AddSub(bit(i, 29), bits(i, 23, 22))
         } else if i & 0xffff_cc00 == 0x4e28_4800 && host_aes() {
             Op::Aes(bits(i, 13, 12))
+        } else if i & 0xff20_8c00 == 0x5e00_0000 && bits(i, 14, 12) != 7 {
+            Op::Sha(true)
+        } else if i & 0xff3e_0c00 == 0x5e28_0800 && bits(i, 16, 12) <= 2 {
+            Op::Sha(false)
         } else {
             return None;
         };
         let slow = self.fp_guard();
+        if let Op::Sha(three) = op {
+            // Registers live in the core: write back / reload around the call.
+            self.writeback();
+            let e = &mut self.e;
+            e.mov_rr64(RDI, R12);
+            e.mov_ri(RSI, i);
+            e.mov_ri(RDX, three as u32);
+            e.call_abs(h_sha as *const () as u64);
+            self.reload();
+            let done = self.e.jmp_fwd();
+            self.e.bind(slow);
+            self.interp(i, pc, idx, false);
+            self.e.bind(done);
+            return Some(Flow::Continue);
+        }
         let e = &mut self.e;
         match op {
             Op::Logic(u, opc) => {
@@ -715,6 +743,7 @@ impl Translator<'_> {
                 let opc = if sub { [0xf8, 0xf9, 0xfa, 0xfb] } else { [0xfc, 0xfd, 0xfe, 0xd4] }[size as usize];
                 e.pop_rr(opc, XMM0, XMM1);
             }
+            Op::Sha(_) => unreachable!(),
             Op::Aes(k) => {
                 e.sse_rr(0x66, 0xef, XMM1, XMM1); // pxor xmm1, xmm1 (zero key)
                 match k {

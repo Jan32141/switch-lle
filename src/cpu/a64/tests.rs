@@ -796,6 +796,17 @@ fn jit_simd_matches_interpreter() {
         mov v20.16b, v2.16b
         aesd v20.16b, v3.16b
         aesimc v21.16b, v20.16b
+        mov v22.16b, v0.16b
+        sha256h q22, q1, v2.4s
+        mov v23.16b, v1.16b
+        sha256h2 q23, q0, v3.4s
+        mov v24.16b, v2.16b
+        sha256su0 v24.4s, v3.4s
+        mov v25.16b, v3.16b
+        sha256su1 v25.4s, v0.4s, v1.4s
+        mov v26.16b, v0.16b
+        sha1c q26, s1, v2.4s
+        sha1h s27, s3
         hlt #0
     "
     );

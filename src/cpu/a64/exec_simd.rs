@@ -454,6 +454,12 @@ impl Core {
         (self.vreg[r as usize] >> (32 * k)) as u32
     }
 
+    /// SHA1/SHA256 instructions for translated code (FP access already
+    /// checked): 3-register (`three`) or 2-register forms.
+    pub fn jit_sha(&mut self, i: u32, three: bool) {
+        let _ = if three { self.crypto_sha3(i) } else { self.crypto_sha2(i) };
+    }
+
     fn crypto_sha3(&mut self, i: u32) -> Exec {
         let rd = bits(i, 4, 0);
         let rn = bits(i, 9, 5);
