@@ -26,6 +26,7 @@ const IER_EORD: u32 = 1 << 5;
 const LSR_DR: u32 = 1 << 0;
 const LSR_THRE: u32 = 1 << 5;
 const LSR_TEMT: u32 = 1 << 6;
+const LSR_RX_EMPTY: u32 = 1 << 9;
 
 pub struct Uart {
     pub port: char,
@@ -97,6 +98,7 @@ impl Uart {
             self.rx.push_back(b);
             self.rx_sched.pop_front();
             self.last_rx_us = t;
+            self.eord = false;
         }
         if let Some(t) = self.eord_at {
             if t <= now && self.rx_sched.is_empty() {
@@ -133,13 +135,13 @@ impl Uart {
             THR_RBR_DLL if self.lcr & LCR_DLAB != 0 => self.dll,
             THR_RBR_DLL => self.rx.pop_front().unwrap_or(0) as u32,
             IIR_FCR => {
-                // Reading IIR acknowledges THRE and EORD.
+                // Reading IIR acknowledges THRE. End of receive data stays
+                // pending (Horizon's driver reads IIR once per condition it
+                // tests) until new data arrives, the interrupt is disabled
+                // or the FIFO is reset.
                 let id = self.iir_id();
-                match id {
-                    0x02 => self.thre = false,
-                    0x08 => self.eord = false,
-                    0x0c if self.rx.is_empty() => self.eord = false,
-                    _ => {}
+                if id == 0x02 {
+                    self.thre = false;
                 }
                 id | if self.fcr & 1 != 0 { 0xc0 } else { 0 }
             }
@@ -147,7 +149,9 @@ impl Uart {
             IER_DLH => self.ier,
             LCR => self.lcr,
             MCR => self.mcr,
-            LSR => LSR_THRE | LSR_TEMT | if self.rx.is_empty() { 0 } else { LSR_DR },
+            // Tegra extension: [9] RX FIFO empty (Horizon drains the FIFO
+            // until it is set).
+            LSR => LSR_THRE | LSR_TEMT | if self.rx.is_empty() { LSR_RX_EMPTY } else { LSR_DR },
             MSR => 0xb0, // CTS, DSR, DCD asserted
             SPR => self.spr,
             _ => 0,
@@ -168,9 +172,6 @@ impl Uart {
         if self.rx.len() >= trigger && self.ier & IER_RDI != 0 {
             0x04
         } else if !self.rx.is_empty() && idle && self.ier & (IER_RTOIE | IER_RDI) != 0 {
-            0x0c
-        } else if self.eord && self.rx.is_empty() && self.ier & IER_RTOIE != 0 && std::env::var_os("SL_EORD_AS_TIMEOUT").is_some() {
-            // Experiment: Horizon finishes a DMA receive on a timeout.
             0x0c
         } else if self.eord && self.rx.is_empty() && self.ier & IER_EORD != 0 {
             0x08
@@ -214,7 +215,8 @@ impl Mmio for Uart {
         if self.joycon.is_some() && off != MSR && std::env::var_os("SL_UART_LOG").is_some() {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 400 {
-                crate::info!("uart{}: read {:#04x} -> {:#04x} (rx {})", self.port, off, v, self.rx.len());
+                let (pc, asid) = crate::bus::last_pc();
+                crate::info!("uart{}: read {:#04x} -> {:#04x} (rx {}) pc {:#x} asid {:#x}", self.port, off, v, self.rx.len(), pc, asid);
             }
         }
         v
@@ -241,11 +243,15 @@ impl Mmio for Uart {
                 if val & IER_THRI != 0 && self.ier & IER_THRI == 0 {
                     self.thre = true;
                 }
+                if val & IER_EORD == 0 {
+                    self.eord = false;
+                }
                 self.ier = val & 0xff;
             }
             IIR_FCR => {
                 if val & 2 != 0 {
                     self.rx.clear();
+                    self.eord = false;
                 }
                 self.fcr = val & 0xff;
             }

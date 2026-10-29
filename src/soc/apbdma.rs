@@ -6,6 +6,7 @@
 //!   STA   0x04  [31] busy, [30] end-of-transfer interrupt (write 1 clears)
 //!   AHB_PTR 0x10 memory address, APB_PTR 0x18 device FIFO address
 //!   WCOUNT  0x20 32-bit words to move, minus one
+//!   BYTE_STA 0x08 bytes transferred so far (counts up)
 //!   WORD_TRANSFER 0x24 the hardware word counter: it counts down from
 //!               WCOUNT, so bytes moved = length - 4 - value (as Linux's
 //!               tegra20-apb-dma computes it); STA [15:2] mirrors it
@@ -97,7 +98,8 @@ impl Mmio for ApbDma {
         if off >= CH_BASE && std::env::var_os("SL_UART_LOG").is_some() {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300 {
-                crate::info!("apbdma: read ch{} {:#04x} -> {:#x}", (off - CH_BASE) / CH_STRIDE, (off - CH_BASE) % CH_STRIDE, v);
+                let (pc, asid) = crate::bus::last_pc();
+                crate::info!("apbdma: read ch{} {:#04x} -> {:#x} pc {:#x} asid {:#x}", (off - CH_BASE) / CH_STRIDE, (off - CH_BASE) % CH_STRIDE, v, pc, asid);
             }
         }
         v
@@ -155,7 +157,9 @@ impl Mmio for ApbDma {
         match (off - CH_BASE) % CH_STRIDE {
             0x00 => c.csr,
             0x04 => c.sta | c.count(),
-            0x08 => c.count(),
+            // Bytes transferred so far (Horizon's UART driver uses this
+            // value directly as the received byte count).
+            0x08 => c.done,
             0x10 => c.ahb_ptr,
             0x14 => c.ahb_seq,
             0x18 => c.apb_ptr,

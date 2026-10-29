@@ -178,6 +178,20 @@ fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> 
     f(&mut dev.unknown, a as u32)
 }
 
+/// The guest instruction the CCPLEX last ran through the interpreter path
+/// (pc, asid), for device-access diagnostics.
+static LAST_PC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_ASID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn note_pc(pc: u64, asid: u16) {
+    LAST_PC.store(pc, std::sync::atomic::Ordering::Relaxed);
+    LAST_ASID.store(asid as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn last_pc() -> (u64, u64) {
+    (LAST_PC.load(std::sync::atomic::Ordering::Relaxed), LAST_ASID.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Tegra interrupt numbers of UART A..D.
 const UART_IRQS: [usize; 4] = [36, 37, 46, 90];
 

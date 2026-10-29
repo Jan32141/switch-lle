@@ -843,6 +843,7 @@ impl Core {
     /// changed, or a code page was written).
     pub fn jit_exec(&mut self, bus: &mut Bus, instr: u32, pc: u64) -> bool {
         self.cur_pc = pc;
+        crate::bus::note_pc(pc, self.cur_asid());
         self.cur_instr = instr;
         self.pc = pc.wrapping_add(4);
         let (el, spsel, daif) = (self.el, self.spsel, self.daif);
