@@ -987,6 +987,11 @@ impl Renderer {
             );
             static VS_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !VS_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                for (k, (i, n)) in ps.insns().enumerate() {
+                    if k % 4 != 0 {
+                        crate::info!("texdbg: ps {:3} {:016x} {}", k, i, n.unwrap_or("?"));
+                    }
+                }
                 for (k, (i, n)) in vs.insns().enumerate() {
                     if k % 4 != 0 {
                         crate::info!("texdbg: vs {:3} {:016x} {}", k, i, n.unwrap_or("?"));
@@ -995,7 +1000,8 @@ impl Renderer {
                 crate::info!("texdbg: indices {:?} vb_first {} attribs {:x?}", &indices[..indices.len().min(8)], regs[VB_FIRST], (0..8).map(|a| regs[VERTEX_ATTRIB + a]).collect::<Vec<_>>());
             }
             for (k, o) in outs.iter().enumerate().take(4) {
-                crate::info!("texdbg:  v{} pos {:?} attrs {:?}", k, &o[0x70 / 4..0x80 / 4], &o[0x80 / 4..0x80 / 4 + 12]);
+                let nz: Vec<(usize, f32)> = o.iter().enumerate().filter(|(_, v)| **v != 0.0).map(|(i, v)| (i * 4, *v)).collect();
+                crate::info!("texdbg:  v{} outputs {:x?}", k, nz);
             }
         }
         for tri in &tris {

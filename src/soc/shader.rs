@@ -265,8 +265,9 @@ pub fn run<I: Io + ?Sized>(t: &mut Thread, prog: &Program, io: &mut I) -> bool {
             let off = ((bits(i, 20, 24) as u32) << 8) as i32 >> 8;
             ((here as i64 + 1) * 8 + off as i64) as usize / 8
         };
-        // Flow control decides on its own predicate handling below.
-        if !t.pred(bits(i, 16, 3), bit(i, 19)) {
+        // SSY and PBK only record targets and are never predicated (their
+        // predicate field reads as P0); everything else obeys its guard.
+        if !matches!(op, Op::SSY | Op::PBK) && !t.pred(bits(i, 16, 3), bit(i, 19)) {
             continue;
         }
         let d = bits(i, 0, 8);
