@@ -188,6 +188,13 @@ const SDMMC_IRQS: [usize; 4] = [14, 15, 19, 31];
 const I2C_IRQS: [usize; 6] = [38, 84, 92, 120, 53, 63];
 
 impl Devices {
+    /// The GPU's last render target as RGB (for --rt-dump).
+    pub fn gpu_render_target(&mut self, mem: &mut crate::soc::PhysMem, clock: &crate::soc::Clock, sig: &mut crate::soc::Signals) -> Option<(u32, u32, Vec<u8>)> {
+        let iommu = self.mc.smmu_client_pd(mc::MC_SMMU_GPU_ASID);
+        let mut ctx = Ctx { mem, clock, sig, cpu: crate::soc::REQ_DMA, iommu };
+        self.gpu.render_target_rgb(&mut ctx)
+    }
+
     /// Drive the interrupt controller line of SD/eMMC controller `i`.
     pub fn update_sdmmc_irq(&mut self, i: usize) {
         let level = self.sdmmc[i].interrupt_line();

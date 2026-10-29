@@ -86,6 +86,7 @@ DEBUG OUTPUT:
     --trace-el0-at <pc>            start the --trace-el0 trace when a core reaches pc
     --trace-range <lo>-<hi>        only trace MMIO in [lo, hi)
     --fb-dump <file.png|.ppm>      write the display framebuffer on exit (and on Ctrl+C)
+    --rt-dump <file.png>           write the GPU's last render target on exit
     --profile                      print a PC histogram of the BPMP / core 0
     --fb-raw                       dump the portrait scan-out without rotating
     --fb-every <ms>                also save <file>-NNNN.ppm every ms of emulated time
@@ -127,6 +128,7 @@ struct Options {
     trace_el0_at: Option<u64>,
     trace_range: Option<(u64, u64)>,
     fb_dump: Option<PathBuf>,
+    rt_dump: Option<PathBuf>,
     fb_every_ms: u64,
     profile: bool,
     fb_raw: bool,
@@ -172,6 +174,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         trace_el0_at: None,
         trace_range: None,
         fb_dump: None,
+        rt_dump: None,
         fb_every_ms: 0,
         profile: false,
         fb_raw: false,
@@ -270,6 +273,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             }
             "--trace-from" => o.trace_from = parse_num(&next(&mut it, &a)?)?,
             "--fb-dump" => o.fb_dump = Some(next(&mut it, &a)?.into()),
+            "--rt-dump" => o.rt_dump = Some(next(&mut it, &a)?.into()),
             "--profile" => o.profile = true,
             "--fb-raw" => o.fb_raw = true,
             "--window" => o.window = true,
@@ -762,6 +766,16 @@ fn main() -> ExitCode {
                 std::fs::canonicalize(path).unwrap_or(path.clone()).display()
             ),
             None => eprintln!("     no framebuffer configured by the guest"),
+        }
+    }
+    if let Some(path) = &o.rt_dump {
+        let b = &mut m.bus;
+        match b.dev.gpu_render_target(&mut b.mem, &b.clock, &mut b.sig) {
+            Some((w, h, rgb)) => match std::fs::write(path, switch_lle::png::encode_rgb(w, h, &rgb)) {
+                Ok(()) => eprintln!("     render target {}x{} written to {}", w, h, path.display()),
+                Err(e) => eprintln!("     cannot write {}: {}", path.display(), e),
+            },
+            None => eprintln!("     no GPU render target used yet"),
         }
     }
     for (addr, len, path) in &o.dump_mem {

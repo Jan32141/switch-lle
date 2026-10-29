@@ -184,6 +184,58 @@ fn gmmu_translate(ctx: &mut Ctx, inst_block: u64, va: u64) -> Option<u64> {
 /// (nvgpu's `gk20a_mm_smmu_vaddr_translate`), otherwise it is physical.
 const SMMU_ADDRESS: u64 = 1 << 34;
 
+/// Fill `size` bytes of GPU virtual memory at `va` with `pattern`.
+fn gpu_fill(ctx: &mut Ctx, inst: u64, va: u64, size: u64, pattern: &[u8]) {
+    let mut page = vec![0u8; 0x1000];
+    for (i, b) in page.iter_mut().enumerate() {
+        *b = pattern[i % pattern.len()];
+    }
+    let mut done = 0u64;
+    while done < size {
+        let a = va + done;
+        let n = (0x1000 - (a & 0xfff)).min(size - done);
+        // Patterns are 1/2/4/8/16 bytes and `a` stays aligned to them.
+        if let Some(pa) = gmmu_translate(ctx, inst, a) {
+            let o = (a & 0xfff) as usize;
+            dma_write(ctx, pa, &page[o..o + n as usize]);
+        }
+        done += n;
+    }
+}
+
+/// Read `out.len()` bytes of GPU virtual memory at `va` (unmapped: zero).
+pub fn gpu_read(ctx: &mut Ctx, inst: u64, va: u64, out: &mut [u8]) {
+    let mut done = 0usize;
+    while done < out.len() {
+        let a = va + done as u64;
+        let n = ((0x1000 - (a & 0xfff)) as usize).min(out.len() - done);
+        match gmmu_translate(ctx, inst, a) {
+            Some(pa) => dma_read(ctx, pa, &mut out[done..done + n]),
+            None => out[done..done + n].fill(0),
+        }
+        done += n;
+    }
+}
+
+impl Gpu {
+    /// The last render target, de-tiled to RGB (width, height, pixels).
+    pub fn render_target_rgb(&self, ctx: &mut Ctx) -> Option<(u32, u32, Vec<u8>)> {
+        let (rt, inst) = self.engines.last_rt?;
+        let mut raw = vec![0u8; rt.size() as usize];
+        gpu_read(ctx, inst, rt.va, &mut raw);
+        let (w, h, bpp) = (rt.pixels_wide(), rt.height, rt.bytes_per_pixel() as usize);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let o = rt.offset(x, y) as usize;
+                let p = raw.get(o..o + bpp).unwrap_or(&[0; 16][..bpp]);
+                rgb.extend_from_slice(&super::maxwell3d::to_rgb(rt.format, p));
+            }
+        }
+        Some((w, h, rgb))
+    }
+}
+
 fn dma_read(ctx: &mut Ctx, addr: u64, out: &mut [u8]) {
     if addr & SMMU_ADDRESS != 0 {
         ctx.dma_read(addr & (SMMU_ADDRESS - 1), out);
@@ -240,7 +292,9 @@ pub struct Gpu {
     /// Per channel: the last method arguments (method -> value).
     chan_state: std::collections::HashMap<(u32, u32), u32>,
     /// Engine methods seen so far (logged once each).
-    methods_seen: HashSet<(u32, u32)>,
+    methods_seen: HashSet<(u32, u32, u32)>,
+    /// Engines bound to the channels' subchannels (Maxwell 3D, ...).
+    pub engines: super::maxwell3d::Engines,
 }
 
 impl Gpu {
@@ -255,6 +309,7 @@ impl Gpu {
             syncpt_incrs: Vec::new(),
             chan_state: Default::default(),
             methods_seen: HashSet::new(),
+            engines: Default::default(),
         }
     }
 
@@ -442,10 +497,15 @@ impl Gpu {
     /// One method write to a subchannel.
     fn method(&mut self, ch: u32, inst: u64, sub: u32, m: u32, v: u32, ctx: &mut Ctx) {
         self.chan_state.insert((ch, m), v);
-        if self.methods_seen.insert((sub, m)) {
+        if self.methods_seen.insert((ch, sub, m)) {
             crate::debug!("GPU: channel {} subchannel {} method {:#x} = {:#x}", ch, sub, m * 4, v);
         }
         let arg = |g: &Self, k: u32| g.chan_state.get(&(ch, k)).copied().unwrap_or(0);
+        if m == 0 || m >= 0x40 {
+            if let super::maxwell3d::Action::Fill { va, size, pattern } = self.engines.method(ch, inst, sub, m, v) {
+                gpu_fill(ctx, inst, va, size, &pattern);
+            }
+        }
         match m {
             // SyncpointB: [0] increment, [15:8] syncpoint (A holds the payload).
             HOST_SYNCPOINT_B if v & 1 == 1 => self.syncpt_incrs.push((v >> 8) & 0xff),
