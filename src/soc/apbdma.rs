@@ -97,7 +97,7 @@ impl Mmio for ApbDma {
         let v = self.peek(off);
         if off >= CH_BASE && std::env::var_os("SL_UART_LOG").is_some() {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300 {
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < super::uart::log_limit() {
                 let (pc, asid) = crate::bus::last_pc();
                 crate::info!("apbdma: read ch{} {:#04x} -> {:#x} pc {:#x} asid {:#x}", (off - CH_BASE) / CH_STRIDE, (off - CH_BASE) % CH_STRIDE, v, pc, asid);
             }

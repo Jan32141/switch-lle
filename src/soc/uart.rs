@@ -214,7 +214,7 @@ impl Mmio for Uart {
         let v = self.read_reg(off);
         if self.joycon.is_some() && off != MSR && std::env::var_os("SL_UART_LOG").is_some() {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 400 {
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < log_limit() {
                 let (pc, asid) = crate::bus::last_pc();
                 crate::info!("uart{}: read {:#04x} -> {:#04x} (rx {}) pc {:#x} asid {:#x}", self.port, off, v, self.rx.len(), pc, asid);
             }
@@ -227,7 +227,7 @@ impl Mmio for Uart {
         // (the Joy-Con rails), the first few thousand.
         if self.port != 'A' && std::env::var_os("SL_UART_LOG").is_some() {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3000 {
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < log_limit() {
                 crate::info!("uart{}: reg {:#04x} <- {:#04x} (lcr {:#x})", self.port, off, val, self.lcr);
             }
         }
@@ -271,4 +271,10 @@ impl Mmio for Uart {
             _ => 0,
         }
     }
+}
+
+/// SL_UART_LOG=<n>: how many register accesses to log (default 3000).
+pub fn log_limit() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("SL_UART_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(3000))
 }

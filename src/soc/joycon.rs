@@ -32,7 +32,13 @@ pub struct JoyCon {
     pub stick: (u16, u16),
     /// Packets handled (for logging).
     pub packets: u64,
+    /// Pairing state (subcommand 0x01): the host's Bluetooth address (big
+    /// endian) once paired; kept in the SPI pairing area at 0x2000.
+    host_addr: Option<[u8; 6]>,
 }
+
+/// The Long Term Key this Joy-Con hands out when paired.
+const LTK: [u8; 16] = [0x5a, 0x1c, 0x93, 0x2e, 0x47, 0x8b, 0x10, 0xd6, 0x39, 0xa4, 0x6e, 0x02, 0xf5, 0x81, 0x7c, 0x2b];
 
 pub fn crc8(data: &[u8]) -> u8 {
     let mut crc = 0u8;
@@ -60,7 +66,7 @@ fn packet(cmd: u8, subcmd: u8, status: u8, payload: &[u8]) -> Vec<u8> {
 
 impl JoyCon {
     pub fn new(right: bool) -> JoyCon {
-        JoyCon { right, inbuf: Vec::new(), timer: 0, buttons: Buttons::default(), stick: (0x800, 0x800), packets: 0 }
+        JoyCon { right, inbuf: Vec::new(), timer: 0, buttons: Buttons::default(), stick: (0x800, 0x800), packets: 0, host_addr: None }
     }
 
     fn mac(&self) -> [u8; 6] {
@@ -138,7 +144,8 @@ impl JoyCon {
         let centre = [0x00, 0x08, 0x80];
         let (l, r) = if self.right { (centre, st) } else { (st, centre) };
         // Battery full, powered by the rail (charging), Joy-Con on the rail.
-        let mut v = vec![id, self.timer, 0x9e, b.right, b.shared, b.left];
+        // Connection nibble 0xF: Joy-Con, powered by the console.
+        let mut v = vec![id, self.timer, 0x9f, b.right, b.shared, b.left];
         v.extend_from_slice(&l);
         v.extend_from_slice(&r);
         v.push(0x80);
@@ -160,31 +167,102 @@ impl JoyCon {
             return v;
         }
         let mut v = self.report_head(0x30);
+        // IMU: three samples of accel + gyro (Int16LE): at rest, 1 G
+        // (4096 at +-8 G) on the accelerometer's X axis, no rotation.
+        for _ in 0..3 {
+            for a in [4096i16, 0, 0, 0, 0, 0] {
+                v.extend_from_slice(&a.to_le_bytes());
+            }
+        }
         v.resize(49, 0);
         v
     }
 
+    /// A subcommand reply: (ACK byte, data). Formats from dekuNukem's
+    /// bluetooth_hid_subcommands_notes; where the notes give no reply, a
+    /// plain ACK (0x80), and 0x80 | data type for replies with data.
     fn subcommand(&mut self, sub: u8, args: &[u8]) -> (u8, Vec<u8>) {
         match sub {
-            // Device info: firmware 3.89, type, 2, MAC, 1, colours in SPI.
+            // Bluetooth manual pairing: 1 = host address in, our address
+            // out (little endian); 2 = LTK (each byte XOR 0xAA); 3 = save.
+            0x01 => match args.first() {
+                Some(1) => {
+                    if args.len() >= 7 {
+                        let mut a = [0u8; 6];
+                        for i in 0..6 {
+                            a[i] = args[6 - i];
+                        }
+                        self.host_addr = Some(a);
+                    }
+                    let mut d = vec![0x01];
+                    d.extend(self.mac().iter().rev());
+                    (0x81, d)
+                }
+                Some(2) => {
+                    let mut d = vec![0x02];
+                    d.extend(LTK.iter().rev().map(|b| b ^ 0xaa));
+                    (0x81, d)
+                }
+                Some(&step) => (0x81, vec![step]),
+                None => (0x80, Vec::new()),
+            },
+            // Device info: firmware, type, 2, MAC (big endian), 1, colours.
             0x02 => {
-                let mut d = vec![0x03, 0x89, if self.right { 2 } else { 1 }, 0x02];
+                // Firmware 4.33 (current for this system software).
+                let mut d = vec![0x04, 0x21, if self.right { 2 } else { 1 }, 0x02];
                 d.extend_from_slice(&self.mac());
                 d.extend_from_slice(&[0x01, 0x01]);
                 (0x82, d)
             }
-            // SPI flash read: address (u32), size (u8).
+            // Trigger buttons elapsed time: seven u16, nothing held.
+            0x04 => (0x83, vec![0; 14]),
+            // SPI flash read: address (u32), size (u8) echoed, then data.
             0x10 if args.len() >= 5 => {
                 let addr = u32::from_le_bytes([args[0], args[1], args[2], args[3]]);
                 let len = args[4].min(0x1d) as usize;
                 let mut d = args[..5].to_vec();
-                d.extend((0..len).map(|i| spi_byte(addr + i as u32, self.right)));
+                d.extend((0..len).map(|i| self.spi_byte(addr + i as u32)));
                 (0x90, d)
             }
-            // Trigger elapsed time.
-            0x04 => (0x83, vec![0; 14]),
+            // SPI write / erase: status 0 (success).
+            0x11 | 0x12 => (0x80, vec![0]),
+            // NFC/IR MCU configuration: 34 bytes of status.
+            0x21 => (0xa0, vec![0; 34]),
+            0x24 | 0x25 => (0x80, vec![0]),
+            0x29 => (0xa8, vec![0; 34]),
+            0x2b => (0xa9, vec![0; 20]),
+            // Player lights.
+            0x31 => (0xb0, vec![0x01]),
+            // IMU registers: address and count echoed, zeros.
+            0x43 if args.len() >= 2 => {
+                let mut d = vec![args[0], args[1]];
+                d.extend(std::iter::repeat_n(0, args[1].min(0x20) as usize));
+                (0xc0, d)
+            }
+            // Regulated voltage: 0x0640 (1600, "full").
+            0x50 => (0xd0, vec![0x40, 0x06]),
+            0x52 => (0xd1, vec![0x00]),
             _ => (0x80, Vec::new()),
         }
+    }
+
+    fn spi_byte(&self, addr: u32) -> u8 {
+        // Pairing info (0x2000): magic 0x95, size 0x22, checksum, host
+        // address (big endian), LTK (little endian), zeros, capability 0x68.
+        if (0x2000..0x2026).contains(&addr) {
+            let Some(host) = self.host_addr else { return 0xff };
+            let o = (addr - 0x2000) as usize;
+            return match o {
+                0 => 0x95,
+                1 => 0x22,
+                2 | 3 => 0,
+                4..=9 => host[o - 4],
+                10..=25 => LTK[o - 10],
+                36 => 0x68,
+                _ => 0,
+            };
+        }
+        spi_byte(addr, self.right)
     }
 }
 
@@ -202,7 +280,23 @@ fn spi_byte(addr: u32, right: bool) -> u8 {
     match addr {
         0x6000..=0x600f => 0xff, // serial number: none
         0x6012 => if right { 2 } else { 1 },
-        0x6020..=0x6037 => 0, // IMU calibration (zero offsets)
+        0x6013 => 0xa0,
+        0x601b => 0x01, // colours present
+        // IMU factory calibration: origins 0, sensitivities 0x4000 (accel)
+        // and 0x343b (gyro).
+        0x6020..=0x6037 => {
+            let o = (addr - 0x6020) as usize;
+            match o {
+                6..=11 => [0x00, 0x40][o % 2],
+                18..=23 => [0x3b, 0x34][o % 2],
+                _ => 0,
+            }
+        }
+        // 6-axis horizontal offsets: X 350, Y 0, Z +-4081.
+        0x6080..=0x6085 => {
+            let z: u16 = if right { 0xf00f } else { 0x0ff1 };
+            [0x5e, 0x01, 0x00, 0x00, z as u8, (z >> 8) as u8][(addr - 0x6080) as usize]
+        }
         0x603d..=0x6045 => left[(addr - 0x603d) as usize],
         0x6046..=0x604e => right_cal[(addr - 0x6046) as usize],
         0x6050..=0x6052 => 0x82, // body colour
