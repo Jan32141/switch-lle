@@ -38,6 +38,8 @@ pub struct A64Ctx {
     /// Set by a linkable exit that could not chain: the cell to fill
     /// with the block at `core.pc`.
     pub last_cell: *mut LinkCell,
+    /// Instructions run so far by this chain of blocks (starts at 0).
+    pub count: u64,
 }
 
 /// Where a block's direct exit continues: the target block's chain entry,
@@ -150,6 +152,11 @@ const OFF_CTX_HTLB: i32 = std::mem::offset_of!(A64Ctx, htlb) as i32;
 const OFF_CTX_EPOCH: i32 = std::mem::offset_of!(A64Ctx, epoch) as i32;
 const OFF_CTX_BUDGET: i32 = std::mem::offset_of!(A64Ctx, budget) as i32;
 const OFF_CTX_LAST: i32 = std::mem::offset_of!(A64Ctx, last_cell) as i32;
+const OFF_CTX_COUNT: i32 = std::mem::offset_of!(A64Ctx, count) as i32;
+const OFF_CTX_BUS: i32 = std::mem::offset_of!(A64Ctx, bus) as i32;
+/// Host registers that hold guest registers inside a block (callee-saved,
+/// so they survive helper calls; written back before them).
+const CACHE_REGS: [u8; 3] = [RBP, R13, R15];
 const OFF_HTLB_W: i32 = std::mem::offset_of!(HostTlb, w) as i32;
 const OFF_EXCL: i32 = std::mem::offset_of!(Bus, exclusive) as i32;
 const OFF_X: i32 = std::mem::offset_of!(Core, x) as i32;
@@ -197,6 +204,8 @@ struct Translator<'a> {
     /// Offset of the current stack pointer (sp_el[EL or 0]).
     sp_off: i32,
     el: u8,
+    /// Guest registers (0..=30) kept in host registers: (guest, host).
+    cached: Vec<(u32, u8)>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -214,10 +223,33 @@ impl Translator<'_> {
         e.sub_rsp(8);
         e.mov_rr64(R12, RDI);
         e.code.extend_from_slice(&[0x48, 0x8b, 0x1f]); // mov rbx, [rdi]
-        e.code.extend_from_slice(&[0x4c, 0x8b, 0x6f, 0x08]); // mov r13, [rdi+8]
         e.load64(R14, RDI, OFF_CTX_HTLB);
-        // r15d counts the instructions run by this chain of blocks.
-        e.alu_rr(Alu::Xor, R15, R15);
+    }
+
+    fn cache_off(&self, g: u32) -> i32 {
+        OFF_X + 8 * g as i32
+    }
+
+    /// Load the cached guest registers (block entry, after helper calls).
+    fn reload(&mut self) {
+        for i in 0..self.cached.len() {
+            let (g, h) = self.cached[i];
+            let off = self.cache_off(g);
+            self.e.load64(h, RBX, off);
+        }
+    }
+
+    /// Write the cached guest registers back to the core.
+    fn writeback(&mut self) {
+        for i in 0..self.cached.len() {
+            let (g, h) = self.cached[i];
+            let off = self.cache_off(g);
+            self.e.store64(RBX, off, h);
+        }
+    }
+
+    fn host_of(&self, g: u32) -> Option<u8> {
+        self.cached.iter().find(|c| c.0 == g).map(|c| c.1)
     }
 
     fn epilogue(&mut self) {
@@ -250,13 +282,15 @@ impl Translator<'_> {
             self.exit(n);
             return;
         };
+        self.writeback();
         let e = &mut self.e;
-        e.alu_ri(Alu::Add, R15, n);
+        e.add64_mem_imm(R12, OFF_CTX_COUNT, n as i32);
         e.mov_ri64(RAX, cell as u64);
         e.load64(RCX, RAX, 8);
         e.cmp_rm64(RCX, R12, OFF_CTX_EPOCH);
         let stale = e.jcc_fwd(cc::NE);
-        e.cmp_rm64(R15, R12, OFF_CTX_BUDGET);
+        e.load64(RCX, R12, OFF_CTX_COUNT);
+        e.cmp_rm64(RCX, R12, OFF_CTX_BUDGET);
         let spent = e.jcc_fwd(cc::AE);
         e.load64(RAX, RAX, 0);
         e.jmp_reg(RAX);
@@ -274,6 +308,8 @@ impl Translator<'_> {
             } else {
                 self.e.alu_rr(Alu::Xor, dst, dst);
             }
+        } else if let Some(h) = self.host_of(n) {
+            self.e.mov_rr64(dst, h);
         } else {
             self.e.load64(dst, RBX, OFF_X + 8 * n as i32);
         }
@@ -290,6 +326,8 @@ impl Translator<'_> {
         }
         if n == 31 {
             self.e.store64(RBX, self.sp_off, src);
+        } else if let Some(h) = self.host_of(n) {
+            self.e.mov_rr64(h, src);
         } else {
             self.e.store64(RBX, OFF_X + 8 * n as i32, src);
         }
@@ -359,11 +397,13 @@ impl Translator<'_> {
 
     /// Interpret one instruction; `ends` forces the block to end after it.
     fn interp(&mut self, op: u32, pc: u64, idx: u32, ends: bool) -> Flow {
+        self.writeback();
         let e = &mut self.e;
         e.mov_rr64(RDI, R12);
         e.mov_ri(RSI, op);
         e.mov_ri64(RDX, pc);
         e.call_abs(h_interp as *const () as u64);
+        self.reload();
         if ends {
             self.exit(idx + 1);
             return Flow::End;
@@ -424,8 +464,9 @@ impl Translator<'_> {
         if write {
             // A store must clear other cores' exclusive reservations; leave
             // that to the bus whenever any monitor is armed.
+            e.load64(RAX, R12, OFF_CTX_BUS);
             for k in 0..6 {
-                e.cmp_m64_imm(R13, OFF_EXCL + 8 * k, NO_EXCLUSIVE as i64 as i32);
+                e.cmp_m64_imm(RAX, OFF_EXCL + 8 * k, NO_EXCLUSIVE as i64 as i32);
                 slow.push(e.jcc_fwd(cc::NE));
             }
         }
@@ -776,7 +817,7 @@ impl Translator<'_> {
             let target = pc.wrapping_add(sext((bits(i, 25, 0) as u64) << 2, 28));
             if bit(i, 31) {
                 self.e.mov_ri64(RAX, pc.wrapping_add(4));
-                self.e.store64(RBX, OFF_X + 8 * 30, RAX);
+                self.st(30, RAX, false, true);
             }
             self.exit_to(target, idx + 1);
             return Some(Flow::End);
@@ -815,7 +856,7 @@ impl Translator<'_> {
             self.ld(RAX, bits(i, 9, 5), false);
             if opc == 1 {
                 self.e.mov_ri64(RCX, pc.wrapping_add(4));
-                self.e.store64(RBX, OFF_X + 8 * 30, RCX);
+                self.st(30, RCX, false, true);
             }
             self.e.store64(RBX, OFF_PC, RAX);
             self.exit(idx + 1);
@@ -828,7 +869,8 @@ impl Translator<'_> {
         let mut ret_points = Vec::new();
         for (l, n) in std::mem::take(&mut self.exits) {
             self.e.bind(l);
-            self.e.mov_rr(RAX, R15);
+            self.writeback();
+            self.e.load64(RAX, R12, OFF_CTX_COUNT);
             if n != 0 {
                 self.e.alu_ri(Alu::Add, RAX, n);
             }
@@ -846,10 +888,27 @@ impl Translator<'_> {
 /// current EL/SPSel.
 pub fn compile(core: &Core, bus: &mut Bus, pc: u64, pa: u64, cells: &mut LinkCells) -> Compiled {
     let sp_index = if core.spsel { core.el as i32 } else { 0 };
-    let mut t = Translator { e: Emitter::new(), cells, start: pc, exits: Vec::new(), sp_off: OFF_SP + 8 * sp_index, el: core.el };
+    let mut t = Translator { e: Emitter::new(), cells, start: pc, exits: Vec::new(), sp_off: OFF_SP + 8 * sp_index, el: core.el, cached: Vec::new() };
     t.prologue();
     let page_left = ((0x1000 - (pc & 0xfff)) / 4) as usize;
     let max = MAX_BLOCK.min(page_left);
+    // Cache the guest registers the block names most often (a register
+    // field counts once per instruction field naming it).
+    if cache_enabled() {
+        let mut uses = [0u32; 31];
+        for k in 0..max {
+            let op = bus.read(pa + 4 * k as u64, 4, core.id) as u32;
+            for f in [op & 31, op >> 5 & 31, op >> 16 & 31, op >> 10 & 31] {
+                if f < 31 {
+                    uses[f as usize] += 1;
+                }
+            }
+        }
+        let mut order: Vec<u32> = (0..31).filter(|&g| uses[g as usize] >= 2).collect();
+        order.sort_by_key(|&g| std::cmp::Reverse(uses[g as usize]));
+        t.cached = order.into_iter().take(CACHE_REGS.len()).zip(CACHE_REGS).collect();
+    }
+    t.reload();
     let mut n = 0u32;
     loop {
         let ipc = pc.wrapping_add(4 * n as u64);
@@ -867,10 +926,19 @@ pub fn compile(core: &Core, bus: &mut Bus, pc: u64, pa: u64, cells: &mut LinkCel
     Compiled { code: t.finish(), len: n }
 }
 
+/// SL_JIT_REGCACHE=1 keeps a block's three most used guest registers in
+/// host registers. Off by default: with many interpreter fallbacks per
+/// block the write-back/reload around each costs more than it saves
+/// (boot to 5.5e9: 95 s -> 105 s).
+fn cache_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SL_JIT_REGCACHE").is_ok_and(|v| v == "1"))
+}
+
 /// Offset of a block's chain entry: just past the prologue.
 pub fn chain_offset() -> usize {
     let mut cells = LinkCells::new(0);
-    let mut t = Translator { e: Emitter::new(), cells: &mut cells, start: 0, exits: Vec::new(), sp_off: 0, el: 0 };
+    let mut t = Translator { e: Emitter::new(), cells: &mut cells, start: 0, exits: Vec::new(), sp_off: 0, el: 0, cached: Vec::new() };
     t.prologue();
     t.e.code.len()
 }
