@@ -55,7 +55,19 @@ const SCTLR_TE: u32 = 1 << 30;
 pub trait A9Mem {
     fn read(&mut self, addr: u32, size: u32) -> u32;
     fn write(&mut self, addr: u32, size: u32, val: u32);
+    /// Host address of the plain-RAM page at physical `page` (4 KiB
+    /// aligned), if reads of it have no side effects. Valid while
+    /// `host_gen` is unchanged.
+    fn host_page(&mut self, _page: u32) -> Option<*const u8> {
+        None
+    }
+    fn host_gen(&self) -> u64 {
+        0
+    }
 }
+
+/// Read cache: virtual page -> host page, in front of the MMU and the bus.
+const HCACHE: usize = 256;
 
 /// A translation fault: the fault status and address for the abort.
 struct Fault {
@@ -118,6 +130,10 @@ pub struct A9 {
     c15_diag: u32,
     /// MMU translations: virtual page -> physical page (one-entry-per-page cache).
     tlb: Tlb,
+    /// (virtual page + 1, host page address); see `fast_read`.
+    hcache: Box<[(u32, usize); HCACHE]>,
+    /// `A9Mem::host_gen` the read cache was filled under.
+    hgen: u64,
     /// Exclusive monitor: the address of the last LDREX, if still open.
     exclusive: Option<u32>,
     pub vfp: vfp::Vfp,
@@ -176,6 +192,8 @@ impl A9 {
             c15_power: 0,
             c15_diag: 0,
             tlb: Default::default(),
+            hcache: Box::new([(0, 0); HCACHE]),
+            hgen: u64::MAX,
             exclusive: None,
             vfp: Default::default(),
             reported: Default::default(),
@@ -417,9 +435,12 @@ impl A9 {
             }
             self.advance_it();
         } else {
-            let op = match self.translate(mem, pc) {
-                Ok(pa) => mem.read(pa, 4),
-                Err(f) => return self.prefetch_abort(f),
+            let op = match self.fast_read(mem, pc, 4) {
+                Some(op) => op,
+                None => match self.translate(mem, pc) {
+                    Ok(pa) => mem.read(pa, 4),
+                    Err(f) => return self.prefetch_abort(f),
+                },
             };
             self.cur_len = 4;
             self.r[15] = pc.wrapping_add(4);
@@ -436,6 +457,9 @@ impl A9 {
     }
 
     fn fetch16(&mut self, mem: &mut impl A9Mem, va: u32) -> Result<u16, ()> {
+        if let Some(v) = self.fast_read(mem, va, 2) {
+            return Ok(v as u16);
+        }
         match self.translate(mem, va) {
             Ok(pa) => Ok(mem.read(pa, 2) as u16),
             Err(f) => {
@@ -690,7 +714,42 @@ impl A9 {
         Ok(pa)
     }
 
+    /// Read from plain RAM through the host-page cache; None when the
+    /// access needs the full path (MMIO, faults, page crossing).
+    #[inline]
+    fn fast_read(&mut self, mem: &mut impl A9Mem, va: u32, size: u32) -> Option<u32> {
+        if (va & 0xfff) + size > 0x1000 {
+            return None;
+        }
+        let gen = mem.host_gen();
+        if gen != self.hgen {
+            self.hcache.fill((0, 0));
+            self.hgen = gen;
+        }
+        let vpn = va >> 12;
+        let slot = vpn as usize % HCACHE;
+        let (tag, mut host) = self.hcache[slot];
+        if tag != vpn.wrapping_add(1) {
+            let pa = self.translate(mem, va).ok()?;
+            host = mem.host_page(pa & !0xfff)? as usize;
+            self.hcache[slot] = (vpn.wrapping_add(1), host);
+        }
+        // SAFETY: host_page returned a live 4 KiB RAM page and the access
+        // stays inside it.
+        let p = (host + (va & 0xfff) as usize) as *const u8;
+        Some(unsafe {
+            match size {
+                1 => *p as u32,
+                2 => u16::from_le_bytes(*(p as *const [u8; 2])) as u32,
+                _ => u32::from_le_bytes(*(p as *const [u8; 4])),
+            }
+        })
+    }
+
     fn read_mem(&mut self, mem: &mut impl A9Mem, va: u32, size: u32) -> Result<u32, ()> {
+        if let Some(v) = self.fast_read(mem, va, size) {
+            return Ok(v);
+        }
         if self.sctlr & SCTLR_M != 0 && (va & 0xfff) + size > 0x1000 {
             // Crosses a page: byte by byte.
             let mut v = 0;
@@ -744,6 +803,9 @@ impl A9 {
 
     /// MRC/MCR p15. Returns false for unknown registers.
     fn cp15(&mut self, read: bool, opc1: u32, crn: u32, crm: u32, opc2: u32, val: &mut u32) -> bool {
+        if !read && matches!(crn, 1 | 2 | 3 | 8) {
+            self.hcache.fill((0, 0));
+        }
         let reg: Option<&mut u32> = match (crn, opc1, crm, opc2) {
             (0, 0, 0, 0) => {
                 *val = MIDR;

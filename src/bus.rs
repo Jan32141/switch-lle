@@ -639,7 +639,9 @@ impl Bus {
 
     /// A read issued by the ADSP core (post its own ARM MMU).
     pub fn adsp_read(&mut self, ipa: u32, size: u32) -> u32 {
-        self.note_adsp_mmio(ipa, None);
+        if crate::log::enabled(crate::log::Level::Debug) {
+            self.note_adsp_mmio(ipa, None);
+        }
         if (ape::ADSP_PERIPH_BASE..ape::ADSP_PERIPH_END).contains(&ipa) {
             return self.dev.ape.dsp_priv_read(ipa - ape::ADSP_PERIPH_BASE, &self.clock);
         }
@@ -668,7 +670,9 @@ impl Bus {
                 }
             }
         }
-        self.note_adsp_mmio(ipa, Some(val));
+        if crate::log::enabled(crate::log::Level::Debug) {
+            self.note_adsp_mmio(ipa, Some(val));
+        }
         if (ape::ADSP_PERIPH_BASE..ape::ADSP_PERIPH_END).contains(&ipa) {
             return self.dev.ape.dsp_priv_write(ipa - ape::ADSP_PERIPH_BASE, val, &self.clock);
         }
@@ -754,6 +758,18 @@ pub struct AdspMem<'a>(pub &'a mut Bus);
 impl crate::cpu::a9::A9Mem for AdspMem<'_> {
     fn read(&mut self, addr: u32, size: u32) -> u32 {
         self.0.adsp_read(addr, size)
+    }
+    fn host_page(&mut self, page: u32) -> Option<*const u8> {
+        let b = &mut *self.0;
+        if (ape::ADSP_PERIPH_BASE..ape::ADSP_PERIPH_END).contains(&page) || (ape::AMISC_BASE as u32..ape::AGIC_END as u32).contains(&page) {
+            return None;
+        }
+        let pa = b.adsp_translate(page)?;
+        let off = pa.checked_sub(DRAM_BASE)?;
+        (off + 0x1000 <= b.mem.dram.size()).then(|| b.mem.dram.host_ptr(off) as *const u8)
+    }
+    fn host_gen(&self) -> u64 {
+        self.0.dev.mc.smmu_gen
     }
     fn write(&mut self, addr: u32, size: u32, val: u32) {
         self.0.adsp_write(addr, size, val);
