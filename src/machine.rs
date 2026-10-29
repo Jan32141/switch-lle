@@ -38,6 +38,7 @@ pub struct Machine {
     pub cores: Vec<Core>,
     /// The audio DSP (Cortex-A9), running once the host releases it.
     pub adsp: A9,
+    adsp_slices: u64,
     pub adsp_running: bool,
     /// Emulated time (µs) of the next ADSP PC sample (debug log).
     adsp_sample_us: u64,
@@ -63,6 +64,7 @@ impl Machine {
             bpmp,
             cores: (0..4).map(Core::new).collect(),
             adsp: A9::new(),
+            adsp_slices: 0,
             adsp_running: false,
             adsp_sample_us: 0,
             slice: 256,
@@ -222,7 +224,12 @@ impl Machine {
         // APE timers also interrupt the host (the AMISC timer).
         self.bus.dev.ape.update_timers(&self.bus.clock);
         self.bus.dev.gic.set_spi(crate::soc::ape::HOST_IRQ, self.bus.dev.ape.host_irq_line());
-        if self.adsp_running && !self.adsp.halted {
+        // SL_ADSP_DIV=n: give the ADSP only every n-th slice (it busy-polls
+        // once booted, and nothing on screen depends on its speed).
+        static ADSP_DIV: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let div = *ADSP_DIV.get_or_init(|| std::env::var("SL_ADSP_DIV").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1));
+        self.adsp_slices += 1;
+        if self.adsp_running && !self.adsp.halted && self.adsp_slices % div == 0 {
             self.adsp.irq_line = self.bus.dev.ape.adsp_irq_line();
             let n = self.adsp.run(&mut AdspMem(&mut self.bus), self.slice);
             ran_any |= n > 0;

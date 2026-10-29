@@ -28,6 +28,7 @@ pub mod kfuse;
 pub mod map;
 pub mod max77620_rtc;
 pub mod gpu3d;
+pub mod shader;
 pub mod maxwell3d;
 pub mod maxwell_ops;
 pub mod mc;

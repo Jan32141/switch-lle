@@ -203,6 +203,19 @@ fn gpu_fill(ctx: &mut Ctx, inst: u64, va: u64, size: u64, pattern: &[u8]) {
     }
 }
 
+/// Write `data` to GPU virtual memory at `va` (unmapped pages: dropped).
+pub fn gpu_write(ctx: &mut Ctx, inst: u64, va: u64, data: &[u8]) {
+    let mut done = 0usize;
+    while done < data.len() {
+        let a = va + done as u64;
+        let n = ((0x1000 - (a & 0xfff)) as usize).min(data.len() - done);
+        if let Some(pa) = gmmu_translate(ctx, inst, a) {
+            dma_write(ctx, pa, &data[done..done + n]);
+        }
+        done += n;
+    }
+}
+
 /// Read `out.len()` bytes of GPU virtual memory at `va` (unmapped: zero).
 pub fn gpu_read(ctx: &mut Ctx, inst: u64, va: u64, out: &mut [u8]) {
     let mut done = 0usize;
@@ -222,7 +235,7 @@ impl Gpu {
         for a in std::mem::take(&mut self.engines.actions) {
             match a {
                 super::maxwell3d::Action::Fill { va, size, pattern } => gpu_fill(ctx, inst, va, size, &pattern),
-                super::maxwell3d::Action::Draw { regs } => self.renderer.draw(ctx, inst, &regs),
+                super::maxwell3d::Action::Draw { regs, cbufs } => self.renderer.draw(ctx, inst, &regs, &cbufs),
             }
         }
     }

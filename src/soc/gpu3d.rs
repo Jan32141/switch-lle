@@ -1,28 +1,49 @@
-//! Software execution of Maxwell 3D draws.
+//! Software execution of Maxwell 3D draws: vertex fetch, the vertex
+//! shader, viewport transform, triangle rasterisation, the pixel shader
+//! (with texture sampling), blending and the render target write.
 //!
-//! So far: on each draw, the enabled shader programs are read from GPU
-//! memory and surveyed (opcode names logged once per program, and the
-//! code saved under $SL_SHADER_DUMP if set), as the first step towards
-//! running them. Register layout as in yuzu / Eden's maxwell_3d.h.
+//! Enough for 2D UI: triangle lists/strips/fans and quads into render
+//! target 0, unsigned-normalised colour formats, no depth or stencil.
+//! Register layout as in yuzu / Eden's maxwell_3d.h and texture.h
+//! (GPL-2.0-or-later).
 
-use super::gpu::gpu_read;
+use super::gpu::{gpu_read, gpu_write};
+use super::maxwell3d::{block_linear_offset, RenderTarget};
 use super::maxwell_ops::opcode;
+use super::shader::{self, Io, Thread};
 use super::Ctx;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Word offsets of the 3D registers used here.
+const RT: usize = 0x200;
+const VIEWPORT: usize = 0x280;
+const VB_FIRST: usize = 0x35d;
+const VB_COUNT: usize = 0x35e;
+const VERTEX_ATTRIB: usize = 0x458;
+const BLEND_PER_TARGET_ENABLED: usize = 0x4b9;
+const BLEND: usize = 0x4cf;
+const TEX_SAMPLER: usize = 0x557;
+const TEX_HEADER: usize = 0x55d;
 const PROGRAM_REGION: usize = 0x582;
+const VERTEX_BEGIN: usize = 0x586;
+const INDEX_BUFFER: usize = 0x5f2;
+const VERTEX_STREAMS: usize = 0x700;
+const BLEND_PER_TARGET: usize = 0x780;
 const PIPELINES: usize = 0x800;
 const PIPELINE_STRIDE: usize = 0x10;
+const BINDLESS_SLOT: usize = 0x982;
 /// Shader program header (SPH) size before the code.
-const SPH_SIZE: u64 = 0x50;
+const SPH_SIZE: usize = 0x50;
 const MAX_CODE: usize = 0x4000;
+/// Attribute space of a vertex (byte addresses 0..0x400).
+const ATTRS: usize = 0x100;
 
 #[derive(Default)]
 pub struct Renderer {
     /// Programs already surveyed (GPU VA).
     seen: HashSet<u64>,
     pub draws: u64,
+    pub pixels: u64,
 }
 
 /// Instructions of a program up to its end: words at multiples of 4 are
@@ -54,43 +75,640 @@ pub fn program_code(code: &[u8]) -> Vec<(usize, u64)> {
     out
 }
 
+/// A decoded texture (RGBA8) with its sampler state.
+struct Texture {
+    w: u32,
+    h: u32,
+    rgba: Vec<[u8; 4]>,
+    linear: bool,
+    wrap: [u32; 2],
+}
+
+/// Per-draw state the shaders see.
+struct DrawIo<'a, 'c> {
+    ctx: &'a mut Ctx<'c>,
+    inst: u64,
+    regs: &'a [u32],
+    /// Constant buffers of the current stage, read lazily: slot -> words.
+    cbufs: &'a HashMap<(u32, u32), (u64, u32)>,
+    cb_cache: HashMap<(u32, u32), Vec<u32>>,
+    stage: u32,
+    tex_cache: HashMap<u32, Option<Texture>>,
+    /// Vertex stage: inputs (attribute words) and outputs.
+    vin: [f32; ATTRS],
+    vout: [f32; ATTRS],
+    /// Pixel stage: the three vertices' outputs, barycentrics (screen
+    /// space) and 1/w per vertex; the pixel centre.
+    tri: [[f32; ATTRS]; 3],
+    bary: [f32; 3],
+    inv_w: [f32; 3],
+    frag: [f32; 2],
+}
+
+impl DrawIo<'_, '_> {
+    fn cbuf_words(&mut self, slot: u32) -> &Vec<u32> {
+        let key = (self.stage, slot);
+        if !self.cb_cache.contains_key(&key) {
+            let words = match self.cbufs.get(&key) {
+                Some(&(va, size)) => {
+                    let mut raw = vec![0u8; size.min(0x10000) as usize];
+                    gpu_read(self.ctx, self.inst, va, &mut raw);
+                    raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+                }
+                None => Vec::new(),
+            };
+            self.cb_cache.insert(key, words);
+        }
+        &self.cb_cache[&key]
+    }
+
+    fn texture(&mut self, handle: u32) -> Option<&Texture> {
+        if !self.tex_cache.contains_key(&handle) {
+            let t = self.load_texture(handle);
+            self.tex_cache.insert(handle, t);
+        }
+        self.tex_cache[&handle].as_ref()
+    }
+
+    fn load_texture(&mut self, handle_offset: u32) -> Option<Texture> {
+        let slot = self.regs[BINDLESS_SLOT] & 0x1f;
+        let raw_handle = *self.cbuf_words(slot).get(handle_offset as usize / 4)?;
+        let (tic_id, tsc_id) = (raw_handle & 0xfffff, raw_handle >> 20);
+        let tic_base = (self.regs[TEX_HEADER] as u64) << 32 | self.regs[TEX_HEADER + 1] as u64;
+        let tsc_base = (self.regs[TEX_SAMPLER] as u64) << 32 | self.regs[TEX_SAMPLER + 1] as u64;
+        let mut tic = [0u8; 32];
+        gpu_read(self.ctx, self.inst, tic_base + tic_id as u64 * 32, &mut tic);
+        let mut tsc = [0u8; 32];
+        gpu_read(self.ctx, self.inst, tsc_base + tsc_id as u64 * 32, &mut tsc);
+        let w: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(tic[i * 4..i * 4 + 4].try_into().unwrap()));
+        let s: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(tsc[i * 4..i * 4 + 4].try_into().unwrap()));
+        let format = w[0] & 0x7f;
+        let va = (w[2] as u64 & 0xffff) << 32 | w[1] as u64;
+        let version = (w[2] >> 21) & 7;
+        let width = (w[4] & 0xffff) + 1;
+        let height = (w[5] & 0xffff) + 1;
+        let swz = [(w[0] >> 19) & 7, (w[0] >> 22) & 7, (w[0] >> 25) & 7, (w[0] >> 28) & 7];
+        let block_linear = version == 3 || version == 4;
+        let bh = 1 << ((w[3] >> 3) & 7);
+        let pitch = (w[3] & 0xffff) << 5;
+        let fmt = TexFormat::of(format)?;
+        let (bw, bhp) = fmt.block;
+        let (blocks_w, blocks_h) = (width.div_ceil(bw), height.div_ceil(bhp));
+        let row_bytes = blocks_w * fmt.bytes;
+        let size = if block_linear {
+            let gobs_wide = row_bytes.div_ceil(64);
+            gobs_wide as u64 * 512 * bh as u64 * (blocks_h as u64).div_ceil(8 * bh as u64)
+        } else {
+            pitch as u64 * blocks_h as u64
+        };
+        if va == 0 || size == 0 || size > 64 << 20 {
+            return None;
+        }
+        let mut data = vec![0u8; size as usize];
+        gpu_read(self.ctx, self.inst, va, &mut data);
+        let mut rgba = vec![[0u8; 4]; (width * height) as usize];
+        for by in 0..blocks_h {
+            for bx in 0..blocks_w {
+                let o = if block_linear {
+                    block_linear_offset(bx * fmt.bytes, by, row_bytes.div_ceil(64), bh) as usize
+                } else {
+                    (by * pitch + bx * fmt.bytes) as usize
+                };
+                let Some(b) = data.get(o..o + fmt.bytes as usize) else { continue };
+                let texels = decode_block(format, b);
+                for ty in 0..bhp {
+                    for tx in 0..bw {
+                        let (x, y) = (bx * bw + tx, by * bhp + ty);
+                        if x < width && y < height {
+                            let c = texels[(ty * bw + tx) as usize];
+                            let pick = |src: u32| match src {
+                                2..=5 => c[src as usize - 2],
+                                6 | 7 => 255,
+                                _ => 0,
+                            };
+                            rgba[(y * width + x) as usize] = [pick(swz[0]), pick(swz[1]), pick(swz[2]), pick(swz[3])];
+                        }
+                    }
+                }
+            }
+        }
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+            crate::info!("GPU: texture {}x{} format {:#x} at {:#x} ({})", width, height, format, va, if block_linear { "block linear" } else { "pitch" });
+        }
+        Some(Texture { w: width, h: height, rgba, linear: s[1] & 3 == 2, wrap: [s[0] & 7, (s[0] >> 3) & 7] })
+    }
+}
+
+/// Texture format layout: texels per block and bytes per block.
+struct TexFormat {
+    block: (u32, u32),
+    bytes: u32,
+}
+
+impl TexFormat {
+    fn of(format: u32) -> Option<TexFormat> {
+        let (block, bytes) = match format {
+            0x08 | 0x07 | 0x09 => ((1, 1), 4),
+            0x12 | 0x13 | 0x14 | 0x15 | 0x18 | 0x1b => ((1, 1), 2),
+            0x1d | 0x34 => ((1, 1), 1),
+            0x24 | 0x27 => ((4, 4), 8),
+            0x25 | 0x26 | 0x28 => ((4, 4), 16),
+            _ => {
+                static WARNED: std::sync::Mutex<Option<HashSet<u32>>> = std::sync::Mutex::new(None);
+                if WARNED.lock().unwrap().get_or_insert_with(HashSet::new).insert(format) {
+                    crate::warn!("GPU: texture format {:#x} not supported", format);
+                }
+                return None;
+            }
+        };
+        Some(TexFormat { block, bytes })
+    }
+}
+
+/// Texels of one block as RGBA (R, G, B, A before the swizzle).
+fn decode_block(format: u32, b: &[u8]) -> Vec<[u8; 4]> {
+    let x5 = |v: u32| ((v << 3) | (v >> 2)) as u8;
+    let x6 = |v: u32| ((v << 2) | (v >> 4)) as u8;
+    let x4 = |v: u32| (v * 17) as u8;
+    let h = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as u32;
+    match format {
+        0x08 | 0x07 => vec![[b[0], b[1], b[2], if format == 0x07 { 255 } else { b[3] }]],
+        0x09 => {
+            let v = u32::from_le_bytes(b[..4].try_into().unwrap());
+            vec![[(v & 0x3ff) as u8 >> 0, ((v >> 12) & 0xff) as u8, ((v >> 22) & 0xff) as u8, x4((v >> 30) * 5)]]
+        }
+        0x15 => {
+            let v = h(0);
+            vec![[x5(v & 31), x6((v >> 5) & 63), x5(v >> 11), 255]]
+        }
+        0x12 => {
+            let v = h(0);
+            vec![[x4(v & 15), x4((v >> 4) & 15), x4((v >> 8) & 15), x4(v >> 12)]]
+        }
+        0x13 => {
+            let v = h(0);
+            vec![[x5(v & 31), x5((v >> 5) & 31), x5((v >> 10) & 31), if v >> 15 != 0 { 255 } else { 0 }]]
+        }
+        0x14 => {
+            let v = h(0);
+            vec![[x5((v >> 11) & 31), x5((v >> 6) & 31), x5((v >> 1) & 31), if v & 1 != 0 { 255 } else { 0 }]]
+        }
+        0x18 => vec![[b[0], b[1], 0, 255]],
+        0x1b => vec![[b[1], 0, 0, 255]],
+        0x1d => vec![[b[0], 0, 0, 255]],
+        0x34 => vec![[0, 0, 0, b[0]]],
+        0x24 => bc1(b, true),
+        0x25 => {
+            let mut c = bc1(&b[8..], false);
+            for (i, t) in c.iter_mut().enumerate() {
+                let a = (b[i / 2] >> (4 * (i % 2))) & 15;
+                t[3] = a * 17;
+            }
+            c
+        }
+        0x26 => {
+            let mut c = bc1(&b[8..], false);
+            let a = bc4(&b[..8]);
+            for (t, a) in c.iter_mut().zip(a) {
+                t[3] = a;
+            }
+            c
+        }
+        0x27 => bc4(b).into_iter().map(|r| [r, 0, 0, 255]).collect(),
+        0x28 => bc4(&b[..8]).into_iter().zip(bc4(&b[8..])).map(|(r, g)| [r, g, 0, 255]).collect(),
+        _ => vec![[255, 0, 255, 255]; 1],
+    }
+}
+
+/// BC1 colour block (16 texels).
+fn bc1(b: &[u8], alpha: bool) -> Vec<[u8; 4]> {
+    let c0 = u16::from_le_bytes([b[0], b[1]]) as u32;
+    let c1 = u16::from_le_bytes([b[2], b[3]]) as u32;
+    let rgb = |c: u32| [((c >> 11) * 255 / 31) as i32, (((c >> 5) & 63) * 255 / 63) as i32, ((c & 31) * 255 / 31) as i32];
+    let (a, bb) = (rgb(c0), rgb(c1));
+    let mix = |x: i32, y: i32, n: i32, d: i32| ((x * (d - n) + y * n) / d) as u8;
+    let mut pal = [[0u8; 4]; 4];
+    pal[0] = [a[0] as u8, a[1] as u8, a[2] as u8, 255];
+    pal[1] = [bb[0] as u8, bb[1] as u8, bb[2] as u8, 255];
+    if c0 > c1 || !alpha {
+        pal[2] = [mix(a[0], bb[0], 1, 3), mix(a[1], bb[1], 1, 3), mix(a[2], bb[2], 1, 3), 255];
+        pal[3] = [mix(a[0], bb[0], 2, 3), mix(a[1], bb[1], 2, 3), mix(a[2], bb[2], 2, 3), 255];
+    } else {
+        pal[2] = [mix(a[0], bb[0], 1, 2), mix(a[1], bb[1], 1, 2), mix(a[2], bb[2], 1, 2), 255];
+        pal[3] = [0, 0, 0, 0];
+    }
+    let idx = u32::from_le_bytes(b[4..8].try_into().unwrap());
+    (0..16).map(|i| pal[((idx >> (2 * i)) & 3) as usize]).collect()
+}
+
+/// BC4 single-channel block (16 values).
+fn bc4(b: &[u8]) -> Vec<u8> {
+    let (r0, r1) = (b[0] as u32, b[1] as u32);
+    let mut pal = [0u32; 8];
+    pal[0] = r0;
+    pal[1] = r1;
+    if r0 > r1 {
+        for i in 1..7 {
+            pal[i + 1] = (r0 * (7 - i as u32) + r1 * i as u32) / 7;
+        }
+    } else {
+        for i in 1..5 {
+            pal[i + 1] = (r0 * (5 - i as u32) + r1 * i as u32) / 5;
+        }
+        pal[6] = 0;
+        pal[7] = 255;
+    }
+    let mut bits = 0u64;
+    for k in 0..6 {
+        bits |= (b[2 + k] as u64) << (8 * k);
+    }
+    (0..16).map(|i| pal[((bits >> (3 * i)) & 7) as usize] as u8).collect()
+}
+
+fn wrap(c: f32, mode: u32) -> f32 {
+    match mode {
+        0 => c - c.floor(),
+        1 => {
+            let t = (c * 0.5 - (c * 0.5).floor()) * 2.0;
+            if t > 1.0 { 2.0 - t } else { t }
+        }
+        _ => c.clamp(0.0, 1.0),
+    }
+}
+
+impl Texture {
+    fn texel(&self, x: i32, y: i32) -> [f32; 4] {
+        let x = x.clamp(0, self.w as i32 - 1) as u32;
+        let y = y.clamp(0, self.h as i32 - 1) as u32;
+        self.rgba[(y * self.w + x) as usize].map(|c| c as f32 / 255.0)
+    }
+
+    fn sample(&self, u: f32, v: f32) -> [f32; 4] {
+        let (u, v) = (wrap(u, self.wrap[0]), wrap(v, self.wrap[1]));
+        let (x, y) = (u * self.w as f32 - 0.5, v * self.h as f32 - 0.5);
+        if !self.linear {
+            return self.texel((x + 0.5).floor() as i32, (y + 0.5).floor() as i32);
+        }
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let (x0, y0) = (x0 as i32, y0 as i32);
+        let (a, b, c, d) = (self.texel(x0, y0), self.texel(x0 + 1, y0), self.texel(x0, y0 + 1), self.texel(x0 + 1, y0 + 1));
+        std::array::from_fn(|i| (a[i] * (1.0 - fx) + b[i] * fx) * (1.0 - fy) + (c[i] * (1.0 - fx) + d[i] * fx) * fy)
+    }
+}
+
+impl Io for DrawIo<'_, '_> {
+    fn attr(&mut self, addr: u32) -> f32 {
+        if self.stage == 4 {
+            // Pixel stage: position is the fragment coordinate.
+            return match addr {
+                0x70 => self.frag[0],
+                0x74 => self.frag[1],
+                _ => self.ipa(addr),
+            };
+        }
+        self.vin.get(addr as usize / 4).copied().unwrap_or(0.0)
+    }
+
+    fn set_attr(&mut self, addr: u32, v: f32) {
+        if let Some(o) = self.vout.get_mut(addr as usize / 4) {
+            *o = v;
+        }
+    }
+
+    fn ipa(&mut self, addr: u32) -> f32 {
+        let k = addr as usize / 4;
+        match addr {
+            0x70 => self.frag[0],
+            0x74 => self.frag[1],
+            0x7c => (0..3).map(|i| self.bary[i] * self.inv_w[i]).sum(),
+            _ if k < ATTRS => (0..3).map(|i| self.bary[i] * self.tri[i][k] * self.inv_w[i]).sum(),
+            _ => 0.0,
+        }
+    }
+
+    fn cbuf(&mut self, slot: u32, offset: u32) -> u32 {
+        self.cbuf_words(slot).get(offset as usize / 4).copied().unwrap_or(0)
+    }
+
+    fn sample(&mut self, handle: u32, u: f32, v: f32) -> [f32; 4] {
+        match self.texture(handle) {
+            Some(t) => t.sample(u, v),
+            None => [1.0, 0.0, 1.0, 1.0],
+        }
+    }
+}
+
+fn f(v: u32) -> f32 {
+    f32::from_bits(v)
+}
+
+/// One component of a vertex attribute.
+fn fetch_attr(data: &[u8], size: u32, ty: u32) -> [f32; 4] {
+    // (components, bits per component)
+    let (n, bits) = match size {
+        0x01 => (4, 32),
+        0x02 => (3, 32),
+        0x03 => (4, 16),
+        0x04 => (2, 32),
+        0x05 => (3, 16),
+        0x0a | 0x33 => (4, 8),
+        0x0f => (2, 16),
+        0x12 => (1, 32),
+        0x13 => (3, 8),
+        0x18 | 0x32 => (2, 8),
+        0x1b => (1, 16),
+        0x1d | 0x34 => (1, 8),
+        _ => (0, 8),
+    };
+    let mut out = [0.0, 0.0, 0.0, 1.0];
+    for (c, o) in out.iter_mut().enumerate().take(n) {
+        let b = c * bits / 8;
+        let raw: u32 = match bits {
+            8 => data.get(b).copied().unwrap_or(0) as u32,
+            16 => data.get(b..b + 2).map_or(0, |d| u16::from_le_bytes([d[0], d[1]]) as u32),
+            _ => data.get(b..b + 4).map_or(0, |d| u32::from_le_bytes(d.try_into().unwrap())),
+        };
+        let max = if bits == 32 { u32::MAX as f32 } else { ((1u64 << bits) - 1) as f32 };
+        let signed = |r: u32| ((r << (32 - bits)) as i32 >> (32 - bits)) as f32;
+        *o = match ty {
+            1 => (signed(raw) / (max / 2.0).floor()).max(-1.0),
+            2 => raw as f32 / max,
+            3 | 6 => signed(raw),
+            4 | 5 => raw as f32,
+            _ if bits == 16 => super::maxwell3d::f16_to_f32(raw as u16),
+            _ => f32::from_bits(raw),
+        };
+    }
+    out
+}
+
+/// Blend factor (D3D and GL encodings).
+fn factor(f: u32, src: [f32; 4], dst: [f32; 4], c: usize) -> f32 {
+    match f {
+        0x1 | 0x4000 => 0.0,
+        0x2 | 0x4001 => 1.0,
+        0x3 | 0x4300 => src[c],
+        0x4 | 0x4301 => 1.0 - src[c],
+        0x5 | 0x4302 => src[3],
+        0x6 | 0x4303 => 1.0 - src[3],
+        0x7 | 0x4304 => dst[3],
+        0x8 | 0x4305 => 1.0 - dst[3],
+        0x9 | 0x4306 => dst[c],
+        0xa | 0x4307 => 1.0 - dst[c],
+        _ => 1.0,
+    }
+}
+
+fn equation(op: u32, s: f32, d: f32) -> f32 {
+    match op {
+        2 | 0x800a => s - d,
+        3 | 0x800b => d - s,
+        4 | 0x8007 => s.min(d),
+        5 | 0x8008 => s.max(d),
+        _ => s + d,
+    }
+}
+
 impl Renderer {
+    fn survey(&mut self, va: u64, stage: usize, raw: &[u8], code: &[(usize, u64)], kind: u32) {
+        if !self.seen.insert(va) {
+            return;
+        }
+        let mut names: Vec<&str> = code.iter().map(|&(_, i)| opcode(i).unwrap_or("?")).collect();
+        if let Ok(dir) = std::env::var("SL_SHADER_DUMP") {
+            let len = SPH_SIZE + code.last().map_or(0, |c| c.0 + 8);
+            let _ = std::fs::write(format!("{}/shader_{:x}_s{}.bin", dir, va, stage), &raw[..len.min(raw.len())]);
+        }
+        let n = names.len();
+        names.sort();
+        names.dedup();
+        crate::info!("GPU: shader stage {} at {:#x} (type {}): {} instructions, {}", stage, va, kind, n, names.join(" "));
+    }
+
     /// A draw with the 3D registers `regs` of the channel (instance block
-    /// `inst`).
-    pub fn draw(&mut self, ctx: &mut Ctx, inst: u64, regs: &[u32]) {
+    /// `inst`) and its bound constant buffers.
+    pub fn draw(&mut self, ctx: &mut Ctx, inst: u64, regs: &[u32], cbufs: &HashMap<(u32, u32), (u64, u32)>) {
         self.draws += 1;
+        // Programs: VertexB (stage 1) and Pixel (stage 5).
         let base = (regs[PROGRAM_REGION] as u64) << 32 | regs[PROGRAM_REGION + 1] as u64;
+        let mut progs: [Vec<u64>; 2] = Default::default();
         for stage in 0..6 {
             let p = &regs[PIPELINES + stage * PIPELINE_STRIDE..];
-            // VertexB (stage 1) is always enabled.
             if p[0] & 1 == 0 && stage != 1 {
                 continue;
             }
             let va = base + p[1] as u64;
-            if !self.seen.insert(va) {
+            let mut raw = vec![0u8; SPH_SIZE + MAX_CODE];
+            gpu_read(ctx, inst, va, &mut raw);
+            let code = program_code(&raw[SPH_SIZE..]);
+            self.survey(va, stage, &raw, &code, (p[0] >> 4) & 0xf);
+            let words: Vec<u64> = raw[SPH_SIZE..].chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect();
+            let len = code.last().map_or(0, |c| c.0 / 8 + 1);
+            match stage {
+                1 => progs[0] = words[..len].to_vec(),
+                5 => progs[1] = words[..len].to_vec(),
+                _ => {}
+            }
+        }
+        if progs[0].is_empty() || progs[1].is_empty() {
+            return;
+        }
+
+        // Render target 0.
+        let r = &regs[RT..RT + 6];
+        let rt = RenderTarget { va: (r[0] as u64 & 0xff) << 32 | r[1] as u64, width: r[2], height: r[3], format: r[4], tile_mode: r[5] };
+        if rt.va == 0 || rt.width == 0 || rt.height == 0 || rt.bytes_per_pixel() != 4 {
+            return;
+        }
+
+        // Vertices: indexed or a plain range.
+        let ib_count = regs[INDEX_BUFFER + 6];
+        let indices: Vec<u32> = if ib_count > 0 {
+            let ib = (regs[INDEX_BUFFER] as u64) << 32 | regs[INDEX_BUFFER + 1] as u64;
+            let size = 1u64 << regs[INDEX_BUFFER + 4].min(2);
+            let first = regs[INDEX_BUFFER + 5] as u64;
+            let mut raw = vec![0u8; (ib_count as u64 * size) as usize];
+            gpu_read(ctx, inst, ib + first * size, &mut raw);
+            raw.chunks_exact(size as usize)
+                .map(|c| match size {
+                    1 => c[0] as u32,
+                    2 => u16::from_le_bytes([c[0], c[1]]) as u32,
+                    _ => u32::from_le_bytes(c.try_into().unwrap()),
+                })
+                .collect()
+        } else {
+            (regs[VB_FIRST]..regs[VB_FIRST] + regs[VB_COUNT].min(1 << 16)).collect()
+        };
+        let topology = regs[VERTEX_BEGIN] & 0xffff;
+        let tris: Vec<[usize; 3]> = match topology {
+            4 => (0..indices.len() / 3).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect(),
+            5 => (0..indices.len().saturating_sub(2)).map(|t| if t % 2 == 0 { [t, t + 1, t + 2] } else { [t + 1, t, t + 2] }).collect(),
+            6 => (1..indices.len().saturating_sub(1)).map(|t| [0, t, t + 1]).collect(),
+            7 => (0..indices.len() / 4).flat_map(|q| [[4 * q, 4 * q + 1, 4 * q + 2], [4 * q, 4 * q + 2, 4 * q + 3]]).collect(),
+            _ => {
+                static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    crate::warn!("GPU: topology {:#x} not drawn", topology);
+                }
+                return;
+            }
+        };
+
+        let mut io = DrawIo {
+            ctx,
+            inst,
+            regs,
+            cbufs,
+            cb_cache: HashMap::new(),
+            stage: 0,
+            tex_cache: HashMap::new(),
+            vin: [0.0; ATTRS],
+            vout: [0.0; ATTRS],
+            tri: [[0.0; ATTRS]; 3],
+            bary: [0.0; 3],
+            inv_w: [1.0; 3],
+            frag: [0.0; 2],
+        };
+
+        // Vertex shader per vertex.
+        let mut stream_cache: HashMap<(u64, u32), Vec<u8>> = HashMap::new();
+        let mut outs: Vec<[f32; ATTRS]> = Vec::with_capacity(indices.len());
+        for &idx in &indices {
+            io.vin = [0.0; ATTRS];
+            for a in 0..32 {
+                let fmt = regs[VERTEX_ATTRIB + a];
+                let size = (fmt >> 21) & 0x3f;
+                if size == 0 {
+                    continue;
+                }
+                let v = if fmt & (1 << 6) != 0 {
+                    [0.0, 0.0, 0.0, 1.0]
+                } else {
+                    let s = (fmt & 0x1f) as usize;
+                    let st = &regs[VERTEX_STREAMS + 4 * s..];
+                    let stride = st[0] & 0xfff;
+                    let va = (st[1] as u64) << 32 | st[2] as u64;
+                    let o = idx as u64 * stride as u64 + ((fmt >> 7) & 0x3fff) as u64;
+                    let data = stream_cache.entry((va + o, 16)).or_insert_with(|| {
+                        let mut d = vec![0u8; 16];
+                        gpu_read(io.ctx, inst, va + o, &mut d);
+                        d
+                    });
+                    fetch_attr(data, size, (fmt >> 27) & 7)
+                };
+                for c in 0..4 {
+                    io.vin[0x80 / 4 + 4 * a + c] = v[c];
+                }
+            }
+            io.vout = [0.0; ATTRS];
+            io.vout[0x7c / 4] = 1.0;
+            io.stage = 0;
+            let mut t = Thread::default();
+            shader::run(&mut t, &progs[0], &mut io);
+            outs.push(io.vout);
+        }
+
+        // Viewport 0.
+        let vp: [f32; 6] = std::array::from_fn(|i| f(regs[VIEWPORT + i]));
+        let screen: Vec<[f32; 3]> = outs
+            .iter()
+            .map(|o| {
+                let w = if o[0x7c / 4] == 0.0 { 1.0 } else { o[0x7c / 4] };
+                [o[0x70 / 4] / w * vp[0] + vp[3], o[0x74 / 4] / w * vp[1] + vp[4], 1.0 / w]
+            })
+            .collect();
+
+        // Blending for render target 0.
+        let per_target = regs[BLEND_PER_TARGET_ENABLED] != 0;
+        let blend_on = regs[BLEND + 9] != 0;
+        let b: [u32; 7] = if per_target {
+            std::array::from_fn(|i| regs[BLEND_PER_TARGET + i])
+        } else {
+            [regs[BLEND], regs[BLEND + 1], regs[BLEND + 2], regs[BLEND + 3], regs[BLEND + 4], regs[BLEND + 5], regs[BLEND + 7]]
+        };
+
+        // The render target, read as a whole and written back once.
+        let mut surf = vec![0u8; rt.size() as usize];
+        gpu_read(io.ctx, inst, rt.va, &mut surf);
+        let (rw, rh) = (rt.pixels_wide() as i32, rt.height as i32);
+        io.stage = 4;
+        for tri in &tris {
+            let (Some(&i0), Some(&i1), Some(&i2)) = (tri.first(), tri.get(1), tri.get(2)) else { continue };
+            if i2 >= screen.len() {
                 continue;
             }
-            let mut raw = vec![0u8; SPH_SIZE as usize + MAX_CODE];
-            gpu_read(ctx, inst, va, &mut raw);
-            let code = program_code(&raw[SPH_SIZE as usize..]);
-            let mut names: Vec<&str> = code.iter().map(|&(_, i)| opcode(i).unwrap_or("?")).collect();
-            if let Ok(dir) = std::env::var("SL_SHADER_DUMP") {
-                let len = SPH_SIZE as usize + code.last().map_or(0, |c| c.0 + 8);
-                let _ = std::fs::write(format!("{}/shader_{:x}_s{}.bin", dir, va, stage), &raw[..len]);
+            let p = [screen[i0], screen[i1], screen[i2]];
+            let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
+            if area.abs() < 1e-6 || !area.is_finite() {
+                continue;
             }
-            let n = names.len();
-            names.sort();
-            names.dedup();
-            crate::info!(
-                "GPU: shader stage {} at {:#x} (type {}): {} instructions, {}",
-                stage,
-                va,
-                (p[0] >> 4) & 0xf,
-                n,
-                names.join(" ")
-            );
+            io.tri = [outs[i0], outs[i1], outs[i2]];
+            io.inv_w = [p[0][2], p[1][2], p[2][2]];
+            let minx = p.iter().map(|q| q[0]).fold(f32::MAX, f32::min).floor().max(0.0) as i32;
+            let maxx = p.iter().map(|q| q[0]).fold(f32::MIN, f32::max).ceil().min(rw as f32) as i32;
+            let miny = p.iter().map(|q| q[1]).fold(f32::MAX, f32::min).floor().max(0.0) as i32;
+            let maxy = p.iter().map(|q| q[1]).fold(f32::MIN, f32::max).ceil().min(rh as f32) as i32;
+            for y in miny..maxy {
+                for x in minx..maxx {
+                    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                    let e = |a: [f32; 3], b: [f32; 3]| (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0]);
+                    let w0 = e(p[1], p[2]) / area;
+                    let w1 = e(p[2], p[0]) / area;
+                    let w2 = e(p[0], p[1]) / area;
+                    if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                        continue;
+                    }
+                    io.bary = [w0, w1, w2];
+                    io.frag = [px, py];
+                    let mut t = Thread::default();
+                    shader::run(&mut t, &progs[1], &mut io);
+                    if t.killed {
+                        continue;
+                    }
+                    self.pixels += 1;
+                    let src: [f32; 4] = std::array::from_fn(|c| f(t.r[c]));
+                    let o = rt.offset(x as u32, y as u32) as usize;
+                    let Some(px) = surf.get_mut(o..o + 4) else { continue };
+                    let dst = read_pixel(rt.format, px);
+                    let out = if blend_on {
+                        std::array::from_fn(|c| {
+                            let (op, sf, df) = if c < 3 || b[0] == 0 { (b[1], b[2], b[3]) } else { (b[4], b[5], b[6]) };
+                            equation(op, src[c] * factor(sf, src, dst, c), dst[c] * factor(df, src, dst, c))
+                        })
+                    } else {
+                        src
+                    };
+                    write_pixel(rt.format, px, out);
+                }
+            }
+        }
+        gpu_write(io.ctx, inst, rt.va, &surf);
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 20 || n.is_power_of_two() {
+            crate::info!("GPU: drew {} triangles into {:#x} ({} pixels shaded so far)", tris.len(), rt.va, self.pixels);
         }
     }
+}
+
+/// An RGBA8 render target pixel as 0..1 floats.
+fn read_pixel(format: u32, p: &[u8]) -> [f32; 4] {
+    let c = p.iter().map(|&b| b as f32 / 255.0).collect::<Vec<_>>();
+    match format {
+        0xcf | 0xd0 => [c[2], c[1], c[0], c[3]],
+        _ => [c[0], c[1], c[2], c[3]],
+    }
+}
+
+fn write_pixel(format: u32, p: &mut [u8], v: [f32; 4]) {
+    let u = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let bytes = match format {
+        0xcf | 0xd0 => [u(v[2]), u(v[1]), u(v[0]), u(v[3])],
+        _ => [u(v[0]), u(v[1]), u(v[2]), u(v[3])],
+    };
+    p.copy_from_slice(&bytes);
 }
 
 #[cfg(test)]
@@ -105,5 +723,14 @@ mod tests {
         let code = program_code(&raw);
         assert_eq!(code.len(), 2);
         assert_eq!(opcode(code[1].1), Some("EXIT"));
+    }
+
+    #[test]
+    fn bc1_two_colour_block() {
+        // c0 = white, c1 = black, all texels index 1 (black).
+        let b = [0xff, 0xff, 0, 0, 0x55, 0x55, 0x55, 0x55];
+        let t = bc1(&b, true);
+        assert_eq!(t[0], [0, 0, 0, 255]);
+        assert_eq!(t[15], [0, 0, 0, 255]);
     }
 }

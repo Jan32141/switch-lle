@@ -27,6 +27,14 @@ const IB_FIRST: usize = 0x5f7;
 const IB_COUNT: usize = 0x5f8;
 const VERTEX_BEGIN: usize = 0x586;
 const VERTEX_END: usize = 0x585;
+/// Constant buffer selection, inline updates and per-stage binding.
+const CB_SIZE: usize = 0x8e0;
+const CB_ADDRESS: usize = 0x8e1;
+const CB_POS: usize = 0x8e3;
+const CB_DATA: usize = 0x8e4;
+const CB_DATA_END: usize = 0x8f3;
+const BIND_GROUPS: usize = 0x900;
+const BIND_GROUPS_END: usize = 0x927;
 /// Macro (MME) upload and binding.
 const MACRO_UPLOAD_ADDRESS: usize = 0x45;
 const MACRO_UPLOAD_DATA: usize = 0x46;
@@ -130,7 +138,7 @@ pub fn pack_color(format: u32, rgba: [f32; 4]) -> Vec<u8> {
     }
 }
 
-fn f32_to_f16(f: f32) -> u16 {
+pub fn f32_to_f16(f: f32) -> u16 {
     let b = f.to_bits();
     let sign = ((b >> 16) & 0x8000) as u16;
     let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
@@ -161,7 +169,7 @@ pub fn to_rgb(format: u32, p: &[u8]) -> [u8; 3] {
     }
 }
 
-fn f16_to_f32(h: u16) -> f32 {
+pub fn f16_to_f32(h: u16) -> f32 {
     let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exp = ((h >> 10) & 0x1f) as i32;
     let man = (h & 0x3ff) as f32;
@@ -176,8 +184,9 @@ fn f16_to_f32(h: u16) -> f32 {
 pub enum Action {
     /// Fill `size` bytes at GPU VA `va` with `pattern` repeated.
     Fill { va: u64, size: u64, pattern: Vec<u8> },
-    /// Run a draw with this snapshot of the 3D registers.
-    Draw { regs: Vec<u32> },
+    /// Run a draw with this snapshot of the 3D registers and the bound
+    /// constant buffers ((stage, slot) -> (GPU VA, size)).
+    Draw { regs: Vec<u32>, cbufs: HashMap<(u32, u32), (u64, u32)> },
 }
 
 /// Engine state of all channels' subchannels.
@@ -197,6 +206,8 @@ pub struct Engines {
     pending_call: Option<(u32, u32, usize, Vec<u32>)>,
     /// Work for the GPU model, drained after each method.
     pub actions: Vec<Action>,
+    /// Bound constant buffers: (channel, stage, slot) -> (GPU VA, size).
+    cbufs: HashMap<(u32, u32, u32), (u64, u32)>,
 }
 
 #[derive(Default)]
@@ -284,7 +295,33 @@ impl Engines {
             CLEAR_BUFFERS => self.clear(ch, inst, sub, v),
             VERTEX_END => {
                 let regs = self.regs[&(ch, sub)].clone();
-                self.actions.push(Action::Draw { regs });
+                let cbufs = self.cbufs.iter().filter(|(k, _)| k.0 == ch).map(|(k, v)| ((k.1, k.2), *v)).collect();
+                // The draw changes surfaces: later clears must not be skipped.
+                self.filled.clear();
+                let r = &regs[RT..RT + 6];
+                let rt = RenderTarget { va: (r[0] as u64 & 0xff) << 32 | r[1] as u64, width: r[2], height: r[3], format: r[4], tile_mode: r[5] };
+                if rt.va != 0 && rt.width != 0 {
+                    self.last_rt = Some((rt, inst));
+                }
+                self.actions.push(Action::Draw { regs, cbufs });
+            }
+            CB_DATA..=CB_DATA_END => {
+                let regs = self.regs.get_mut(&(ch, sub)).unwrap();
+                let va = (regs[CB_ADDRESS] as u64) << 32 | regs[CB_ADDRESS + 1] as u64;
+                let pos = regs[CB_POS];
+                regs[CB_POS] = pos.wrapping_add(4);
+                self.actions.push(Action::Fill { va: va + pos as u64, size: 4, pattern: v.to_le_bytes().to_vec() });
+            }
+            BIND_GROUPS..=BIND_GROUPS_END if (m - BIND_GROUPS) % 8 == 4 => {
+                let stage = ((m - BIND_GROUPS) / 8) as u32;
+                let slot = (v >> 4) & 0x1f;
+                let regs = &self.regs[&(ch, sub)];
+                if v & 1 != 0 {
+                    let va = (regs[CB_ADDRESS] as u64) << 32 | regs[CB_ADDRESS + 1] as u64;
+                    self.cbufs.insert((ch, stage, slot), (va, regs[CB_SIZE]));
+                } else {
+                    self.cbufs.remove(&(ch, stage, slot));
+                }
             }
             VERTEX_BEGIN => {
                 static DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
