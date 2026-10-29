@@ -502,6 +502,14 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                     "no framebuffer yet".into()
                 }
             );
+            if let Some(rt) = &o.rt_dump {
+                let b = &mut m.bus;
+                if let Some((w, h, rgb)) = b.dev.gpu_render_target(&mut b.mem, &b.clock, &mut b.sig) {
+                    let path = format!("{}-{:04}.png", rt.with_extension("").display(), n);
+                    let _ = std::fs::write(&path, switch_lle::png::encode_rgb(w, h, &rgb));
+                    eprintln!("[snap ] render target {}x{} -> {}", w, h, path);
+                }
+            }
             next_us += o.fb_every_ms * 1000;
         }
         if r != StopReason::InstructionLimit || o.max_instr.is_some_and(|max| m.total_instructions() >= max) {

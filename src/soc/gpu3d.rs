@@ -685,6 +685,24 @@ impl Renderer {
             }
         }
         gpu_write(io.ctx, inst, rt.va, &surf);
+        // SL_DRAW_DUMP=<dir>: save the render target after draws 1, 2, 4,
+        // 8, ... and every 64th.
+        if let Ok(dir) = std::env::var("SL_DRAW_DUMP") {
+            let k = self.draws;
+            if k.is_power_of_two() || k % 64 == 0 {
+                let (w, h) = (rt.pixels_wide(), rt.height);
+                let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+                for y in 0..h {
+                    for x in 0..w {
+                        let o = rt.offset(x, y) as usize;
+                        let p = read_pixel(rt.format, surf.get(o..o + 4).unwrap_or(&[0; 4]));
+                        rgb.extend(p[..3].iter().map(|c| (c.clamp(0.0, 1.0) * 255.0) as u8));
+                    }
+                }
+                let path = format!("{}/draw_{:06}_{:x}.png", dir, k, rt.va);
+                let _ = std::fs::write(&path, crate::png::encode_rgb(w, h, &rgb));
+            }
+        }
         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if n < 20 || n.is_power_of_two() {
