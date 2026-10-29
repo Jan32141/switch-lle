@@ -341,7 +341,7 @@ impl Core {
                 let v = self.read_mem(bus, addr, bytes)?;
                 self.set_xr(rt, v);
             }
-            bus.exclusive[self.id] = pa & !63;
+            bus.set_exclusive(self.id, pa & !63);
         } else {
             // STXR / STLXR / STXP / STLXP
             let pa = self.translate(bus, addr, mmu::Access::Write)?;
@@ -357,7 +357,7 @@ impl Core {
                     self.write_mem(bus, addr, bytes, v)?;
                 }
             }
-            bus.exclusive[self.id] = crate::bus::NO_EXCLUSIVE;
+            bus.set_exclusive(self.id, crate::bus::NO_EXCLUSIVE);
             self.set_xr(rs, if ok { 0 } else { 1 });
         }
         Ok(())

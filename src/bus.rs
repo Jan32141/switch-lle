@@ -298,6 +298,9 @@ pub struct Bus {
     /// Exclusive monitor reservation per requester (granule address, or
     /// `NO_EXCLUSIVE`). Plain u64s so translated code can test them.
     pub exclusive: [u64; 6],
+    /// No exclusive monitor is armed (kept by `set_exclusive`), so stores
+    /// need not clear any: translated code tests just this.
+    pub exclusive_all_free: bool,
     pub trace_mmio: bool,
     /// An EL0 trace started by `--trace-el0-at`, for every core to pick up.
     pub trace_el0_on: Option<(u64, u64, u64)>,
@@ -332,6 +335,7 @@ impl Bus {
             clock: Clock { ticks: 0, ticks_per_us: 408 },
             sig: Signals::default(),
             exclusive: [NO_EXCLUSIVE; 6],
+            exclusive_all_free: true,
             trace_mmio: false,
             trace_el0_on: None,
             trace_range: None,
@@ -427,8 +431,17 @@ impl Bus {
         self.write_slow(addr, size, val, cpu)
     }
 
+    /// Arm (`granule`) or clear (`NO_EXCLUSIVE`) processor `i`'s monitor.
+    pub fn set_exclusive(&mut self, i: usize, granule: u64) {
+        self.exclusive[i] = granule;
+        self.exclusive_all_free = self.exclusive.iter().all(|&e| e == NO_EXCLUSIVE);
+    }
+
     #[inline]
     fn clear_exclusive_others(&mut self, addr: u64, cpu: usize) {
+        if self.exclusive_all_free {
+            return;
+        }
         let g = addr & !63;
         for (i, r) in self.exclusive.iter_mut().enumerate() {
             if i != cpu && *r == g {
@@ -438,6 +451,7 @@ impl Bus {
                 }
             }
         }
+        self.exclusive_all_free = self.exclusive.iter().all(|&e| e == NO_EXCLUSIVE);
     }
 
     fn note_unmapped(&mut self, addr: u64) {
@@ -792,7 +806,7 @@ impl crate::cpu::a9::A9Mem for AdspMem<'_> {
         self.0.dev.mc.smmu_gen << 40 ^ (m.code_pages.marks + m.code_pages_a64.marks + m.code_pages_a9.marks)
     }
     fn exclusive_armed(&self) -> bool {
-        self.0.exclusive.iter().any(|&e| e != NO_EXCLUSIVE)
+        !self.0.exclusive_all_free
     }
     fn code_page(&mut self, page: u32) -> Option<(u64, *const u8)> {
         let host = self.host_page(page)?;

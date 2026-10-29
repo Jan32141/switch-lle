@@ -505,6 +505,9 @@ impl Translator<'_> {
         if write {
             // A store must clear other cores' exclusive reservations; leave
             // that to the bus whenever any monitor is armed.
+            // (Testing Bus::exclusive_all_free instead of the six slots
+            // changed the boot's timing slightly for a reason not yet
+            // understood, so the slots are compared one by one.)
             e.load64(RAX, R12, OFF_CTX_BUS);
             for k in 0..6 {
                 e.cmp_m64_imm(RAX, OFF_EXCL + 8 * k, NO_EXCLUSIVE as i64 as i32);
