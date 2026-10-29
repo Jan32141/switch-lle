@@ -269,12 +269,12 @@ pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
             Op::MOV_imm => t.set(d, imm20(i)),
             Op::MOV32I => t.set(d, imm32(i)),
             Op::FADD_reg | Op::FADD_cbuf | Op::FADD_imm | Op::FADD32I => {
-                let (b, abs_a, neg_a, abs_b, neg_b, sat_) = match name {
-                    "FADD32I" => (imm32(i), bit(i, 54), bit(i, 56), bit(i, 57), bit(i, 53), false),
+                let (b, abs_a, neg_a, abs_b, neg_b, sat_) = match op {
+                    Op::FADD32I => (imm32(i), bit(i, 54), bit(i, 56), bit(i, 57), bit(i, 53), false),
                     _ => {
-                        let b = match name {
-                            "FADD_reg" => t.reg20(i),
-                            "FADD_cbuf" => cbuf(io, i),
+                        let b = match op {
+                            Op::FADD_reg => t.reg20(i),
+                            Op::FADD_cbuf => cbuf(io, i),
                             _ => fimm20(i),
                         };
                         (b, bit(i, 46), bit(i, 48), bit(i, 49), bit(i, 45), bit(i, 50))
@@ -284,12 +284,12 @@ pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
                 t.setf(d, if sat_ { sat(v) } else { v });
             }
             Op::FMUL_reg | Op::FMUL_cbuf | Op::FMUL_imm | Op::FMUL32I => {
-                let (b, neg_b, sat_, scale) = match name {
-                    "FMUL32I" => (imm32(i), false, bit(i, 55), 0),
+                let (b, neg_b, sat_, scale) = match op {
+                    Op::FMUL32I => (imm32(i), false, bit(i, 55), 0),
                     _ => {
-                        let b = match name {
-                            "FMUL_reg" => t.reg20(i),
-                            "FMUL_cbuf" => cbuf(io, i),
+                        let b = match op {
+                            Op::FMUL_reg => t.reg20(i),
+                            Op::FMUL_cbuf => cbuf(io, i),
                             _ => fimm20(i),
                         };
                         (b, bit(i, 48), bit(i, 50), bits(i, 41, 3))
@@ -308,13 +308,13 @@ pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
                 t.setf(d, if sat_ { sat(v) } else { v });
             }
             Op::FFMA_reg | Op::FFMA_rc | Op::FFMA_cr | Op::FFMA_imm | Op::FFMA32I => {
-                let (b, c, neg_a, neg_b, neg_c, sat_) = match name {
-                    "FFMA32I" => (imm32(i), t.x(d), bit(i, 56), false, bit(i, 57), bit(i, 55)),
+                let (b, c, neg_a, neg_b, neg_c, sat_) = match op {
+                    Op::FFMA32I => (imm32(i), t.x(d), bit(i, 56), false, bit(i, 57), bit(i, 55)),
                     _ => {
-                        let (b, c) = match name {
-                            "FFMA_reg" => (t.reg20(i), t.reg39(i)),
-                            "FFMA_rc" => (t.reg39(i), cbuf(io, i)),
-                            "FFMA_cr" => (cbuf(io, i), t.reg39(i)),
+                        let (b, c) = match op {
+                            Op::FFMA_reg => (t.reg20(i), t.reg39(i)),
+                            Op::FFMA_rc => (t.reg39(i), cbuf(io, i)),
+                            Op::FFMA_cr => (cbuf(io, i), t.reg39(i)),
                             _ => (fimm20(i), t.reg39(i)),
                         };
                         (b, c, false, bit(i, 48), bit(i, 49), bit(i, 50))
@@ -408,9 +408,9 @@ pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
                 }
             }
             Op::FSETP_reg | Op::FSETP_cbuf | Op::FSETP_imm => {
-                let b = match name {
-                    "FSETP_reg" => t.reg20(i),
-                    "FSETP_cbuf" => cbuf(io, i),
+                let b = match op {
+                    Op::FSETP_reg => t.reg20(i),
+                    Op::FSETP_cbuf => cbuf(io, i),
                     _ => fimm20(i),
                 };
                 let a = abs_neg(f(t.reg8(i)), bit(i, 7), bit(i, 43));
@@ -422,9 +422,9 @@ pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
                 t.set_pred(bits(i, 0, 3), bop(op, !r, p));
             }
             Op::ISETP_reg | Op::ISETP_cbuf | Op::ISETP_imm => {
-                let b = match name {
-                    "ISETP_reg" => t.reg20(i),
-                    "ISETP_cbuf" => cbuf(io, i),
+                let b = match op {
+                    Op::ISETP_reg => t.reg20(i),
+                    Op::ISETP_cbuf => cbuf(io, i),
                     _ => imm20(i),
                 };
                 let r = icmp(bits(i, 49, 3), t.reg8(i), b, bit(i, 48));
@@ -434,9 +434,9 @@ pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
                 t.set_pred(bits(i, 0, 3), bop(op, !r, p));
             }
             Op::FMNMX_reg | Op::FMNMX_cbuf | Op::FMNMX_imm => {
-                let b = match name {
-                    "FMNMX_reg" => t.reg20(i),
-                    "FMNMX_cbuf" => cbuf(io, i),
+                let b = match op {
+                    Op::FMNMX_reg => t.reg20(i),
+                    Op::FMNMX_cbuf => cbuf(io, i),
                     _ => fimm20(i),
                 };
                 let a = abs_neg(f(t.reg8(i)), bit(i, 46), bit(i, 48));
@@ -445,9 +445,9 @@ pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
                 t.setf(d, if min { a.min(b) } else { a.max(b) });
             }
             Op::SEL_reg | Op::SEL_cbuf | Op::SEL_imm => {
-                let b = match name {
-                    "SEL_reg" => t.reg20(i),
-                    "SEL_cbuf" => cbuf(io, i),
+                let b = match op {
+                    Op::SEL_reg => t.reg20(i),
+                    Op::SEL_cbuf => cbuf(io, i),
                     _ => imm20(i),
                 };
                 let p = t.pred(bits(i, 39, 3), bit(i, 42));
@@ -459,9 +459,9 @@ pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
                 t.set(d, a.wrapping_add(imm32(i)));
             }
             Op::IADD_reg | Op::IADD_cbuf | Op::IADD_imm => {
-                let b = match name {
-                    "IADD_reg" => t.reg20(i),
-                    "IADD_cbuf" => cbuf(io, i),
+                let b = match op {
+                    Op::IADD_reg => t.reg20(i),
+                    Op::IADD_cbuf => cbuf(io, i),
                     _ => imm20(i),
                 };
                 let a = t.reg8(i);
@@ -470,17 +470,17 @@ pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
                 t.set(d, a.wrapping_add(b));
             }
             Op::SHL_reg | Op::SHL_cbuf | Op::SHL_imm => {
-                let b = match name {
-                    "SHL_reg" => t.reg20(i),
-                    "SHL_cbuf" => cbuf(io, i),
+                let b = match op {
+                    Op::SHL_reg => t.reg20(i),
+                    Op::SHL_cbuf => cbuf(io, i),
                     _ => imm20(i),
                 };
                 t.set(d, if b >= 32 { 0 } else { t.reg8(i) << b });
             }
             Op::SHR_reg | Op::SHR_cbuf | Op::SHR_imm => {
-                let b = match name {
-                    "SHR_reg" => t.reg20(i),
-                    "SHR_cbuf" => cbuf(io, i),
+                let b = match op {
+                    Op::SHR_reg => t.reg20(i),
+                    Op::SHR_cbuf => cbuf(io, i),
                     _ => imm20(i),
                 } .min(31);
                 let a = t.reg8(i);
@@ -498,9 +498,9 @@ pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
                 });
             }
             Op::LOP_reg | Op::LOP_cbuf | Op::LOP_imm => {
-                let b = match name {
-                    "LOP_reg" => t.reg20(i),
-                    "LOP_cbuf" => cbuf(io, i),
+                let b = match op {
+                    Op::LOP_reg => t.reg20(i),
+                    Op::LOP_cbuf => cbuf(io, i),
                     _ => imm20(i),
                 };
                 let a = t.reg8(i);
@@ -514,27 +514,27 @@ pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
                 });
             }
             Op::I2F_reg | Op::I2F_cbuf | Op::I2F_imm => {
-                let b = match name {
-                    "I2F_reg" => t.reg20(i),
-                    "I2F_cbuf" => cbuf(io, i),
+                let b = match op {
+                    Op::I2F_reg => t.reg20(i),
+                    Op::I2F_cbuf => cbuf(io, i),
                     _ => imm20(i),
                 };
                 let signed = bit(i, 13);
                 t.setf(d, if signed { b as i32 as f32 } else { b as f32 });
             }
             Op::F2I_reg | Op::F2I_cbuf | Op::F2I_imm => {
-                let b = match name {
-                    "F2I_reg" => t.reg20(i),
-                    "F2I_cbuf" => cbuf(io, i),
+                let b = match op {
+                    Op::F2I_reg => t.reg20(i),
+                    Op::F2I_cbuf => cbuf(io, i),
                     _ => fimm20(i),
                 };
                 let v = f(b).trunc();
                 t.set(d, if bit(i, 12) { v as i32 as u32 } else { v as u32 });
             }
             Op::F2F_reg | Op::F2F_cbuf | Op::F2F_imm => {
-                let b = match name {
-                    "F2F_reg" => t.reg20(i),
-                    "F2F_cbuf" => cbuf(io, i),
+                let b = match op {
+                    Op::F2F_reg => t.reg20(i),
+                    Op::F2F_cbuf => cbuf(io, i),
                     _ => fimm20(i),
                 };
                 let mut v = abs_neg(f(b), bit(i, 49), bit(i, 45));
@@ -555,9 +555,9 @@ pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
                 pc = (tgt / 8) as usize;
             }
             Op::ISCADD_reg | Op::ISCADD_cbuf | Op::ISCADD_imm => {
-                let b = match name {
-                    "ISCADD_reg" => t.reg20(i),
-                    "ISCADD_cbuf" => cbuf(io, i),
+                let b = match op {
+                    Op::ISCADD_reg => t.reg20(i),
+                    Op::ISCADD_cbuf => cbuf(io, i),
                     _ => imm20(i),
                 };
                 let a = t.reg8(i);
@@ -588,9 +588,9 @@ pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
                 }
             }
             Op::R2P_imm | Op::R2P_reg | Op::R2P_cbuf => {
-                let mask = match name {
-                    "R2P_reg" => t.reg20(i),
-                    "R2P_cbuf" => cbuf(io, i),
+                let mask = match op {
+                    Op::R2P_reg => t.reg20(i),
+                    Op::R2P_cbuf => cbuf(io, i),
                     _ => imm20(i),
                 };
                 let src = t.reg8(i);
@@ -604,9 +604,9 @@ pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
                 }
             }
             Op::BFE_reg | Op::BFE_cbuf | Op::BFE_imm => {
-                let b = match name {
-                    "BFE_reg" => t.reg20(i),
-                    "BFE_cbuf" => cbuf(io, i),
+                let b = match op {
+                    Op::BFE_reg => t.reg20(i),
+                    Op::BFE_cbuf => cbuf(io, i),
                     _ => imm20(i),
                 };
                 let mut a = t.reg8(i);
@@ -624,9 +624,9 @@ pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
                 t.set(d, v);
             }
             Op::FSET_reg | Op::FSET_cbuf | Op::FSET_imm => {
-                let b = match name {
-                    "FSET_reg" => t.reg20(i),
-                    "FSET_cbuf" => cbuf(io, i),
+                let b = match op {
+                    Op::FSET_reg => t.reg20(i),
+                    Op::FSET_cbuf => cbuf(io, i),
                     _ => fimm20(i),
                 };
                 let a = abs_neg(f(t.reg8(i)), bit(i, 54), bit(i, 43));
@@ -636,9 +636,9 @@ pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
                 t.set(d, if !r { 0 } else if bit(i, 52) { 0x3f80_0000 } else { u32::MAX });
             }
             Op::ISET_reg | Op::ISET_cbuf | Op::ISET_imm => {
-                let b = match name {
-                    "ISET_reg" => t.reg20(i),
-                    "ISET_cbuf" => cbuf(io, i),
+                let b = match op {
+                    Op::ISET_reg => t.reg20(i),
+                    Op::ISET_cbuf => cbuf(io, i),
                     _ => imm20(i),
                 };
                 let r = bop(bits(i, 45, 2), icmp(bits(i, 49, 3), t.reg8(i), b, bit(i, 48)), t.pred(bits(i, 39, 3), bit(i, 42)));
@@ -646,10 +646,10 @@ pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
             }
             Op::ICMP_reg | Op::ICMP_rc | Op::ICMP_cr | Op::ICMP_imm => {
                 // d = (operand cmp 0) ? Ra : b.
-                let (b, operand) = match name {
-                    "ICMP_reg" => (t.reg20(i), t.reg39(i)),
-                    "ICMP_rc" => (t.reg39(i), cbuf(io, i)),
-                    "ICMP_cr" => (cbuf(io, i), t.reg39(i)),
+                let (b, operand) = match op {
+                    Op::ICMP_reg => (t.reg20(i), t.reg39(i)),
+                    Op::ICMP_rc => (t.reg39(i), cbuf(io, i)),
+                    Op::ICMP_cr => (cbuf(io, i), t.reg39(i)),
                     _ => (imm20(i), t.reg39(i)),
                 };
                 let r = icmp(bits(i, 49, 3), operand, 0, bit(i, 48));
@@ -661,9 +661,9 @@ pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
                     2 => v >> 16,
                     _ => v,
                 };
-                let (mut a, mut b, mut c) = match name {
-                    "IADD3_reg" => (half(t.reg8(i), bits(i, 35, 2)), half(t.reg20(i), bits(i, 33, 2)), half(t.reg39(i), bits(i, 31, 2))),
-                    "IADD3_cbuf" => (t.reg8(i), cbuf(io, i), t.reg39(i)),
+                let (mut a, mut b, mut c) = match op {
+                    Op::IADD3_reg => (half(t.reg8(i), bits(i, 35, 2)), half(t.reg20(i), bits(i, 33, 2)), half(t.reg39(i), bits(i, 31, 2))),
+                    Op::IADD3_cbuf => (t.reg8(i), cbuf(io, i), t.reg39(i)),
                     _ => (t.reg8(i), imm20(i), t.reg39(i)),
                 };
                 if bit(i, 51) {
@@ -676,7 +676,7 @@ pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
                     c = c.wrapping_neg();
                 }
                 let (mut ab, carry) = a.overflowing_add(b);
-                if name == "IADD3_reg" {
+                if op == Op::IADD3_reg {
                     ab = match bits(i, 37, 2) {
                         1 => (ab >> 16) + if carry { 0x10000 } else { 0 },
                         2 => ab << 16,
@@ -687,13 +687,13 @@ pub fn run(t: &mut Thread, prog: &Program, io: &mut dyn Io) -> bool {
             }
             Op::RRO_reg | Op::RRO_cbuf => {
                 // Range reduction is a no-op for MUFU here.
-                let b = if name == "RRO_reg" { t.reg20(i) } else { cbuf(io, i) };
+                let b = if op == Op::RRO_reg { t.reg20(i) } else { cbuf(io, i) };
                 t.setf(d, abs_neg(f(b), bit(i, 49), bit(i, 45)));
             }
             Op::IMNMX_reg | Op::IMNMX_cbuf | Op::IMNMX_imm => {
-                let b = match name {
-                    "IMNMX_reg" => t.reg20(i),
-                    "IMNMX_cbuf" => cbuf(io, i),
+                let b = match op {
+                    Op::IMNMX_reg => t.reg20(i),
+                    Op::IMNMX_cbuf => cbuf(io, i),
                     _ => imm20(i),
                 };
                 let a = t.reg8(i);

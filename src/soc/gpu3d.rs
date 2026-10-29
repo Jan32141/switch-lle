@@ -45,6 +45,13 @@ pub struct Renderer {
     seen: HashSet<u64>,
     pub draws: u64,
     pub pixels: u64,
+    /// Host time spent in `draw` (nanoseconds).
+    pub draw_ns: u64,
+    /// Results of recent draws by a hash of everything they read (see
+    /// `draw_inner`): the band of the render target they produced.
+    memo: HashMap<u64, Vec<u8>>,
+    /// Draws answered from `memo`.
+    pub memo_hits: u64,
     /// Decoded shader programs by address, with a hash of their code.
     programs: HashMap<u64, (u64, Arc<Program>)>,
     /// Decoded textures kept across draws (see `TexStore`).
@@ -101,6 +108,8 @@ pub fn program_code(code: &[u8]) -> Vec<(usize, u64)> {
 /// A decoded texture (RGBA8) with its sampler state.
 #[derive(Clone)]
 struct Texture {
+    /// Hash of the source data and sampler state (for draw memoization).
+    hash: u64,
     w: u32,
     h: u32,
     rgba: Vec<[u8; 4]>,
@@ -228,7 +237,7 @@ impl DrawIo<'_, '_> {
         if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
             crate::info!("GPU: texture {}x{} format {:#x} at {:#x} ({})", width, height, format, va, if block_linear { "block linear" } else { "pitch" });
         }
-        let t = Arc::new(Texture { w: width, h: height, rgba, linear: s[1] & 3 == 2, wrap: [s[0] & 7, (s[0] >> 3) & 7] });
+        let t = Arc::new(Texture { hash: hash ^ data_hash(&tsc) ^ data_hash(&tic).rotate_left(17), w: width, h: height, rgba, linear: s[1] & 3 == 2, wrap: [s[0] & 7, (s[0] >> 3) & 7] });
         if self.tex_store.len() >= 256 {
             self.tex_store.clear();
         }
@@ -591,6 +600,12 @@ impl Renderer {
     /// A draw with the 3D registers `regs` of the channel (instance block
     /// `inst`) and its bound constant buffers.
     pub fn draw(&mut self, ctx: &mut Ctx, inst: u64, regs: &[u32], cbufs: &HashMap<(u32, u32), (u64, u32)>) {
+        let started = std::time::Instant::now();
+        self.draw_inner(ctx, inst, regs, cbufs);
+        self.draw_ns += started.elapsed().as_nanos() as u64;
+    }
+
+    fn draw_inner(&mut self, ctx: &mut Ctx, inst: u64, regs: &[u32], cbufs: &HashMap<(u32, u32), (u64, u32)>) {
         self.draws += 1;
         // Programs: VertexB (stage 1) and Pixel (stage 5).
         let base = (regs[PROGRAM_REGION] as u64) << 32 | regs[PROGRAM_REGION + 1] as u64;
@@ -796,6 +811,38 @@ impl Renderer {
         let mut surf = vec![0u8; (end - base) as usize];
         gpu_read(io.ctx, inst, rt.va + base, &mut surf);
         let base = base as usize;
+
+        // A draw whose inputs all match an earlier one (registers, vertex
+        // results, pixel program, constants, textures and the pixels it
+        // draws over) produces the same pixels: UI redraws the same frame
+        // over and over, so reuse the result instead of shading again.
+        let memo_key = {
+            let mut h = data_hash(&surf);
+            let mut mix = |v: u64| h = (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(31);
+            mix(rt.va ^ (base as u64) << 40);
+            mix(data_hash(&regs.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()));
+            mix(data_hash(&outs.iter().flatten().flat_map(|v| v.to_bits().to_le_bytes()).collect::<Vec<u8>>()));
+            mix(data_hash(&ps.code.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()));
+            for (slot, words) in env.cbufs.iter().enumerate() {
+                mix(slot as u64);
+                mix(data_hash(&words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()));
+            }
+            for (handle, t) in &env.textures {
+                mix(*handle as u64);
+                mix(t.as_ref().map_or(0, |t| t.hash));
+            }
+            h
+        };
+        if let Some(result) = self.memo.get(&memo_key) {
+            if result.len() == surf.len() {
+                gpu_write(io.ctx, inst, rt.va + base as u64, result);
+                self.memo_hits += 1;
+                drop(io);
+                self.textures = textures;
+                return;
+            }
+        }
+
         let threads = render_threads();
         for tri in &tris {
             let (Some(&i0), Some(&i1), Some(&i2)) = (tri.first(), tri.get(1), tri.get(2)) else { continue };
@@ -889,6 +936,11 @@ impl Renderer {
             }
         }
         gpu_write(io.ctx, inst, rt.va + base as u64, &surf);
+        // Keep at most ~64 MiB of results.
+        if self.memo.values().map(|v| v.len()).sum::<usize>() + surf.len() > 64 << 20 {
+            self.memo.clear();
+        }
+        self.memo.insert(memo_key, surf.clone());
         // SL_DRAW_DUMP=<dir>: save the render target after draws 1, 2, 4,
         // 8, ... and every 64th.
         if let Ok(dir) = std::env::var("SL_DRAW_DUMP") {

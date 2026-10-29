@@ -432,10 +432,24 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
     // Progress every 5 s of host time: instructions, speed, emulated time.
     let t0 = std::time::Instant::now();
     let mut last = (std::time::Instant::now(), m.total_instructions(), m.adsp.instructions);
+    let gpu_stats = |m: &switch_lle::machine::Machine| {
+        let r = &m.bus.dev.gpu.renderer;
+        (r.draws, r.pixels, r.draw_ns, r.memo_hits)
+    };
+    let mut last_gpu = gpu_stats(&m);
     loop {
         if last.0.elapsed() >= std::time::Duration::from_secs(5) {
             let (now, total, adsp) = (std::time::Instant::now(), m.total_instructions(), m.adsp.instructions);
             let dt = now.duration_since(last.0).as_secs_f64();
+            let g = gpu_stats(&m);
+            eprintln!(
+                "[gpu  ] {} draws ({} reused), {:.1}M pixels, {:.0}% of host time drawing",
+                g.0 - last_gpu.0,
+                g.3 - last_gpu.3,
+                (g.1 - last_gpu.1) as f64 / 1e6,
+                (g.2 - last_gpu.2) as f64 / 1e9 / dt * 100.0
+            );
+            last_gpu = g;
             eprintln!(
                 "[prog ] {:.0}s: {:.2}e9 instr{}, {:.1} MIPS (adsp {:.1}), emulated {} ms",
                 t0.elapsed().as_secs_f64(),
