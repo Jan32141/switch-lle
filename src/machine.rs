@@ -145,10 +145,17 @@ impl Machine {
                 c.event_register = true;
             }
         }
-        let tlbi = self.cores.iter_mut().any(|c| std::mem::take(&mut c.tlbi_request));
-        if tlbi {
-            for c in self.cores.iter_mut() {
-                c.tlb.flush();
+        for i in 0..self.cores.len() {
+            if self.cores[i].tlbi_request.is_empty() {
+                continue;
+            }
+            let ops = std::mem::take(&mut self.cores[i].tlbi_request);
+            for (j, c) in self.cores.iter_mut().enumerate() {
+                if j != i {
+                    for &op in &ops {
+                        c.tlb_invalidate(op);
+                    }
+                }
             }
         }
     }

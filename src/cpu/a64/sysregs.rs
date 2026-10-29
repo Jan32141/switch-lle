@@ -267,8 +267,13 @@ impl Core {
             }
             CPTR_EL3 => self.cptr_el3 = v,
             TTBR0_EL1 => {
+                // Entries are ASID-tagged: only a new table under the same
+                // ASID needs a flush.
+                let old = self.ttbr0[1];
                 self.ttbr0[1] = v;
-                self.tlb.flush();
+                if old >> 48 == v >> 48 && old != v {
+                    self.tlb.flush();
+                }
             }
             TTBR1_EL1 => {
                 self.ttbr1_el1 = v;

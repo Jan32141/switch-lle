@@ -390,9 +390,13 @@ fn run_with_profile(m: &mut switch_lle::machine::Machine, o: &Options) -> StopRe
         if !m.bpmp.halted {
             *hist.entry(("B".into(), m.bpmp.pc() as u64 & !0xff)).or_default() += 1;
         }
+        if m.adsp_running && !m.adsp.halted && !m.adsp.waiting {
+            *hist.entry(("ADSP".into(), m.adsp.r[15] as u64 & !0x3f)).or_default() += 1;
+        }
         for (i, c) in m.cores.iter().enumerate() {
             if !c.halted && !c.waiting {
-                *hist.entry((format!("{}/EL{}", i, c.el), c.pc & !0xff)).or_default() += 1;
+                let who = if c.el == 0 { format!("{}/EL0 {:#x}", i, c.ttbr0[1] >> 48) } else { format!("{}/EL{}", i, c.el) };
+                *hist.entry((who, c.pc & !0xff)).or_default() += 1;
             }
         }
         if r != StopReason::InstructionLimit || o.max_instr.is_some_and(|max| m.total_instructions() >= max) {
@@ -679,7 +683,7 @@ fn main() -> ExitCode {
     for c in &m.cores {
         if c.instructions > 0 || !c.halted {
             eprintln!(
-                "     core{} pc {:#018x} EL{} {}{} instr {} (EL0 {} EL1 {} EL3 {})",
+                "     core{} pc {:#018x} EL{} {}{} instr {} (EL0 {} EL1 {} EL3 {}) tlb flushes {} misses {}",
                 c.id,
                 c.pc,
                 c.el,
@@ -688,7 +692,9 @@ fn main() -> ExitCode {
                 c.instructions,
                 c.el_instructions[0],
                 c.el_instructions[1],
-                c.el_instructions[3]
+                c.el_instructions[3],
+                c.tlb.gen,
+                c.tlb.misses
             );
             if matches!(reason, StopReason::Breakpoint(_)) {
                 for row in c.x.chunks(4).enumerate() {

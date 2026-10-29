@@ -51,11 +51,13 @@ pub struct HostTlb {
     pub w: [HEntry; HTLB_ENTRIES],
     /// `core.tlb.gen` the entries were filled under.
     pub gen: u64,
+    /// ASID the entries were filled under (they are not ASID-tagged).
+    pub asid: u16,
 }
 
 impl HostTlb {
     pub fn new() -> Box<HostTlb> {
-        Box::new(HostTlb { r: [HEntry::default(); HTLB_ENTRIES], w: [HEntry::default(); HTLB_ENTRIES], gen: 0 })
+        Box::new(HostTlb { r: [HEntry::default(); HTLB_ENTRIES], w: [HEntry::default(); HTLB_ENTRIES], gen: 0, asid: 0 })
     }
 
     pub fn clear(&mut self) {

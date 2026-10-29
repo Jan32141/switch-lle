@@ -27,7 +27,12 @@ struct Entry {
     tag: u64,
     pa_page: u64,
     perms: u8,
+    /// ASID the entry belongs to (user half of EL1&0), or GLOBAL.
+    asid: u16,
 }
+
+/// ASID tag of entries that are the same in every address space.
+const GLOBAL: u16 = 0xffff;
 
 pub struct Tlb {
     entries: Vec<Entry>,
@@ -45,7 +50,7 @@ impl Default for Tlb {
 
 impl Tlb {
     pub fn new() -> Tlb {
-        Tlb { entries: vec![Entry { tag: 0, pa_page: 0, perms: 0 }; TLB_SIZE], gen: 0, hits: 0, misses: 0 }
+        Tlb { entries: vec![Entry { tag: 0, pa_page: 0, perms: 0, asid: GLOBAL }; TLB_SIZE], gen: 0, hits: 0, misses: 0 }
     }
 
     pub fn flush(&mut self) {
@@ -60,6 +65,23 @@ impl Tlb {
         let page = (va >> 12) & ((1 << 52) - 1);
         let idx = (page as usize) & (TLB_SIZE - 1);
         self.entries[idx].tag = 0;
+    }
+
+    /// Drop the entry of VA page `page` (VA[55:12]), any ASID. The
+    /// generation is not bumped: the JIT drops that page itself.
+    pub fn invalidate_page(&mut self, page: u64) {
+        let idx = (page as usize) & (TLB_SIZE - 1);
+        self.entries[idx].tag = 0;
+    }
+
+    /// Drop the entries of one ASID. The generation is not bumped: the
+    /// JIT drops what it cached for that ASID itself.
+    pub fn invalidate_asid(&mut self, asid: u16) {
+        for e in self.entries.iter_mut() {
+            if e.asid == asid {
+                e.tag = 0;
+            }
+        }
     }
 
     #[inline]
@@ -96,6 +118,12 @@ impl Fault {
 }
 
 impl Core {
+    /// The current EL1&0 ASID (TTBR0_EL1[63:48]; TCR_EL1.A1 = 0).
+    #[inline]
+    pub fn cur_asid(&self) -> u16 {
+        (self.ttbr0[1] >> 48) as u16
+    }
+
     /// Translation regime for the current EL: 1 (EL1&0), 2 or 3.
     #[inline]
     pub fn regime(&self) -> u8 {
@@ -240,15 +268,18 @@ impl Core {
             return Ok(va & 0x0000_ffff_ffff_ffff);
         }
         let tag = Tlb::tag(va, regime);
+        // User-half translations of EL1&0 belong to the current ASID, so a
+        // context switch (TTBR0_EL1 write) needs no flush.
+        let asid = if regime == 1 && va >> 63 == 0 { self.cur_asid() } else { GLOBAL };
         let idx = ((va >> 12) as usize) & (TLB_SIZE - 1);
         let e = self.tlb.entries[idx];
-        let (pa_page, perms) = if e.tag == tag {
+        let (pa_page, perms) = if e.tag == tag && e.asid == asid {
             self.tlb.hits += 1;
             (e.pa_page, e.perms)
         } else {
             self.tlb.misses += 1;
             let (p, perms, _) = self.walk(bus, va, regime)?;
-            self.tlb.entries[idx] = Entry { tag, pa_page: p, perms };
+            self.tlb.entries[idx] = Entry { tag, pa_page: p, perms, asid };
             (p, perms)
         };
         if !self.check_perms(perms, acc, el) {

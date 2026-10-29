@@ -173,7 +173,12 @@ pub struct Core {
     pub stopped: bool,
     /// SEV / broadcast TLBI executed; the machine propagates these.
     pub sev_request: bool,
-    pub tlbi_request: bool,
+    /// TLB invalidations to broadcast to the other cores (TLBI ...IS).
+    pub tlbi_request: Vec<Tlbi>,
+    /// VA pages invalidated by TLBI; the JIT drops its cached state for them.
+    pub tlbi_pages: Vec<u64>,
+    /// ASIDs invalidated by TLBI ASIDE1; the JIT drops their cached state.
+    pub tlbi_asids: Vec<u16>,
     reported_sysregs: std::collections::HashSet<u32>,
 }
 
@@ -252,7 +257,9 @@ impl Core {
             stop_on_undef: false,
             stopped: false,
             sev_request: false,
-            tlbi_request: false,
+            tlbi_request: Vec::new(),
+            tlbi_pages: Vec::new(),
+            tlbi_asids: Vec::new(),
             reported_sysregs: Default::default(),
         }
     }
@@ -848,7 +855,7 @@ impl Core {
             || self.halted
             || self.stopped
             || self.sev_request
-            || self.tlbi_request
+            || !self.tlbi_request.is_empty()
             || !bus.mem.code_pages_a64.dirty.is_empty()
     }
 
@@ -1041,5 +1048,31 @@ pub mod alloc_hack {
         let esr = ((ec::SVC64 as u64) << 26) | (1 << 25) | 1;
         core.take_exception(target, ExcKind::Sync, esr, None, check);
         true
+    }
+}
+
+/// A TLB invalidation (TLBI) operation.
+#[derive(Clone, Copy, Debug)]
+pub enum Tlbi {
+    All,
+    /// VA page (VA[55:12]).
+    Page(u64),
+    Asid(u16),
+}
+
+impl Core {
+    /// Apply a TLBI on this core.
+    pub fn tlb_invalidate(&mut self, op: Tlbi) {
+        match op {
+            Tlbi::All => self.tlb.flush(),
+            Tlbi::Page(p) => {
+                self.tlb.invalidate_page(p);
+                self.tlbi_pages.push(p);
+            }
+            Tlbi::Asid(a) => {
+                self.tlb.invalidate_asid(a);
+                self.tlbi_asids.push(a);
+            }
+        }
     }
 }

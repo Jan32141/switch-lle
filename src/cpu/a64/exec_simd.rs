@@ -409,6 +409,16 @@ impl Core {
     fn crypto_aes(&mut self, i: u32) -> Exec {
         let rd = bits(i, 4, 0);
         let rn = bits(i, 9, 5);
+        #[cfg(target_arch = "x86_64")]
+        if host_aes() {
+            let op = bits(i, 16, 12);
+            if (0b00100..=0b00111).contains(&op) {
+                // SAFETY: the CPU supports AES-NI (checked above).
+                let r = unsafe { aes_ni(op, self.vreg[rd as usize], self.vreg[rn as usize]) };
+                self.vreg[rd as usize] = r;
+                return Ok(());
+            }
+        }
         let mut s: [u8; 16] = self.vreg[rd as usize].to_le_bytes();
         let key: [u8; 16] = self.vreg[rn as usize].to_le_bytes();
         match bits(i, 16, 12) {
@@ -2183,4 +2193,35 @@ mod tests {
         c.exec_simd_fp(0x7e24eca0).unwrap();
         assert_eq!(c.vreg[0], 0xffff_ffff);
     }
+}
+
+/// Whether the host has AES-NI (checked once).
+#[cfg(target_arch = "x86_64")]
+fn host_aes() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| std::arch::is_x86_feature_detected!("aes") && std::arch::is_x86_feature_detected!("sse2"))
+}
+
+/// ARMv8 AESE / AESD / AESMC / AESIMC on AES-NI. The byte order of a
+/// vector register matches the x86 AES state (byte 0 = row 0, column 0).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes,sse2")]
+unsafe fn aes_ni(op: u32, d: u128, n: u128) -> u128 {
+    use std::arch::x86_64::*;
+    let ld = |v: u128| _mm_loadu_si128(&v as *const u128 as *const __m128i);
+    let zero = _mm_setzero_si128();
+    let r = match op {
+        // AESE: SubBytes(ShiftRows(d ^ n))
+        0b00100 => _mm_aesenclast_si128(_mm_xor_si128(ld(d), ld(n)), zero),
+        // AESD: InvSubBytes(InvShiftRows(d ^ n))
+        0b00101 => _mm_aesdeclast_si128(_mm_xor_si128(ld(d), ld(n)), zero),
+        // AESMC: MixColumns(n); the inverse steps of aesdeclast cancel
+        // the ShiftRows/SubBytes of aesenc.
+        0b00110 => _mm_aesenc_si128(_mm_aesdeclast_si128(ld(n), zero), zero),
+        // AESIMC: InvMixColumns(n)
+        _ => _mm_aesimc_si128(ld(n)),
+    };
+    let mut out = 0u128;
+    _mm_storeu_si128(&mut out as *mut u128 as *mut __m128i, r);
+    out
 }

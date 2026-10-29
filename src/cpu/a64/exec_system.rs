@@ -143,12 +143,22 @@ impl Core {
                 Ok(())
             }
             8 => {
-                // TLBI: invalidate everything; broadcast so other cores do too.
+                // TLBI. EL1&0 forms by VA / ASID are precise; everything
+                // else invalidates all. Inner-shareable forms (CRm 3) are
+                // broadcast to the other cores.
                 if self.el == 0 {
                     return Err(self.undefined());
                 }
-                self.tlb.flush();
-                self.tlbi_request = true;
+                let page = arg & ((1 << 44) - 1);
+                let op = match (op1, crm, op2) {
+                    (0, 3 | 7, 1 | 3 | 5 | 7) => super::Tlbi::Page(page),
+                    (0, 3 | 7, 2) => super::Tlbi::Asid((arg >> 48) as u16),
+                    _ => super::Tlbi::All,
+                };
+                self.tlb_invalidate(op);
+                if crm != 7 {
+                    self.tlbi_request.push(op);
+                }
                 Ok(())
             }
             _ => {

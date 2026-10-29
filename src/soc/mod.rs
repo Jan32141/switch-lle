@@ -274,7 +274,16 @@ impl FxHasher {
 
 impl std::hash::Hasher for FxHasher {
     fn finish(&self) -> u64 {
-        self.0
+        // The multiply in `add` only moves low bits up; mix high bits back
+        // down (splitmix64 finaliser) since hashbrown picks buckets with
+        // the low bits. Without this, keys differing only in their upper
+        // bits (JIT blocks on different pages) share buckets.
+        let mut h = self.0;
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 31)
     }
     fn write(&mut self, bytes: &[u8]) {
         for &b in bytes {
