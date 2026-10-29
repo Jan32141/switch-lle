@@ -411,6 +411,38 @@ impl Emitter {
         self.modrm(3, dst, src);
     }
 
+    /// imul r64, r64
+    pub fn imul_rr64(&mut self, dst: u8, src: u8) {
+        self.rex(true, dst, 0, src, false);
+        self.b(0x0f);
+        self.b(0xaf);
+        self.modrm(3, dst, src);
+    }
+
+    /// bswap r32 / r64
+    pub fn bswap(&mut self, r: u8, w64: bool) {
+        self.rex(w64, 0, 0, r, false);
+        self.b(0x0f);
+        self.b(0xc8 + (r & 7));
+    }
+
+    /// lzcnt r, r (32 or 64 bit)
+    pub fn lzcnt(&mut self, dst: u8, src: u8, w64: bool) {
+        self.b(0xf3);
+        self.rex(w64, dst, 0, src, false);
+        self.b(0x0f);
+        self.b(0xbd);
+        self.modrm(3, dst, src);
+    }
+
+    /// One-operand 64-bit multiply of rax by `src` into rdx:rax (signed
+    /// for imul).
+    pub fn mul_wide(&mut self, src: u8, signed: bool) {
+        self.rex(true, 0, 0, src, false);
+        self.b(0xf7);
+        self.modrm(3, if signed { 5 } else { 4 }, src);
+    }
+
     /// movq xmm, xmm (upper half zeroed)
     pub fn movq_rr(&mut self, dst: u8, src: u8) {
         self.sse_rr(0xf3, 0x7e, dst, src);

@@ -194,6 +194,8 @@ const OFF_X: i32 = std::mem::offset_of!(Core, x) as i32;
 const OFF_SP: i32 = std::mem::offset_of!(Core, sp_el) as i32;
 const OFF_PC: i32 = std::mem::offset_of!(Core, pc) as i32;
 const OFF_VREG: i32 = std::mem::offset_of!(Core, vreg) as i32;
+const OFF_TPIDR0: i32 = std::mem::offset_of!(Core, tpidr) as i32;
+const OFF_TPIDRRO: i32 = std::mem::offset_of!(Core, tpidrro_el0) as i32;
 const OFF_CPACR: i32 = std::mem::offset_of!(Core, cpacr_el1) as i32;
 const OFF_CPTR2: i32 = std::mem::offset_of!(Core, cptr_el2) as i32;
 const OFF_CPTR3: i32 = std::mem::offset_of!(Core, cptr_el3) as i32;
@@ -685,6 +687,9 @@ impl Translator<'_> {
             AddSub(bool, u32),
             Aes(u32),
             Sha(bool),
+            Ins,
+            Umov,
+            Rev32,
         }
         let op = if i & 0x9f20_fc00 == 0x0e20_1c00 && !(bit(i, 29) && bits(i, 23, 22) != 0) {
             Op::Logic(bit(i, 29), bits(i, 23, 22))
@@ -692,6 +697,12 @@ impl Translator<'_> {
             Op::AddSub(bit(i, 29), bits(i, 23, 22))
         } else if i & 0xffff_cc00 == 0x4e28_4800 && host_aes() {
             Op::Aes(bits(i, 13, 12))
+        } else if i & 0xffe0_fc00 == 0x4e00_1c00 && bits(i, 20, 16) & 0xf != 0 {
+            Op::Ins
+        } else if i & 0xbfe0_fc00 == 0x0e00_3c00 && bits(i, 20, 16) & 0xf != 0 && (bits(i, 20, 16).trailing_zeros() == 3) == q {
+            Op::Umov
+        } else if i & 0xbffffc00 == 0x2e20_0800 && host_ssse3() {
+            Op::Rev32
         } else if i & 0xff20_8c00 == 0x5e00_0000 && bits(i, 14, 12) != 7 {
             Op::Sha(true)
         } else if i & 0xff3e_0c00 == 0x5e28_0800 && bits(i, 16, 12) <= 2 {
@@ -700,6 +711,24 @@ impl Translator<'_> {
             return None;
         };
         let slow = self.fp_guard();
+        if matches!(op, Op::Ins | Op::Umov) {
+            // Element <-> general register: imm5's lowest set bit is the size.
+            let imm5 = bits(i, 20, 16);
+            let sz = imm5.trailing_zeros();
+            let off = (imm5 >> (sz + 1)) as i32 * (1 << sz);
+            if let Op::Ins = op {
+                self.ld(RAX, rn, false);
+                self.e.store_sized(RBX, v(rd) + off, RAX, 1 << sz);
+            } else {
+                self.e.load_sized(RAX, RBX, v(rn) + off, (1 << sz) as u8, 0);
+                self.st(rd, RAX, false, true);
+            }
+            let done = self.e.jmp_fwd();
+            self.e.bind(slow);
+            self.interp(i, pc, idx, false);
+            self.e.bind(done);
+            return Some(Flow::Continue);
+        }
         if let Op::Sha(three) = op {
             // Registers live in the core: write back / reload around the call.
             self.writeback();
@@ -743,7 +772,15 @@ impl Translator<'_> {
                 let opc = if sub { [0xf8, 0xf9, 0xfa, 0xfb] } else { [0xfc, 0xfd, 0xfe, 0xd4] }[size as usize];
                 e.pop_rr(opc, XMM0, XMM1);
             }
-            Op::Sha(_) => unreachable!(),
+            Op::Sha(_) | Op::Ins | Op::Umov => unreachable!(),
+            Op::Rev32 => {
+                // Bytes within each 32-bit word reversed (pshufb).
+                static MASK: [u8; 16] = [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12];
+                e.movdqu_load(XMM0, RBX, v(rn));
+                e.mov_ri64(RAX, MASK.as_ptr() as u64);
+                e.movdqu_load(XMM1, RAX, 0);
+                e.sse38_rr(0x00, XMM0, XMM1);
+            }
             Op::Aes(k) => {
                 e.sse_rr(0x66, 0xef, XMM1, XMM1); // pxor xmm1, xmm1 (zero key)
                 match k {
@@ -788,6 +825,96 @@ impl Translator<'_> {
             return self.simd(i, pc, idx);
         }
         let sf = bit(i, 31);
+        // Hints other than WFE/WFI/SEV/SEVL, and DMB/DSB: no effect here.
+        if i & 0xffff_f01f == 0xd503_201f && !(2..=5).contains(&bits(i, 11, 5)) {
+            return Some(Flow::Continue);
+        }
+        if i & 0xffff_f0df == 0xd503_309f {
+            return Some(Flow::Continue);
+        }
+        // MRS TPIDR_EL0 / TPIDRRO_EL0, MSR TPIDR_EL0
+        if i & 0xffff_ffe0 == 0xd53b_d040 || i & 0xffff_ffe0 == 0xd53b_d060 {
+            let off = if i & 0x20 != 0 { OFF_TPIDRRO } else { OFF_TPIDR0 };
+            self.e.load64(RAX, RBX, off);
+            self.st(bits(i, 4, 0), RAX, false, true);
+            return Some(Flow::Continue);
+        }
+        if i & 0xffff_ffe0 == 0xd51b_d040 {
+            self.ld(RAX, bits(i, 4, 0), false);
+            self.e.store64(RBX, OFF_TPIDR0, RAX);
+            return Some(Flow::Continue);
+        }
+        // LSLV / LSRV / ASRV / RORV
+        if i & 0x7fe0_f000 == 0x1ac0_2000 {
+            let (rm, rn, rd) = (bits(i, 20, 16), bits(i, 9, 5), bits(i, 4, 0));
+            self.ld(RAX, rn, false);
+            self.ld(RCX, rm, false);
+            let op = [Shift::Shl, Shift::Shr, Shift::Sar, Shift::Ror][bits(i, 11, 10) as usize];
+            // x86 masks the count to the operand width, as ARM does.
+            if sf {
+                self.e.shift_rcl64(op, RAX);
+            } else {
+                self.e.shift_rcl(op, RAX);
+            }
+            self.st(rd, RAX, false, sf);
+            return Some(Flow::Continue);
+        }
+        // REV16 is left to the interpreter; REV (32/64), REV32 (64), CLZ
+        if i & 0x7fff_e000 == 0x5ac0_0000 {
+            let (rn, rd) = (bits(i, 9, 5), bits(i, 4, 0));
+            let opc = bits(i, 12, 10);
+            match (sf, opc) {
+                (false, 2) | (true, 3) => {
+                    self.ld(RAX, rn, false);
+                    self.e.bswap(RAX, sf);
+                }
+                (true, 2) => {
+                    self.ld(RAX, rn, false);
+                    self.e.bswap(RAX, true);
+                    self.e.shift_ri64(Shift::Ror, RAX, 32);
+                }
+                (_, 4) if host_lzcnt() => {
+                    self.ld(RCX, rn, false);
+                    self.e.lzcnt(RAX, RCX, sf);
+                }
+                _ => return None,
+            }
+            self.st(rd, RAX, false, sf);
+            return Some(Flow::Continue);
+        }
+        // SMADDL / UMADDL / SMSUBL / UMSUBL (UMULL / SMULL with XZR)
+        if i & 0xff60_0000 == 0x9b20_0000 {
+            let (rm, ra, rn, rd) = (bits(i, 20, 16), bits(i, 14, 10), bits(i, 9, 5), bits(i, 4, 0));
+            let unsigned = bit(i, 23);
+            self.ld(RAX, rn, false);
+            self.ld(RCX, rm, false);
+            if unsigned {
+                self.e.mov_rr(RAX, RAX);
+                self.e.mov_rr(RCX, RCX);
+            } else {
+                self.e.movsxd_rr(RAX, RAX);
+                self.e.movsxd_rr(RCX, RCX);
+            }
+            self.e.imul_rr64(RAX, RCX);
+            self.ld(RDX, ra, false);
+            if bit(i, 15) {
+                self.e.alu_rr64(Alu::Sub, RDX, RAX);
+                self.st(rd, RDX, false, true);
+            } else {
+                self.e.alu_rr64(Alu::Add, RAX, RDX);
+                self.st(rd, RAX, false, true);
+            }
+            return Some(Flow::Continue);
+        }
+        // UMULH / SMULH
+        if i & 0xff60_fc00 == 0x9b40_7c00 {
+            let (rm, rn, rd) = (bits(i, 20, 16), bits(i, 9, 5), bits(i, 4, 0));
+            self.ld(RAX, rn, false);
+            self.ld(RCX, rm, false);
+            self.e.mul_wide(RCX, !bit(i, 23));
+            self.st(rd, RDX, false, true);
+            return Some(Flow::Continue);
+        }
         // ADD/SUB (immediate)
         if i & 0x1f80_0000 == 0x1100_0000 {
             let sub = bit(i, 30);
@@ -1099,6 +1226,16 @@ pub fn compile(core: &Core, bus: &mut Bus, pc: u64, pa: u64, cells: &mut LinkCel
 fn simd_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SL_JIT_SIMD").map_or(true, |v| v != "0"))
+}
+
+fn host_ssse3() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| std::arch::is_x86_feature_detected!("ssse3"))
+}
+
+fn host_lzcnt() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| std::arch::is_x86_feature_detected!("lzcnt"))
 }
 
 fn host_aes() -> bool {

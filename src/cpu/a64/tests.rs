@@ -807,6 +807,20 @@ fn jit_simd_matches_interpreter() {
         mov v26.16b, v0.16b
         sha1c q26, s1, v2.4s
         sha1h s27, s3
+        rev32 v28.16b, v0.16b
+        ldr x1, =0x1122334455667788
+        ins v29.d[1], x1
+        ins v29.s[1], w1
+        ins v29.h[5], w1
+        ins v29.b[15], w1
+        umov w2, v0.b[9]
+        umov w3, v0.h[3]
+        umov w4, v0.s[2]
+        mov x5, v0.d[1]
+        mov v30.d[0], x2
+        mov v30.d[1], x3
+        mov v31.d[0], x4
+        mov v31.d[1], x5
         hlt #0
     "
     );
@@ -824,5 +838,56 @@ fn jit_simd_matches_interpreter() {
     }
     for k in 0..32 {
         assert_eq!(results[0][k], results[1][k], "v{} differs between interpreter and JIT", k);
+    }
+}
+
+#[test]
+fn jit_integer_extras_match_interpreter() {
+    need_toolchain!();
+    let src = "
+    _start:
+        ldr x0, =0x8123456789abcdef
+        ldr x1, =0x00f0ff00ff0f00f1
+        mov x2, #13
+        mov x3, #77
+        lsl x4, x0, x2
+        lsr x5, x0, x3
+        asr x6, x0, x2
+        ror x7, x0, x3
+        lsl w8, w0, w2
+        asr w9, w0, w3
+        rev x10, x0
+        rev w11, w0
+        rev32 x12, x0
+        clz x13, x1
+        clz w14, w1
+        mov x15, #0
+        clz x15, x15
+        umull x16, w0, w1
+        smull x17, w0, w1
+        umaddl x18, w0, w1, x2
+        smsubl x19, w0, w1, x3
+        umulh x20, x0, x1
+        smulh x21, x0, x1
+        msr tpidr_el0, x0
+        mrs x22, tpidr_el0
+        nop
+        yield
+        dmb ish
+        dsb sy
+        hlt #0
+    ";
+    let mut results = Vec::new();
+    for jit in [false, true] {
+        let mut m = machine_with(src);
+        if jit {
+            m.enable_jit();
+        }
+        let r = m.run(Some(1_000_000));
+        assert_eq!(r, StopReason::CoreStopped(0));
+        results.push(m.cores[0].x);
+    }
+    for k in 0..31 {
+        assert_eq!(results[0][k], results[1][k], "x{} differs between interpreter and JIT", k);
     }
 }
