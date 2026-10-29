@@ -706,7 +706,8 @@ impl Renderer {
         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if n < 20 || n.is_power_of_two() {
-            crate::info!("GPU: drew {} triangles into {:#x} ({} pixels shaded so far)", tris.len(), rt.va, self.pixels);
+            let pa = super::gpu::gmmu_translate(io.ctx, inst, rt.va);
+            crate::info!("GPU: drew {} triangles into {:#x} (PA {:#x?}; {} pixels shaded so far)", tris.len(), rt.va, pa, self.pixels);
         }
     }
 }

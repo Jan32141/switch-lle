@@ -151,7 +151,7 @@ const BUS_BAR1_BLOCK: u32 = 0x1704;
 /// covers big page size * 1024 bytes and points to a big-page table (low
 /// word) and a 4 KiB-page table (high word): aperture [1:0], address >> 12
 /// in [31:4]. A page table entry: [0] valid, address >> 12 in [31:4].
-fn gmmu_translate(ctx: &mut Ctx, inst_block: u64, va: u64) -> Option<u64> {
+pub fn gmmu_translate(ctx: &mut Ctx, inst_block: u64, va: u64) -> Option<u64> {
     let rd32 = |ctx: &mut Ctx, a: u64| {
         let mut b = [0u8; 4];
         dma_read(ctx, a, &mut b);
