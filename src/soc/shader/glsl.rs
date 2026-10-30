@@ -217,7 +217,7 @@ pub fn brx_targets(prog: &Program, cbuf: &dyn Fn(u32, u32) -> u32) -> Option<Vec
     let code = &prog.code;
     let mut out = BTreeSet::new();
     // The nearest earlier instruction writing register `r`.
-    let writer = |from: usize, r: u64| (from.saturating_sub(24)..from).rev().find(|&k| k % 4 != 0 && prog.kinds[k] != Op::Other && bits(code[k], 0, 8) == r);
+    let writer = |from: usize, r: u64| (from.saturating_sub(96)..from).rev().find(|&k| k % 4 != 0 && prog.kinds[k] != Op::Other && bits(code[k], 0, 8) == r);
     for here in 0..code.len() {
         if here % 4 == 0 || prog.kinds[here] != Op::BRX {
             continue;
