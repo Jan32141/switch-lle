@@ -192,7 +192,7 @@ macro_rules! ops {
         }
     };
 }
-ops!(LDG, ALD, AST, BAR, BFE_cbuf, BFE_imm, BFE_reg, BRA, BRK, BRX, DEPBAR, EXIT, F2F_cbuf, F2F_imm, F2F_reg, F2I_cbuf, F2I_imm, F2I_reg, FADD32I, FADD_cbuf, FADD_imm, FADD_reg, FFMA32I, FFMA_cr, FFMA_imm, FFMA_rc, FFMA_reg, FMNMX_cbuf, FMNMX_imm, FMNMX_reg, FMUL32I, FMUL_cbuf, FMUL_imm, FMUL_reg, FSETP_cbuf, FSETP_imm, FSETP_reg, FSET_cbuf, FSET_imm, FSET_reg, I2F_cbuf, I2F_imm, I2F_reg, IADD32I, IADD3_cbuf, IADD3_imm, IADD3_reg, IADD_cbuf, IADD_imm, IADD_reg, ICMP_cr, ICMP_imm, ICMP_rc, ICMP_reg, IMNMX_cbuf, IMNMX_imm, IMNMX_reg, IPA, ISCADD_cbuf, ISCADD_imm, ISCADD_reg, ISETP_cbuf, ISETP_imm, ISETP_reg, ISET_cbuf, ISET_imm, ISET_reg, KIL, LDC, LOP32I, LOP_cbuf, LOP_imm, LOP_reg, MEMBAR, MOV32I, MOV_cbuf, MOV_imm, MOV_reg, MUFU, NOP, PBK, R2P_cbuf, R2P_imm, R2P_reg, RRO_cbuf, RRO_reg, SEL_cbuf, SEL_imm, SEL_reg, SHL_cbuf, SHL_imm, SHL_reg, SHR_cbuf, SHR_imm, SHR_reg, SSY, SYNC, TEX, TEXS);
+ops!(BFI_reg, BFI_rc, BFI_cr, BFI_imm, LEA_hi_reg, LEA_hi_cbuf, LEA_lo_reg, LEA_lo_cbuf, LEA_lo_imm, LOP3_reg, LOP3_cbuf, LOP3_imm, LDG, ALD, AST, BAR, BFE_cbuf, BFE_imm, BFE_reg, BRA, BRK, BRX, DEPBAR, EXIT, F2F_cbuf, F2F_imm, F2F_reg, F2I_cbuf, F2I_imm, F2I_reg, FADD32I, FADD_cbuf, FADD_imm, FADD_reg, FFMA32I, FFMA_cr, FFMA_imm, FFMA_rc, FFMA_reg, FMNMX_cbuf, FMNMX_imm, FMNMX_reg, FMUL32I, FMUL_cbuf, FMUL_imm, FMUL_reg, FSETP_cbuf, FSETP_imm, FSETP_reg, FSET_cbuf, FSET_imm, FSET_reg, I2F_cbuf, I2F_imm, I2F_reg, IADD32I, IADD3_cbuf, IADD3_imm, IADD3_reg, IADD_cbuf, IADD_imm, IADD_reg, ICMP_cr, ICMP_imm, ICMP_rc, ICMP_reg, IMNMX_cbuf, IMNMX_imm, IMNMX_reg, IPA, ISCADD_cbuf, ISCADD_imm, ISCADD_reg, ISETP_cbuf, ISETP_imm, ISETP_reg, ISET_cbuf, ISET_imm, ISET_reg, KIL, LDC, LOP32I, LOP_cbuf, LOP_imm, LOP_reg, MEMBAR, MOV32I, MOV_cbuf, MOV_imm, MOV_reg, MUFU, NOP, PBK, R2P_cbuf, R2P_imm, R2P_reg, RRO_cbuf, RRO_reg, SEL_cbuf, SEL_imm, SEL_reg, SHL_cbuf, SHL_imm, SHL_reg, SHR_cbuf, SHR_imm, SHR_reg, SSY, SYNC, TEX, TEXS);
 
 /// A program decoded once: its code words (instructions after the program
 /// header, with control words) and each word's opcode name.
@@ -675,6 +675,73 @@ pub fn run<I: Io + ?Sized>(t: &mut Thread, prog: &Program, io: &mut I) -> bool {
                     if bit(i, 48) && cnt < 32 && raw >> (cnt - 1) & 1 != 0 { raw | (u32::MAX << cnt) } else { raw }
                 };
                 t.set(d, v);
+            }
+            Op::BFI_reg | Op::BFI_rc | Op::BFI_cr | Op::BFI_imm => {
+                // Insert the low `count` bits of Ra into `base` at `offset`
+                // (offset and count are bytes 0 and 1 of the first source).
+                let (spec, base) = match op {
+                    Op::BFI_reg => (t.reg20(i), t.reg39(i)),
+                    Op::BFI_rc => (t.reg39(i), cbuf(io, i)),
+                    Op::BFI_cr => (cbuf(io, i), t.reg39(i)),
+                    _ => (imm20(i), t.reg39(i)),
+                };
+                let (off, count) = (spec & 0xff, (spec >> 8) & 0xff);
+                let v = if off >= 32 {
+                    base
+                } else {
+                    let count = count.min(32 - off);
+                    let mask = if count >= 32 { u32::MAX } else { ((1u32 << count) - 1) << off };
+                    (base & !mask) | ((t.reg8(i) << off) & mask)
+                };
+                t.set(d, v);
+            }
+            Op::LEA_lo_reg | Op::LEA_lo_cbuf | Op::LEA_lo_imm => {
+                let base = match op {
+                    Op::LEA_lo_reg => t.reg20(i),
+                    Op::LEA_lo_cbuf => cbuf(io, i),
+                    _ => imm20(i),
+                };
+                let off = t.reg8(i);
+                let off = if bit(i, 45) { off.wrapping_neg() } else { off };
+                t.set(d, base.wrapping_add(off << bits(i, 39, 5)));
+            }
+            Op::LEA_hi_reg | Op::LEA_hi_cbuf => {
+                let (base, hi, scale, neg) = if op == Op::LEA_hi_reg {
+                    (t.reg20(i), t.reg39(i), bits(i, 28, 5), bit(i, 37))
+                } else {
+                    (cbuf(io, i), t.reg39(i), bits(i, 51, 5), bit(i, 56))
+                };
+                let packed = t.reg8(i) as u64 | (hi as u64) << 32;
+                let packed = if neg { packed.wrapping_neg() } else { packed };
+                t.set(d, base.wrapping_add((packed >> (32 - scale)) as u32));
+            }
+            Op::LOP3_reg | Op::LOP3_cbuf | Op::LOP3_imm => {
+                let (b, c, lut) = match op {
+                    Op::LOP3_reg => (t.reg20(i), t.reg39(i), bits(i, 28, 8)),
+                    Op::LOP3_cbuf => (cbuf(io, i), t.reg39(i), bits(i, 48, 8)),
+                    _ => (imm20(i), t.reg39(i), bits(i, 48, 8)),
+                };
+                let a = t.reg8(i);
+                // Truth table indexed by (a, b, c) bits as a<<2 | b<<1 | c.
+                let mut r = 0u32;
+                for k in 0..8 {
+                    if lut >> k & 1 != 0 {
+                        let pa = if k & 4 != 0 { a } else { !a };
+                        let pb = if k & 2 != 0 { b } else { !b };
+                        let pc = if k & 1 != 0 { c } else { !c };
+                        r |= pa & pb & pc;
+                    }
+                }
+                t.set(d, r);
+                if op == Op::LOP3_reg {
+                    let p = match bits(i, 36, 2) {
+                        0 => false,
+                        1 => true,
+                        2 => r == 0,
+                        _ => r != 0,
+                    };
+                    t.set_pred(bits(i, 48, 3), p);
+                }
             }
             Op::LDG => {
                 // Address: Ra (Ra:Ra+1 with .E) + signed 24-bit offset.
