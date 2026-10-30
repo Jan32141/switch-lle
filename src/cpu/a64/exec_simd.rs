@@ -1217,6 +1217,24 @@ impl Core {
                 self.vreg[rd as usize] = v;
                 return Ok(());
             }
+            (false, 0b10100) => {
+                // SQXTN: signed saturating narrow
+                if size == 3 {
+                    return Err(self.undefined());
+                }
+                let src_eb = eb * 2;
+                let lanes = 8 / eb;
+                let part = if bit(i, 30) { 1 } else { 0 };
+                let (lo, hi) = (-(1i64 << (eb * 8 - 1)), (1i64 << (eb * 8 - 1)) - 1);
+                let mut v = if part == 0 { 0 } else { self.vreg[rd as usize] };
+                for e in 0..lanes {
+                    let a = sx(self.velem(rn, e, src_eb), src_eb).clamp(lo, hi) as u64 & m;
+                    let sh = (part * lanes + e) * eb * 8;
+                    v = (v & !((m as u128) << sh)) | ((a as u128) << sh);
+                }
+                self.vreg[rd as usize] = v;
+                return Ok(());
+            }
             (true, 0b10100) => {
                 // UQXTN
                 let src_eb = eb * 2;

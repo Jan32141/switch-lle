@@ -978,3 +978,25 @@ fn simd_rounding_shift_right() {
     assert_eq!(x(&m, 1), 0x2000_0002_ffff_0001);
     assert_eq!(x(&m, 5), 0x0102);
 }
+
+#[test]
+fn simd_signed_saturating_narrow() {
+    need_toolchain!();
+    // 0x0e2149f0 = sqxtn v16.8b, v15.8h (seen after confirming the user in setup).
+    let m = run("
+    _start:
+        mov x0, #0x0005
+        movk x0, #0xff80, lsl #16
+        movk x0, #0x0100, lsl #32
+        movk x0, #0xfe00, lsl #48
+        fmov d15, x0
+        mov v15.d[1], x0
+        .inst 0x0e2149f0
+        fmov x1, d16
+        mov x2, v16.d[1]
+        hlt #0
+    ");
+    // 5 -> 5, -128 -> -128, 256 -> 127, -512 -> -128 (twice); high half cleared
+    assert_eq!(x(&m, 1), 0x807f_8005_807f_8005);
+    assert_eq!(x(&m, 2), 0);
+}
