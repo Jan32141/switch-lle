@@ -132,7 +132,10 @@ pub fn nvdrv_ioctl(asid: u64, core: usize, handle: u32, tls: &[u8]) -> Vec<(u64,
     let is_nv = name.starts_with("nvdrv") && matches!(cmd, Some(1 | 11 | 12));
     // vi's binder relay (IHOSBinderDriver): TransactParcel / TransactParcelAuto.
     let is_binder = name.starts_with("vi:") && name.ends_with("#100") && matches!(cmd, Some(0 | 3));
-    if !is_nv && !is_binder {
+    // nifm's IGeneralService: EnumerateNetworkProfiles / GetNetworkProfile
+    // and GetCurrentNetworkProfile (network profiles the system knows).
+    let is_nifm = name.starts_with("nifm") && matches!(cmd, Some(5 | 7 | 8));
+    if !is_nv && !is_binder && !is_nifm {
         return Vec::new();
     }
     let (ins, outs) = buffers(&w);
