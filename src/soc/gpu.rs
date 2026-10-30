@@ -256,6 +256,40 @@ pub fn gpu_read(ctx: &mut Ctx, inst: u64, va: u64, out: &mut [u8]) {
     }
 }
 
+/// Run a copy engine transfer: line by line in pitch layout, through the
+/// GOB layout in block-linear, read and written back whole.
+fn copy(ctx: &mut Ctx, inst: u64, c: &super::maxwell3d::Copy) {
+    let (len, lines) = (c.len, c.lines.max(1));
+    let mut src = vec![0u8; c.src.span(len, lines) as usize];
+    gpu_read(ctx, inst, c.src.va, &mut src);
+    let mut dst = vec![0u8; c.dst.span(len, lines) as usize];
+    if c.dst.pitch.is_none() || c.dst.pitch.is_some_and(|p| p != len) {
+        // Bytes between the lines (or GOB) stay as they are.
+        gpu_read(ctx, inst, c.dst.va, &mut dst);
+    }
+    for y in 0..lines {
+        // 16-byte runs are contiguous in both layouts.
+        let mut x = 0;
+        while x < len {
+            let n = (16 - (x % 16)).min(len - x) as usize;
+            let (so, d) = (c.src.offset(x, y) as usize, c.dst.offset(x, y) as usize);
+            if let (Some(s), Some(d)) = (src.get(so..so + n), dst.get_mut(d..d + n)) {
+                d.copy_from_slice(s);
+            }
+            x += n as u32;
+        }
+    }
+    gpu_write(ctx, inst, c.dst.va, &dst);
+    if let Some((va, payload, four)) = c.semaphore {
+        let mut data = payload.to_le_bytes().to_vec();
+        if four {
+            data.extend_from_slice(&0u32.to_le_bytes());
+            data.extend_from_slice(&(ctx.clock.us() * 1000).to_le_bytes());
+        }
+        gpu_write(ctx, inst, va, &data);
+    }
+}
+
 impl GpuBack {
     fn run_actions(&mut self, inst: u64, ctx: &mut Ctx) {
         for a in std::mem::take(&mut self.engines.actions) {
@@ -265,6 +299,7 @@ impl GpuBack {
                 super::maxwell3d::Action::Fill { va, size, pattern } if pattern.len() as u64 == size => gpu_write(ctx, inst, va, &pattern),
                 super::maxwell3d::Action::Fill { va, size, pattern } => gpu_fill(ctx, inst, va, size, &pattern),
                 super::maxwell3d::Action::Draw { regs, cbufs, instance } => self.renderer.draw(ctx, inst, &regs, &cbufs, instance),
+                super::maxwell3d::Action::Copy(c) => copy(ctx, inst, &c),
             }
         }
         if std::mem::take(&mut self.engines.overlay_drawn) {

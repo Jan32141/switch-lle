@@ -198,6 +198,88 @@ pub enum Action {
     /// constant buffers ((stage, slot) -> (GPU VA, size)).
     /// `instance`: the instance ID (instanced draws repeat begin/end).
     Draw { regs: Vec<u32>, cbufs: HashMap<(u32, u32), (u64, u32)>, instance: u32 },
+    /// A copy engine transfer.
+    Copy(Copy),
+}
+
+/// The DMA copy engine (class B0B5).
+pub const DMA_COPY: u32 = 0xb0b5;
+/// Its method words (NVIDIA's cl_b0b5).
+const COPY_LAUNCH_DMA: usize = 0x300 / 4;
+const COPY_SEMAPHORE_A: usize = 0x240 / 4;
+const COPY_OFFSET_IN_UPPER: usize = 0x400 / 4;
+const COPY_DST_BLOCK_SIZE: usize = 0x70c / 4;
+const COPY_SRC_BLOCK_SIZE: usize = 0x728 / 4;
+
+/// One side of a copy: address, and the layout of its surface.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CopySurface {
+    pub va: u64,
+    /// Pitch layout: bytes per line. Block linear: none.
+    pub pitch: Option<u32>,
+    /// Block linear: surface width in bytes, height in lines, block height
+    /// in GOBs.
+    pub width: u32,
+    pub height: u32,
+    pub block_height: u32,
+}
+
+impl CopySurface {
+    /// Offset of byte `x` of line `y`.
+    pub fn offset(&self, x: u32, y: u32) -> u64 {
+        match self.pitch {
+            Some(p) => y as u64 * p as u64 + x as u64,
+            None => block_linear_offset(x, y, self.width.div_ceil(64), self.block_height),
+        }
+    }
+
+    /// Bytes spanned by `lines` lines of `len` bytes from the start.
+    pub fn span(&self, len: u32, lines: u32) -> u64 {
+        match self.pitch {
+            Some(p) => (lines.max(1) - 1) as u64 * p as u64 + len as u64,
+            None => {
+                let rows = self.height.max(lines);
+                self.width.div_ceil(64) as u64 * 512 * self.block_height as u64 * rows.div_ceil(8 * self.block_height) as u64
+            }
+        }
+    }
+}
+
+/// A copy engine transfer: `lines` lines of `len` bytes from `src` to `dst`,
+/// then an optional semaphore release (GPU VA, payload, four words?).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Copy {
+    pub src: CopySurface,
+    pub dst: CopySurface,
+    pub len: u32,
+    pub lines: u32,
+    pub semaphore: Option<(u64, u32, bool)>,
+}
+
+impl Copy {
+    /// The transfer LAUNCH_DMA = `launch` starts, from the engine's registers.
+    fn from_regs(r: &[u32], launch: u32) -> Copy {
+        let addr = |i: usize| (r[i] as u64 & 0xff) << 32 | r[i + 1] as u64;
+        let multi_line = launch & (1 << 9) != 0;
+        // LINE_LENGTH_IN, LINE_COUNT.
+        let (len, lines) = (r[COPY_OFFSET_IN_UPPER + 6], if multi_line { r[COPY_OFFSET_IN_UPPER + 7] } else { 1 });
+        // SET_*_BLOCK_SIZE [7:4]: log2 GOBs high; then WIDTH, HEIGHT.
+        let surface = |va: u64, pitch_layout: bool, pitch: u32, bs: usize| CopySurface {
+            va,
+            pitch: (pitch_layout || !multi_line).then_some(pitch),
+            width: r[bs + 1],
+            height: r[bs + 2],
+            block_height: 1 << ((r[bs] >> 4) & 7).min(5),
+        };
+        let src = surface(addr(COPY_OFFSET_IN_UPPER), launch & (1 << 7) != 0, r[COPY_OFFSET_IN_UPPER + 4], COPY_SRC_BLOCK_SIZE);
+        let dst = surface(addr(COPY_OFFSET_IN_UPPER + 2), launch & (1 << 8) != 0, r[COPY_OFFSET_IN_UPPER + 5], COPY_DST_BLOCK_SIZE);
+        // SEMAPHORE_TYPE [4:3]: 1 = release one word, 2 = four words.
+        let semaphore = match (launch >> 3) & 3 {
+            1 | 2 => Some((addr(COPY_SEMAPHORE_A), r[COPY_SEMAPHORE_A + 2], (launch >> 3) & 3 == 2)),
+            _ => None,
+        };
+        Copy { src, dst, len, lines, semaphore }
+    }
 }
 
 /// Engine state of all channels' subchannels.
@@ -278,7 +360,7 @@ impl Engines {
             return;
         }
         let class = self.class_of(ch, sub);
-        if class != MAXWELL_3D {
+        if class != MAXWELL_3D && class != DMA_COPY {
             // Methods of engines not emulated yet, once each.
             static SEEN: std::sync::Mutex<Option<HashSet<(u32, usize)>>> = std::sync::Mutex::new(None);
             if SEEN.lock().unwrap().get_or_insert_with(HashSet::new).insert((class, m)) || std::env::var_os("SL_GPU_CLASS_LOG").is_some() {
@@ -303,6 +385,11 @@ impl Engines {
         let regs = self.regs.entry((ch, sub)).or_insert_with(|| vec![0; NUM_REGS]);
         regs[m] = v;
         if !is_3d {
+            if class == DMA_COPY && m == COPY_LAUNCH_DMA {
+                let c = Copy::from_regs(regs, v);
+                crate::debug!("GPU: copy {:x?}", c);
+                self.actions.push(Action::Copy(c));
+            }
             return;
         }
         match m {
@@ -572,6 +659,23 @@ impl Engines {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_engine_pitch_to_block_linear() {
+        // The registers Horizon set for a 1280x720 RGBA frame (from a log).
+        let mut r = vec![0u32; NUM_REGS];
+        for (m, v) in [(0x400, 5), (0x404, 0x169_0000), (0x408, 5), (0x40c, 0x79_0000), (0x410, 0x1400), (0x418, 0x1400), (0x41c, 0x2d0), (0x70c, 0x1040), (0x710, 0x1400), (0x714, 0x2d0), (0x718, 1)] {
+            r[m / 4] = v;
+        }
+        let c = Copy::from_regs(&r, 0x286);
+        assert_eq!(c.src, CopySurface { va: 0x5_0169_0000, pitch: Some(0x1400), width: 0, height: 0, block_height: 1 });
+        assert_eq!(c.dst, CopySurface { va: 0x5_0079_0000, pitch: None, width: 0x1400, height: 720, block_height: 16 });
+        assert_eq!((c.len, c.lines, c.semaphore), (0x1400, 720, None));
+        // The destination lands where a render target of that shape reads.
+        let rt = RenderTarget { va: 0, width: 1280, height: 720, format: 0xd5, tile_mode: 0x40 };
+        assert_eq!(c.dst.offset(4 * 77, 333), rt.offset(77, 333));
+        assert_eq!(c.dst.span(0x1400, 720), rt.size());
+    }
 
     #[test]
     fn block_linear_first_gob() {
