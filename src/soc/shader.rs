@@ -79,13 +79,15 @@ fn missing(name: &'static str, insn: u64) {
 }
 
 impl Thread {
+    // Register numbers are 8 bits wide: `as u8` keeps the index in range
+    // of `r` without a bounds check.
     fn x(&self, n: u64) -> u32 {
-        if n as usize == RZ { 0 } else { self.r[n as usize] }
+        if n as usize == RZ { 0 } else { self.r[n as u8 as usize] }
     }
 
     fn set(&mut self, n: u64, v: u32) {
         if n as usize != RZ {
-            self.r[n as usize] = v;
+            self.r[n as u8 as usize] = v;
         }
     }
 
@@ -202,13 +204,27 @@ pub struct Program {
     pub code: Vec<u64>,
     ops: Vec<Option<&'static str>>,
     kinds: Vec<Op>,
+    /// Each word's guard predicate (index | negate << 3), or ALWAYS.
+    guards: Vec<u8>,
 }
+
+/// A guard that always passes (PT, not negated), and SSY / PBK, which are
+/// never predicated.
+const ALWAYS: u8 = 0xff;
 
 impl Program {
     pub fn new(code: Vec<u64>) -> Program {
         let ops: Vec<Option<&'static str>> = code.iter().map(|&i| opcode(i)).collect();
-        let kinds = ops.iter().map(|o| o.map_or(Op::Other, op_of)).collect();
-        Program { code, ops, kinds }
+        let kinds: Vec<Op> = ops.iter().map(|o| o.map_or(Op::Other, op_of)).collect();
+        let guards: Vec<u8> = code
+            .iter()
+            .zip(&kinds)
+            .map(|(&i, &op)| {
+                let g = bits(i, 16, 4) as u8;
+                if matches!(op, Op::SSY | Op::PBK) || g == PT as u8 { ALWAYS } else { g }
+            })
+            .collect();
+        Program { code, ops, kinds, guards }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -258,21 +274,21 @@ pub fn run<I: Io + ?Sized>(t: &mut Thread, prog: &Program, io: &mut I) -> bool {
         let Some(&i) = code.get(pc) else { return true };
         let here = pc;
         pc += 1;
-        let Some(name) = prog.ops[here] else {
-            missing("?", i);
-            continue;
-        };
         let op = prog.kinds[here];
+        if op == Op::Other {
+            missing(prog.ops[here].unwrap_or("?"), i);
+            continue;
+        }
         let target = || {
             let off = ((bits(i, 20, 24) as u32) << 8) as i32 >> 8;
             ((here as i64 + 1) * 8 + off as i64) as usize / 8
         };
         // SSY and PBK only record targets and are never predicated (their
         // predicate field reads as P0); everything else obeys its guard.
-        if !matches!(op, Op::SSY | Op::PBK) && !t.pred(bits(i, 16, 3), bit(i, 19)) {
+        let g = prog.guards[here];
+        if g != ALWAYS && !t.pred(g as u64 & 7, g & 8 != 0) {
             continue;
         }
-        let d = bits(i, 0, 8);
         match op {
             Op::EXIT => return true,
             Op::KIL => {
@@ -291,6 +307,30 @@ pub fn run<I: Io + ?Sized>(t: &mut Thread, prog: &Program, io: &mut I) -> bool {
                 Some(t) => pc = t,
                 None => return true,
             },
+            Op::BRX => {
+                // Indirect: next instruction + Ra + offset (bytes).
+                let off = ((bits(i, 20, 24) as u32) << 8) as i32 >> 8;
+                let tgt = (here as i64 + 1) * 8 + off as i64 + t.reg8(i) as i32 as i64;
+                pc = (tgt / 8) as usize;
+            }
+            _ => exec(t, prog, io, here, i, op),
+        }
+        if t.trace {
+            let d = bits(i, 0, 8);
+            crate::info!(
+                "trace: {:4} {:016x} {:12} d r{} = {:#010x} ({}) p {:?}",
+                here, i, prog.ops[here].unwrap_or("?"), d, t.x(d), f32::from_bits(t.x(d)), t.p
+            );
+        }
+    }
+    false
+}
+
+/// One instruction without control flow, for one thread.
+#[inline(always)]
+fn exec<I: Io + ?Sized>(t: &mut Thread, prog: &Program, io: &mut I, here: usize, i: u64, op: Op) {
+    let d = bits(i, 0, 8);
+    match op {
             Op::MOV_reg => t.set(d, t.reg20(i)),
             Op::MOV_cbuf => {
                 let v = cbuf(io, i);
@@ -411,7 +451,17 @@ pub fn run<I: Io + ?Sized>(t: &mut Thread, prog: &Program, io: &mut I) -> bool {
                 } else {
                     [7, 11, 13, 14, 15, 15, 15, 15][bits(i, 50, 3) as usize]
                 };
-                let picked: Vec<f32> = (0..4).filter(|c| mask >> c & 1 != 0).map(|c| s[c]).collect();
+                // The components the mask selects, in order (no heap: this
+                // runs for every pixel).
+                let mut picked_buf = [0.0f32; 4];
+                let mut n = 0;
+                for c in 0..4 {
+                    if mask >> c & 1 != 0 {
+                        picked_buf[n] = s[c];
+                        n += 1;
+                    }
+                }
+                let picked = &picked_buf[..n];
                 let dests = [da, da + 1, db, db + 1];
                 if bit(i, 59) {
                     for (k, &v) in picked.iter().enumerate() {
@@ -602,12 +652,6 @@ pub fn run<I: Io + ?Sized>(t: &mut Thread, prog: &Program, io: &mut I) -> bool {
                     _ => v,
                 };
                 t.setf(d, if bit(i, 50) { sat(v) } else { v });
-            }
-            Op::BRX => {
-                // Indirect: next instruction + Ra + offset (bytes).
-                let off = ((bits(i, 20, 24) as u32) << 8) as i32 >> 8;
-                let tgt = (here as i64 + 1) * 8 + off as i64 + t.reg8(i) as i32 as i64;
-                pc = (tgt / 8) as usize;
             }
             Op::ISCADD_reg | Op::ISCADD_cbuf | Op::ISCADD_imm => {
                 let b = match op {
@@ -866,16 +910,8 @@ pub fn run<I: Io + ?Sized>(t: &mut Thread, prog: &Program, io: &mut I) -> bool {
                 };
                 t.set(d, v);
             }
-            _ => missing(name, i),
-        }
-        if t.trace {
-            crate::info!(
-                "trace: {:4} {:016x} {:12} d r{} = {:#010x} ({}) p {:?}",
-                here, i, name, d, t.x(d), f32::from_bits(t.x(d)), t.p
-            );
-        }
+            _ => missing(prog.ops[here].unwrap_or("?"), i),
     }
-    false
 }
 
 #[cfg(test)]
@@ -896,6 +932,51 @@ mod tests {
         }
         fn sample(&mut self, _: u32, _: f32, _: f32) -> [f32; 4] {
             [0.0; 4]
+        }
+    }
+
+    /// Pixel-shader speed: SL_BENCH_SHADERS=<dir of shader_*_s5.bin from
+    /// SL_SHADER_DUMP> cargo test --release bench_pixel_shaders -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_pixel_shaders() {
+        struct PixIo(f32);
+        impl Io for PixIo {
+            fn attr(&mut self, a: u32) -> f32 {
+                self.ipa(a)
+            }
+            fn set_attr(&mut self, _: u32, _: f32) {}
+            fn ipa(&mut self, a: u32) -> f32 {
+                if a == 0x7c { 1.0 } else { (a as f32 * 0.001 + self.0).fract() }
+            }
+            fn cbuf(&mut self, _: u32, o: u32) -> u32 {
+                (0.5 + o as f32 * 0.01).to_bits()
+            }
+            fn sample(&mut self, _: u32, u: f32, v: f32) -> [f32; 4] {
+                [u, v, 0.5, 1.0]
+            }
+        }
+        let Ok(dir) = std::env::var("SL_BENCH_SHADERS") else { return };
+        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+        files.sort();
+        for path in files.iter().filter(|p| p.to_string_lossy().ends_with("_s5.bin")) {
+            let raw = std::fs::read(path).unwrap();
+            let words: Vec<u64> =
+                raw[super::super::gpu3d::SPH_SIZE..].chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+            let prog = Program::new(words);
+            let mut t = Thread::default();
+            let fresh = t.p;
+            let n = 300_000;
+            let start = std::time::Instant::now();
+            let mut acc = 0u32;
+            for k in 0..n {
+                t.p = fresh;
+                t.killed = false;
+                run(&mut t, &prog, &mut PixIo(k as f32 * 0.37));
+                acc ^= t.r[0];
+            }
+            let ns = start.elapsed().as_nanos() as f64 / n as f64;
+            println!("{:>8.1} ns/px  {} insns  {}  ({:x})", ns, prog.code.len(), path.file_name().unwrap().to_string_lossy(), acc);
         }
     }
 

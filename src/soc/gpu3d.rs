@@ -34,7 +34,7 @@ const PIPELINES: usize = 0x800;
 const PIPELINE_STRIDE: usize = 0x10;
 const BINDLESS_SLOT: usize = 0x982;
 /// Shader program header (SPH) size before the code.
-const SPH_SIZE: usize = 0x50;
+pub(crate) const SPH_SIZE: usize = 0x50;
 const MAX_CODE: usize = 0x4000;
 /// Attribute space of a vertex (byte addresses 0..0x400).
 const ATTRS: usize = 0x100;
@@ -47,6 +47,9 @@ pub struct Renderer {
     pub pixels: u64,
     /// Host time spent in `draw` (nanoseconds).
     pub draw_ns: u64,
+    /// Host time per draw stage: setup, render target read, memo key,
+    /// memo reuse, shading.
+    pub stage_ns: [u64; 5],
     /// Results of recent draws by a hash of everything they read (see
     /// `draw_inner`): the band of the render target they produced.
     memo: HashMap<u64, Vec<u8>>,
@@ -464,23 +467,25 @@ fn wrap(c: f32, mode: u32) -> f32 {
 }
 
 impl Texture {
+    /// The texel at (x, y), clamped to the texture, in 0..=255 per channel.
     fn texel(&self, x: i32, y: i32) -> [f32; 4] {
         let x = x.clamp(0, self.w as i32 - 1) as u32;
         let y = y.clamp(0, self.h as i32 - 1) as u32;
-        self.rgba[(y * self.w + x) as usize].map(|c| c as f32 / 255.0)
+        self.rgba[(y * self.w + x) as usize].map(|c| c as f32)
     }
 
     fn sample(&self, u: f32, v: f32) -> [f32; 4] {
         let (u, v) = (wrap(u, self.wrap[0]), wrap(v, self.wrap[1]));
         let (x, y) = (u * self.w as f32 - 0.5, v * self.h as f32 - 0.5);
+        const UNIT: f32 = 1.0 / 255.0;
         if !self.linear {
-            return self.texel((x + 0.5).floor() as i32, (y + 0.5).floor() as i32);
+            return self.texel((x + 0.5).floor() as i32, (y + 0.5).floor() as i32).map(|c| c * UNIT);
         }
         let (x0, y0) = (x.floor(), y.floor());
         let (fx, fy) = (x - x0, y - y0);
         let (x0, y0) = (x0 as i32, y0 as i32);
         let (a, b, c, d) = (self.texel(x0, y0), self.texel(x0 + 1, y0), self.texel(x0, y0 + 1), self.texel(x0 + 1, y0 + 1));
-        std::array::from_fn(|i| (a[i] * (1.0 - fx) + b[i] * fx) * (1.0 - fy) + (c[i] * (1.0 - fx) + d[i] * fx) * fy)
+        std::array::from_fn(|i| ((a[i] * (1.0 - fx) + b[i] * fx) * (1.0 - fy) + (c[i] * (1.0 - fx) + d[i] * fx) * fy) * UNIT)
     }
 }
 
@@ -690,6 +695,7 @@ impl Renderer {
     }
 
     fn draw_inner(&mut self, ctx: &mut Ctx, inst: u64, regs: &[u32], cbufs: &HashMap<(u32, u32), (u64, u32)>, instance: u32) {
+        let t_draw = std::time::Instant::now();
         self.draws += 1;
         // Only the watch bits matter here; the list of written pages is
         // not used.
@@ -933,6 +939,8 @@ impl Renderer {
                 sp.1 > 0
             });
         }
+        let t_setup = std::time::Instant::now();
+        self.stage_ns[0] += t_setup.duration_since(t_draw).as_nanos() as u64;
         let mut surf = self.surfaces.remove(&rt.va).unwrap_or_default();
         surf.resize(size, 0);
         for &(o, n) in &spans {
@@ -950,6 +958,8 @@ impl Renderer {
         // results, pixel program, constants, textures and the pixels it
         // draws over) produces the same pixels: UI redraws the same frame
         // over and over, so reuse the result instead of shading again.
+        let t_read = std::time::Instant::now();
+        self.stage_ns[1] += t_read.duration_since(t_setup).as_nanos() as u64;
         let memo_key = {
             if std::env::var_os("SL_MEMO_DEBUG").is_some() {
                 let cb: Vec<u64> = env.cbufs.iter().map(|w| data_hash(&w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())).collect();
@@ -990,6 +1000,8 @@ impl Renderer {
             }
             h
         };
+        let t_key = std::time::Instant::now();
+        self.stage_ns[2] += t_key.duration_since(t_read).as_nanos() as u64;
         if let Some(result) = self.memo.get(&memo_key) {
             if result.len() == spans.iter().map(|s| s.1).sum::<usize>() {
                 let mut k = 0;
@@ -999,6 +1011,7 @@ impl Renderer {
                 }
                 self.surfaces.insert(rt.va, surf);
                 self.memo_hits += 1;
+                self.stage_ns[3] += t_key.elapsed().as_nanos() as u64;
                 drop(io);
                 self.textures = textures;
                 return;
@@ -1185,6 +1198,7 @@ impl Renderer {
             self.memo.clear();
         }
         self.memo.insert(memo_key, result);
+        self.stage_ns[4] += t_key.elapsed().as_nanos() as u64;
         // SL_DRAW_DUMP=<dir>: save the render target after draws 1, 2, 4,
         // 8, ... and every 64th.
         if let Ok(dir) = std::env::var("SL_DRAW_DUMP") {

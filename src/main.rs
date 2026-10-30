@@ -452,7 +452,7 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
     let mut last = (std::time::Instant::now(), m.total_instructions(), m.adsp.instructions);
     let gpu_stats = |m: &switch_lle::machine::Machine| {
         let r = &m.bus.dev.gpu.renderer;
-        (r.draws, r.pixels, r.draw_ns, r.memo_hits)
+        (r.draws, r.pixels, r.draw_ns, r.memo_hits, r.stage_ns)
     };
     let mut last_gpu = gpu_stats(&m);
     loop {
@@ -460,12 +460,18 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
             let (now, total, adsp) = (std::time::Instant::now(), m.total_instructions(), m.adsp.instructions);
             let dt = now.duration_since(last.0).as_secs_f64();
             let g = gpu_stats(&m);
+            let pct = |a: u64, b: u64| (a - b) as f64 / 1e9 / dt * 100.0;
             eprintln!(
-                "[gpu  ] {} draws ({} reused), {:.1}M pixels, {:.0}% of host time drawing",
+                "[gpu  ] {} draws ({} reused), {:.1}M pixels, {:.0}% of host time drawing (setup {:.0}, target read {:.0}, memo key {:.0}, reuse {:.0}, shading {:.0})",
                 g.0 - last_gpu.0,
                 g.3 - last_gpu.3,
                 (g.1 - last_gpu.1) as f64 / 1e6,
-                (g.2 - last_gpu.2) as f64 / 1e9 / dt * 100.0
+                pct(g.2, last_gpu.2),
+                pct(g.4[0], last_gpu.4[0]),
+                pct(g.4[1], last_gpu.4[1]),
+                pct(g.4[2], last_gpu.4[2]),
+                pct(g.4[3], last_gpu.4[3]),
+                pct(g.4[4], last_gpu.4[4])
             );
             last_gpu = g;
             // Buffered [info] lines would otherwise lag behind this line.
