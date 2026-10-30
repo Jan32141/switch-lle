@@ -145,7 +145,13 @@ impl PhysMem {
             out.copy_from_slice(&self.tzram.data[o..o + out.len()]);
             true
         } else {
-            crate::warn!("DMA read from non-RAM address {:#x} (+{:#x})", addr, len);
+            // A device stuck on a bad pointer repeats this endlessly: print
+            // the first few and then every 10000th.
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if k < 20 || k % 10000 == 0 {
+                crate::warn!("DMA read from non-RAM address {:#x} (+{:#x}) ({} so far)", addr, len, k + 1);
+            }
             // A read near address 0 is a device following a null pointer:
             // show once who asked.
             static TRACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
