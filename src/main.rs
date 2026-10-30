@@ -958,8 +958,16 @@ fn main() -> ExitCode {
                     fb.stride,
                     fb.depth
                 );
+                if std::env::var_os("SL_DC_DUMP").is_some() {
+                    let r: Vec<String> = m.bus.dev.display[d].window_regs(w).iter().map(|(i, v)| format!("{:#x}={:#x}", i, v)).collect();
+                    eprintln!("       registers: {}", r.join(" "));
+                }
             }
         }
+    }
+    if std::env::var_os("SL_DC_DUMP").is_some() {
+        let mc = &m.bus.dev.mc;
+        eprintln!("     MC SMMU DC ASID {:#x}, DCB ASID {:#x}", switch_lle::soc::Mmio::peek(mc, 0x240), switch_lle::soc::Mmio::peek(mc, 0x244));
     }
     if let Some(path) = &o.fb_dump {
         match dump_framebuffer(&m, path, o.fb_raw) {

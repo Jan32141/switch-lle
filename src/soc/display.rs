@@ -135,6 +135,11 @@ impl Display {
         Some(FbInfo { addr, width, height, stride, depth })
     }
 
+    /// Window `w`'s non-zero registers (word index, value), for logs.
+    pub fn window_regs(&self, w: usize) -> Vec<(u32, u32)> {
+        (WIN_FIRST / 4..=WIN_LAST / 4).map(|i| (i, self.win[w].get(i * 4))).filter(|&(_, v)| v != 0).collect()
+    }
+
     pub fn window_enabled(&self, w: usize) -> bool {
         self.win[w].get(WIN_OPTIONS) & WIN_OPTIONS_ENABLE != 0
     }
