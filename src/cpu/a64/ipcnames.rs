@@ -158,7 +158,7 @@ pub fn hex_words(b: &[u8]) -> String {
 /// The in buffers of a request to a `fatal:u` session (the CPU context of
 /// ThrowFatalWithCpuContext), to dump with the trace.
 pub fn fatal_context(asid: u64, handle: u32, tls: &[u8]) -> Vec<(u64, u64)> {
-    if !name_of(asid, handle).is_some_and(|n| n.starts_with("fatal:u")) {
+    if !name_of(asid, handle).is_some_and(|n| n.starts_with("fatal:u") || n.starts_with("erpt:c")) {
         return Vec::new();
     }
     buffers(&words(tls)).0.into_iter().filter(|b| b.1 != 0).collect()

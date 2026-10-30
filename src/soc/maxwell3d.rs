@@ -263,7 +263,7 @@ impl Engines {
         if class != MAXWELL_3D {
             // Methods of engines not emulated yet, once each.
             static SEEN: std::sync::Mutex<Option<HashSet<(u32, usize)>>> = std::sync::Mutex::new(None);
-            if SEEN.lock().unwrap().get_or_insert_with(HashSet::new).insert((class, m)) {
+            if SEEN.lock().unwrap().get_or_insert_with(HashSet::new).insert((class, m)) || std::env::var_os("SL_GPU_CLASS_LOG").is_some() {
                 crate::info!("GPU: class {:#x} method {:#x} = {:#x} (not emulated)", class, m * 4, v);
             }
         }

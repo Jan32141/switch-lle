@@ -497,6 +497,8 @@ impl Bus {
             self.dev.mc.smmu_client_pd(mc::MC_SMMU_APE_ASID)
         } else if (hda::BASE..hda::END).contains(&addr) {
             self.dev.mc.smmu_client_pd(mc::MC_SMMU_HDA_ASID)
+        } else if (host1x::Host1x::BASE..host1x::Host1x::BASE + 0x4_0000).contains(&addr) {
+            self.dev.mc.smmu_client_pd(mc::MC_SMMU_HC_ASID)
         } else {
             None
         }

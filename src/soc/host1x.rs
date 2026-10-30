@@ -12,7 +12,15 @@
 //!   THRESH_CPU0_INT_STATUS 0xe80 + 4 * w  reached thresholds (write 1 clears)
 //!   THRESH_INT_DISABLE    0xf00 + 4 * w   write 1s to disable
 //!   THRESH_INT_ENABLE_CPU0 0xf20 + 4 * w  write 1s to enable
-//! Everything else (channels, command DMA, ...) keeps what is written.
+//!
+//! Channel command DMA (channel n's registers at 0x4000 * n): the CPU
+//! fills a ring (DMASTART..DMAEND) with host1x opcodes and moves DMAPUT;
+//! host1x runs them from DMAGET up to DMAPUT. Opcodes (top 4 bits):
+//! SETCLASS, INCR, NONINCR, MASK, IMM, RESTART, GATHER (a command buffer
+//! elsewhere), EXTEND (module locks). Method 0 of every class is
+//! INCR_SYNCPT ([7:0] syncpoint, [15:8] condition): the engines' work is
+//! not emulated yet, so their increments happen at once.
+//! Everything else keeps what is written.
 
 use super::{Ctx, Mmio, RegFile};
 
@@ -30,8 +38,25 @@ const INT_THRESH: u32 = SYNC + 0x1380;
 /// Tegra interrupt number of the syncpoint threshold interrupt.
 pub const SYNCPT_IRQ: usize = 65;
 
+/// Channel registers (offsets within a channel's 0x4000 window).
+const CH_STRIDE: u32 = 0x4000;
+const NUM_CHANNELS: u32 = 9;
+const CH_DMAPUT: u32 = 0x18;
+const CH_DMAGET: u32 = 0x1c;
+const CH_DMACTRL: u32 = 0x24;
+/// DMACTRL: [0] stop, [1] reset GET to PUT, [2] init GET.
+const DMACTRL_STOP: u32 = 1;
+const DMACTRL_GETRST: u32 = 2;
+
+#[derive(Default, Clone, Copy)]
+struct Channel {
+    get: u32,
+    class: u32,
+}
+
 pub struct Host1x {
     regs: RegFile,
+    channels: [Channel; NUM_CHANNELS as usize],
     value: [u32; NUM_SYNCPTS],
     thresh: [u32; NUM_SYNCPTS],
     status: [u32; WORDS],
@@ -56,6 +81,7 @@ impl Host1x {
     pub fn new() -> Host1x {
         Host1x {
             regs: RegFile::default(),
+            channels: [Channel::default(); NUM_CHANNELS as usize],
             value: [0; NUM_SYNCPTS],
             thresh: [0; NUM_SYNCPTS],
             status: [0; WORDS],
@@ -92,6 +118,124 @@ impl Host1x {
         if self.value[id].wrapping_sub(self.thresh[id]) as i32 >= 0 {
             self.status[id / 32] |= 1 << (id % 32);
         }
+    }
+
+    /// A channel register write; `Some(ch)` when DMAPUT moved on a
+    /// running channel.
+    fn channel_write(&mut self, off: u32, val: u32) -> Option<usize> {
+        let (ch, reg) = ((off / CH_STRIDE) as usize, off % CH_STRIDE);
+        if ch >= NUM_CHANNELS as usize || off >= SYNC && ch == 0 || reg >= 0x40 {
+            return None;
+        }
+        match reg {
+            CH_DMACTRL if val & DMACTRL_GETRST != 0 => {
+                self.channels[ch].get = self.regs.get(off - CH_DMACTRL + CH_DMAPUT);
+            }
+            CH_DMAPUT if self.regs.get(off - CH_DMAPUT + CH_DMACTRL) & DMACTRL_STOP == 0 => return Some(ch),
+            _ => {}
+        }
+        None
+    }
+
+    /// Run channel `ch`'s commands from GET up to PUT.
+    fn run_channel(&mut self, ch: usize, ctx: &mut Ctx) {
+        let put = self.regs.get(ch as u32 * CH_STRIDE + CH_DMAPUT);
+        let mut get = self.channels[ch].get;
+        let words = put.wrapping_sub(get) / 4;
+        if words == 0 || words > 0x10000 {
+            self.channels[ch].get = put;
+            return;
+        }
+        let mut buf = vec![0u8; words as usize * 4];
+        ctx.dma_read(get as u64, &mut buf);
+        let w: Vec<u32> = buf.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        if std::env::var_os("SL_HOST1X_LOG").is_some() {
+            crate::info!("host1x: channel {} runs {:#x}..{:#x}: {:x?}", ch, get, put, &w[..w.len().min(16)]);
+        }
+        if let Some(restart) = self.run_words(ch, &w, ctx, 0) {
+            get = restart;
+        } else {
+            get = put;
+        }
+        self.channels[ch].get = get;
+    }
+
+    /// Execute host1x opcodes; returns a RESTART address if one was hit.
+    fn run_words(&mut self, ch: usize, w: &[u32], ctx: &mut Ctx, depth: u32) -> Option<u32> {
+        let mut i = 0;
+        while i < w.len() {
+            let op = w[i];
+            i += 1;
+            let offset = (op >> 16) & 0xfff;
+            match op >> 28 {
+                0 => {
+                    // SETCLASS: offset, class [15:6], mask [5:0].
+                    self.channels[ch].class = (op >> 6) & 0x3ff;
+                    for b in 0..6 {
+                        if op & (1 << b) != 0 {
+                            let v = w.get(i).copied().unwrap_or(0);
+                            i += 1;
+                            self.method(ch, offset + b, v);
+                        }
+                    }
+                }
+                1 | 2 => {
+                    // INCR / NONINCR: count [15:0] data words.
+                    let n = (op & 0xffff) as usize;
+                    for k in 0..n {
+                        let v = w.get(i + k).copied().unwrap_or(0);
+                        self.method(ch, if op >> 28 == 1 { offset + k as u32 } else { offset }, v);
+                    }
+                    i += n;
+                }
+                3 => {
+                    // MASK: one data word per set bit of [15:0].
+                    for b in 0..16 {
+                        if op & (1 << b) != 0 {
+                            let v = w.get(i).copied().unwrap_or(0);
+                            i += 1;
+                            self.method(ch, offset + b, v);
+                        }
+                    }
+                }
+                4 => self.method(ch, offset, op & 0xffff),
+                5 => return Some((op & 0x0fff_ffff) << 4),
+                6 => {
+                    // GATHER: count [13:0] words at the next word's address;
+                    // [15] insert them as data for offset ([14] incrementing).
+                    let n = (op & 0x3fff) as usize;
+                    let addr = w.get(i).copied().unwrap_or(0);
+                    i += 1;
+                    if n == 0 || n > 0x10000 || depth > 4 {
+                        continue;
+                    }
+                    let mut buf = vec![0u8; n * 4];
+                    ctx.dma_read(addr as u64, &mut buf);
+                    let g: Vec<u32> = buf.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                    if op & (1 << 15) != 0 {
+                        for (k, &v) in g.iter().enumerate() {
+                            self.method(ch, if op & (1 << 14) != 0 { offset + k as u32 } else { offset }, v);
+                        }
+                    } else {
+                        if std::env::var_os("SL_HOST1X_LOG").is_some() {
+                            crate::info!("host1x: channel {} gather {:#x} ({} words): {:x?}", ch, addr, n, &g[..g.len().min(24)]);
+                        }
+                        self.run_words(ch, &g, ctx, depth + 1);
+                    }
+                }
+                _ => {} // EXTEND (module locks) and later opcodes
+            }
+        }
+        None
+    }
+
+    /// A method written to the channel's current class.
+    fn method(&mut self, ch: usize, offset: u32, v: u32) {
+        if offset == 0 {
+            // INCR_SYNCPT, in every class's register space.
+            self.incr_from((v & 0xff) as usize, "host1x channel");
+        }
+        let _ = ch;
     }
 
     /// Level of the syncpoint interrupt (CPU0 = the CCPLEX).
@@ -140,19 +284,28 @@ impl Mmio for Host1x {
         self.peek(off)
     }
 
-    fn write(&mut self, off: u32, val: u32, _ctx: &mut Ctx) {
+    fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
         // SL_HOST1X_LOG=1: log writes outside the syncpoint unit
         // (channels, command DMA), the first few hundred.
-        if off < SYNC && std::env::var_os("SL_HOST1X_LOG").is_some() {
+        // SL_HOST1X_LOG=all: every write anywhere.
+        let all = std::env::var("SL_HOST1X_LOG").is_ok_and(|v| v == "all");
+        if (off < SYNC || all) && std::env::var_os("SL_HOST1X_LOG").is_some() {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300 {
+            if all || N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300 {
                 crate::info!("host1x: write {:#x} <- {:#x}", off, val);
             }
         }
         self.store(off, val);
+        if let Some(ch) = self.channel_write(off, val) {
+            self.run_channel(ch, ctx);
+        }
     }
 
     fn peek(&self, off: u32) -> u32 {
+        let (ch, reg) = ((off / CH_STRIDE) as usize, off % CH_STRIDE);
+        if reg == CH_DMAGET && ch < NUM_CHANNELS as usize && !(ch == 0 && off >= SYNC) {
+            return self.channels[ch].get;
+        }
         if let Some(i) = index(off, SYNCPT, NUM_SYNCPTS) {
             self.value[i]
         } else if let Some(i) = index(off, INT_THRESH, NUM_SYNCPTS) {

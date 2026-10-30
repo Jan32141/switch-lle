@@ -27,6 +27,8 @@ pub const MC_SMMU_PPCS_ASID: u32 = 0x270;
 pub const MC_SMMU_APE_ASID: u32 = 0xab8;
 /// HDA (Linux tegra210 swgroups).
 pub const MC_SMMU_HDA_ASID: u32 = 0x254;
+/// MC_SMMU_HC_ASID: host1x (its command DMA and gathers).
+pub const MC_SMMU_HC_ASID: u32 = 0x250;
 /// MC_SMMU_GPU_ASID: the GPU (swgroup "gpu", Horizon's device GPUB).
 pub const MC_SMMU_GPU_ASID: u32 = 0xaac;
 /// Memory client flush ("hot reset") requests and their status. A client

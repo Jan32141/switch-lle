@@ -262,6 +262,11 @@ impl Firmware {
         let mut out = vec![0u8; input.len().max(4)];
         match (cmd, name.as_str()) {
             (WLC_SET_VAR, _) => {
+                if name == "event_msgs" {
+                    let mask = input.get(end + 1..).unwrap_or(&[]);
+                    let on: Vec<usize> = (0..mask.len() * 8).filter(|&e| mask[e / 8] >> (e % 8) & 1 != 0).collect();
+                    crate::info!("BCM4356: host wants events {:?} ({} event buffers posted)", on, self.event_bufs.len());
+                }
                 self.vars.insert(name, input.get(end + 1..).unwrap_or(&[]).to_vec());
             }
             (WLC_GET_VAR, _) if self.vars.contains_key(&name) => {
