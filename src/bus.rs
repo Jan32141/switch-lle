@@ -461,6 +461,7 @@ impl Bus {
                 code_pages_a64: Default::default(),
             code_pages_a9: Default::default(),
                 gpu_pages: Default::default(),
+                gmmu_cache: Default::default(),
             },
             dev: Devices::new(mariko, (dram_size >> 20) as u32),
             clock: Clock { ticks: 0, ticks_per_us: 408 },

@@ -152,6 +152,27 @@ const BUS_BAR1_BLOCK: u32 = 0x1704;
 /// word) and a 4 KiB-page table (high word): aperture [1:0], address >> 12
 /// in [31:4]. A page table entry: [0] valid, address >> 12 in [31:4].
 pub fn gmmu_translate(ctx: &mut Ctx, inst_block: u64, va: u64) -> Option<u64> {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Opt-in (SL_GMMU_CACHE=1) until checked against full runs.
+    let cache = *CACHE.get_or_init(|| std::env::var("SL_GMMU_CACHE").is_ok_and(|v| v == "1"));
+    let key = (inst_block, va >> 12);
+    if cache {
+        if let Some(&page) = ctx.mem.gmmu_cache.get(&key) {
+            return Some(page | (va & 0xfff));
+        }
+    }
+    let pa = gmmu_walk(ctx, inst_block, va)?;
+    if cache {
+        if ctx.mem.gmmu_cache.len() >= 1 << 16 {
+            ctx.mem.gmmu_cache.clear();
+        }
+        ctx.mem.gmmu_cache.insert(key, pa & !0xfff);
+    }
+    Some(pa)
+}
+
+/// Walk the GPU page tables of `inst_block` for `va`.
+fn gmmu_walk(ctx: &mut Ctx, inst_block: u64, va: u64) -> Option<u64> {
     let rd32 = |ctx: &mut Ctx, a: u64| {
         let mut b = [0u8; 4];
         dma_read(ctx, a, &mut b);
@@ -179,6 +200,9 @@ pub fn gmmu_translate(ctx: &mut Ctx, inst_block: u64, va: u64) -> Option<u64> {
     let pte = rd64(ctx, pte_addr);
     (pte & 1 != 0).then(|| table(pte as u32) + va % page)
 }
+
+/// TLB invalidates the driver issued (for diagnostics).
+pub static GMMU_INVALIDATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// GPU memory addresses have 34 bits; bit 34 set marks an SMMU address
 /// (nvgpu's `gk20a_mm_smmu_vaddr_translate`), otherwise it is physical.
@@ -664,6 +688,12 @@ impl Mmio for Gpu {
     }
 
     fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
+        // FB_MMU_INVALIDATE_PDB / FB_MMU_INVALIDATE: the driver changed GPU
+        // page tables.
+        if off == 0x10_0cb8 || off == 0x10_0cbc {
+            ctx.mem.gmmu_cache.clear();
+            GMMU_INVALIDATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if off >= BAR1 {
             if let Some(a) = self.bar1_address(off - BAR1, ctx) {
                 dma_write(ctx, a, &val.to_le_bytes());
@@ -720,6 +750,7 @@ mod tests {
             code_pages_a64: Default::default(),
             code_pages_a9: Default::default(),
             gpu_pages: Default::default(),
+            gmmu_cache: Default::default(),
         };
         let (inst, pdb, pt, page) = (0x8001_0000u64, 0x8001_1000u64, 0x8001_2000u64, 0x8002_0000u64);
         let w32 = |mem: &mut PhysMem, a: u64, v: u32| assert!(mem.write_bytes(a, &v.to_le_bytes()));
@@ -754,6 +785,7 @@ mod tests {
             code_pages_a64: Default::default(),
             code_pages_a9: Default::default(),
             gpu_pages: Default::default(),
+            gmmu_cache: Default::default(),
         };
         // One instance block for BAR1 and the channel; its small-page
         // table maps GPU VA page n to physical page 0x80020000 + n * 0x1000.

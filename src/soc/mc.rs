@@ -115,11 +115,12 @@ impl Mmio for Mc {
         self.peek(off)
     }
 
-    fn write(&mut self, off: u32, val: u32, _ctx: &mut Ctx) {
+    fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
         // Anything that can change a translation (flushes, page directory
         // pointers, client ASIDs, config) invalidates translation caches.
         if off < 0x40 || (0x200..0xb00).contains(&off) {
             self.smmu_gen = self.smmu_gen.wrapping_add(1);
+            ctx.mem.gmmu_cache.clear();
         }
         match off {
             MC_SMMU_TLB_FLUSH | MC_SMMU_PTC_FLUSH => {}

@@ -123,6 +123,9 @@ pub struct PhysMem {
     /// Pages the GPU renderer keeps decoded data for (textures): a write
     /// clears the page's bit, telling the renderer to check it again.
     pub gpu_pages: crate::jit::code_pages::CodePages,
+    /// GPU MMU translations: (instance block, VA page) -> physical page.
+    /// Cleared when the GPU's TLB is invalidated or the SMMU changes.
+    pub gmmu_cache: FxMap<(u64, u64), u64>,
 }
 
 impl PhysMem {

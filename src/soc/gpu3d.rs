@@ -214,6 +214,9 @@ struct DrawIo<'a, 'c> {
     /// Constant buffers of the current stage, read lazily: slot -> words.
     cbufs: &'a HashMap<(u32, u32), (u64, u32)>,
     cb_cache: HashMap<(u32, u32), (Arc<Vec<u32>>, u64)>,
+    /// Shader reads: constant buffer by stage * 32 + slot, once resolved
+    /// (shaders read constants per instruction; this skips the lookups).
+    cb_fast: Vec<Option<Arc<Vec<u32>>>>,
     cb_store: &'a mut CbStore,
     gens: &'a mut PageGens,
     stage: u32,
@@ -607,7 +610,12 @@ impl Io for DrawIo<'_, '_> {
     }
 
     fn cbuf(&mut self, slot: u32, offset: u32) -> u32 {
-        self.cbuf_words(slot).get(offset as usize / 4).copied().unwrap_or(0)
+        let k = (self.stage as usize & 7) * 32 + (slot as usize & 31);
+        if self.cb_fast[k].is_none() {
+            let words = self.cbuf_entry(slot).0.clone();
+            self.cb_fast[k] = Some(words);
+        }
+        self.cb_fast[k].as_ref().and_then(|w| w.get(offset as usize / 4)).copied().unwrap_or(0)
     }
 
     fn global(&mut self, addr: u64, out: &mut [u8]) {
@@ -896,6 +904,7 @@ impl Renderer {
             regs,
             cbufs,
             cb_cache: HashMap::new(),
+            cb_fast: vec![None; 8 * 32],
             cb_store: &mut cbufs_kept,
             gens: &mut gens,
             stage: 0,
