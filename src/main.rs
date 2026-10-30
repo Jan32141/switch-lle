@@ -68,7 +68,9 @@ DISPLAY:
                                    the left mouse button is your finger on the
                                    touchscreen; closing the window stops the emulator.
                                    The menu bar on top attaches / detaches the left and
-                                   right Joy-Con (click, or F1 / F2)
+                                   right Joy-Con (click, or F1 / F2). Keys press Joy-Con
+                                   buttons: arrows = D-pad, Enter/A = A, Backspace/B = B,
+                                   X, Y, Q/E = L/R, Z/C = ZL/ZR, =/- = +/-, H = HOME
     --tap <x>,<y>@<ms>[+<dur>]     touch the screen at (x, y) (1280x720 landscape) at
                                    <ms> of emulated time for <dur> ms (default 100)
 
@@ -415,6 +417,32 @@ fn run_with_profile(m: &mut switch_lle::machine::Machine, o: &Options) -> StopRe
     r
 }
 
+/// The Joy-Con button an X11 key code stands for, as (right, shared,
+/// left) report bits: arrows = D-pad, Enter / A = A, Backspace / B = B,
+/// X, Y, Q / E = L / R, Z / C = ZL / ZR, + / - (= and - keys), H or Home =
+/// HOME, F12 = Capture.
+fn key_button(keycode: u8) -> Option<(u8, u8, u8)> {
+    Some(match keycode {
+        111 => (0, 0, 0x02),       // Up
+        116 => (0, 0, 0x01),       // Down
+        113 => (0, 0, 0x08),       // Left
+        114 => (0, 0, 0x04),       // Right
+        36 | 104 | 38 => (0x08, 0, 0), // Enter, keypad Enter, A
+        22 | 56 => (0x04, 0, 0),   // Backspace, B
+        53 => (0x02, 0, 0),        // X
+        29 => (0x01, 0, 0),        // Y
+        24 => (0, 0, 0x40),        // Q = L
+        26 => (0x40, 0, 0),        // E = R
+        52 => (0, 0, 0x80),        // Z = ZL
+        54 => (0x80, 0, 0),        // C = ZR
+        21 | 86 => (0, 0x02, 0),   // = / keypad + : PLUS
+        20 | 82 => (0, 0x01, 0),   // - / keypad - : MINUS
+        43 | 110 => (0, 0x10, 0),  // H, Home: HOME
+        96 => (0, 0x20, 0),        // F12: Capture
+        _ => return None,
+    })
+}
+
 /// Run, saving a numbered framebuffer snapshot every `fb_every_ms` of
 /// emulated time (`<fb-dump stem>-NNNN.ppm`).
 fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> StopReason {
@@ -428,6 +456,8 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
     let mut last_present = std::time::Instant::now() - std::time::Duration::from_secs(1);
     // A menu bar change to show at once.
     let mut menu_dirty = false;
+    // Joy-Con buttons held on the keyboard.
+    let mut keys = switch_lle::soc::joycon::Buttons::default();
     let mut joycon_script: Vec<(u64, bool, bool)> = std::env::var("SL_JOYCON_AT")
         .unwrap_or_default()
         .split(',')
@@ -534,6 +564,20 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                     }
                     // F1 / F2 (X11 keycodes 67 / 68).
                     Event::Key { keycode: k @ (67 | 68), pressed: true } => flip(m, (k - 67) as usize),
+                    // Keyboard keys held as Joy-Con buttons (see `key_button`).
+                    Event::Key { keycode, pressed } => {
+                        if let Some((r, s, l)) = key_button(keycode) {
+                            let set = |v: &mut u8, bits: u8| if pressed { *v |= bits } else { *v &= !bits };
+                            set(&mut keys.right, r);
+                            set(&mut keys.shared, s);
+                            set(&mut keys.left, l);
+                            for u in [1, 2] {
+                                if let Some(jc) = m.bus.dev.uart[u].joycon.as_mut() {
+                                    jc.buttons = keys;
+                                }
+                            }
+                        }
+                    }
                     // Left mouse button = finger on the touchscreen.
                     Event::Button { x, y, button: 1, pressed } => {
                         *m.bus.dev.touch.borrow_mut() =
