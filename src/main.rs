@@ -450,6 +450,8 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                 (g.2 - last_gpu.2) as f64 / 1e9 / dt * 100.0
             );
             last_gpu = g;
+            // Buffered [info] lines would otherwise lag behind this line.
+            switch_lle::log::flush();
             eprintln!(
                 "[prog ] {:.0}s: {:.2}e9 instr{}, {:.1} MIPS (adsp {:.1}), emulated {} ms",
                 t0.elapsed().as_secs_f64(),
@@ -509,7 +511,7 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
         if o.fb_every_ms > 0 && m.bus.clock.us() >= next_us {
             n += 1;
             let path = PathBuf::from(format!("{}-{:04}.{}", stem.display(), n, ext));
-            let shot = dump_framebuffer(m, &path, o.fb_raw);
+            let shot = if std::env::var_os("SL_NO_FB_SNAP").is_none() { dump_framebuffer(m, &path, o.fb_raw) } else { None };
             // SL_CORES=1: what each A57 core is doing (EL, ASID, PC, WFI).
             if std::env::var_os("SL_CORES").is_some() {
                 let cores: Vec<String> = m
@@ -530,7 +532,7 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                 }
             );
             // The frame --window would show (same code path), for checking.
-            {
+            if std::env::var_os("SL_NO_WIN_SNAP").is_none() {
                 let b = &mut m.bus;
                 let drawn = b.dev.gpu_draw_target(&mut b.mem, &b.clock, &mut b.sig);
                 if let Some((w, h, rgb)) = drawn.or_else(|| screen_rgb(m, false)) {

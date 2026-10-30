@@ -251,7 +251,14 @@ impl Host1x {
             if traced(i) {
                 crate::info!("host1x: syncpoint {:#x} set to {} (was {})", i, val, self.value[i]);
             }
+            // Loading a value that reaches the threshold raises the
+            // interrupt like an increment would (software mirrors some
+            // syncpoints by writing them).
+            let crossed = (self.value[i].wrapping_sub(self.thresh[i]) as i32) < 0 && (val.wrapping_sub(self.thresh[i]) as i32) >= 0;
             self.value[i] = val;
+            if crossed {
+                self.check(i);
+            }
         } else if let Some(i) = index(off, INT_THRESH, NUM_SYNCPTS) {
             if traced(i) {
                 crate::info!("host1x: syncpoint {:#x} threshold {} (now {})", i, val, self.value[i]);
