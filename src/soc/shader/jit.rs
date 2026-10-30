@@ -6,9 +6,9 @@
 //! results are the interpreter's, bit for bit. Thread registers stay in the
 //! `Thread` in memory (rbx); the call context is in r12.
 
-use super::{bits, fimm20, imm20, imm32, Io, Op, Program, Thread, ALWAYS, RZ};
+use super::{bits, bop, fcmp, icmp, fimm20, imm20, imm32, Io, Op, Program, Thread, ALWAYS, RZ};
 use crate::jit::exec_mem::ExecMem;
-use crate::jit::x86::{cc, Alu, Emitter, Shift, RAX, RBX, RDI, RDX, RSI, R12, R13};
+use crate::jit::x86::{cc, Alu, Emitter, Shift, RAX, RBX, RCX, RDI, RDX, RSI, R12, R13};
 use std::ffi::c_void;
 use std::mem::offset_of;
 
@@ -64,6 +64,26 @@ extern "C" fn mufu_helper(func: u32, a: f32) -> f32 {
         8 => a.sqrt(),
         _ => a,
     }
+}
+
+/// FSETP / ISETP's predicate update: `packed` = compare op (bits 0-3),
+/// source predicate (4-6) and its negation (7), combining op (8-9),
+/// destinations (10-12, 13-15), signed integer compare (16).
+fn setp(t: &mut Thread, r: bool, packed: u32) {
+    let p = t.pred(packed as u64 >> 4 & 7, packed >> 7 & 1 != 0);
+    let op = packed as u64 >> 8 & 3;
+    t.set_pred(packed as u64 >> 10 & 7, bop(op, r, p));
+    t.set_pred(packed as u64 >> 13 & 7, bop(op, !r, p));
+}
+
+unsafe extern "C" fn fsetp_helper(t: *mut Thread, packed: u32, a: f32, b: f32) {
+    // SAFETY: the thread generated code runs on.
+    setp(unsafe { &mut *t }, fcmp(packed as u64 & 15, a, b), packed);
+}
+
+unsafe extern "C" fn isetp_helper(t: *mut Thread, a: u32, b: u32, packed: u32) {
+    // SAFETY: as above.
+    setp(unsafe { &mut *t }, icmp(packed as u64 & 7, a, b, packed >> 16 & 1 != 0), packed);
 }
 
 extern "C" fn minmax_helper(a: f32, b: f32, min: u32) -> f32 {
@@ -169,6 +189,13 @@ impl Asm {
     fn loadf(&mut self, x: u8, s: Src, abs: bool, neg: bool) {
         self.load(s, abs, neg);
         self.raw(&[0x66, 0x0f, 0x6e, 0xc0 | x << 3]); // movd xmmX, eax
+    }
+
+    /// Store eax to register `d` (RZ discards it).
+    fn store(&mut self, d: u8) {
+        if d as usize != RZ {
+            self.e.store32(RBX, R + 4 * d as i32, RAX);
+        }
     }
 
     /// Store xmm0 to register `d` (RZ discards it).
@@ -372,7 +399,18 @@ fn emit(a: &mut Asm, prog: &Program, here: usize, i: u64, op: Op, target: &dyn F
     let bit = |n: u32| (i >> n) & 1 != 0;
     // A constant-buffer operand is fetched through the Io first (the
     // helper call would clobber the other operands) and kept in r13d.
-    if matches!(op, Op::MOV_cbuf | Op::FADD_cbuf | Op::FMUL_cbuf | Op::FFMA_rc | Op::FFMA_cr | Op::FMNMX_cbuf) {
+    if matches!(
+        op,
+        Op::MOV_cbuf
+            | Op::FADD_cbuf
+            | Op::FMUL_cbuf
+            | Op::FFMA_rc
+            | Op::FFMA_cr
+            | Op::FMNMX_cbuf
+            | Op::FSETP_cbuf
+            | Op::ISETP_cbuf
+            | Op::IADD_cbuf
+    ) {
         a.e.mov_rr64(RDI, R12);
         a.e.mov_ri(RSI, bits(i, 34, 5) as u32);
         a.e.mov_ri(RDX, bits(i, 20, 14) as u32 * 4);
@@ -556,6 +594,89 @@ fn emit(a: &mut Asm, prog: &Program, here: usize, i: u64, op: Op, target: &dyn F
             }
             a.e.call_abs(minmax_helper as *const () as usize as u64);
             a.storef(d);
+        }
+        Op::FSETP_reg | Op::FSETP_cbuf | Op::FSETP_imm => {
+            let b = match op {
+                Op::FSETP_reg => rb,
+                Op::FSETP_cbuf => Src::C,
+                _ => Src::K(fimm20(i)),
+            };
+            a.loadf(0, ra, bit(7), bit(43));
+            a.loadf(1, b, bit(44), bit(6));
+            let packed = bits(i, 48, 4) as u32
+                | (bits(i, 39, 4) as u32) << 4
+                | (bits(i, 45, 2) as u32) << 8
+                | (bits(i, 3, 3) as u32) << 10
+                | (bits(i, 0, 3) as u32) << 13;
+            a.e.mov_rr64(RDI, RBX);
+            a.e.mov_ri(RSI, packed);
+            a.e.call_abs(fsetp_helper as *const () as usize as u64);
+        }
+        Op::ISETP_reg | Op::ISETP_cbuf | Op::ISETP_imm => {
+            let b = match op {
+                Op::ISETP_reg => rb,
+                Op::ISETP_cbuf => Src::C,
+                _ => Src::K(imm20(i)),
+            };
+            let packed = bits(i, 49, 3) as u32
+                | (bits(i, 39, 4) as u32) << 4
+                | (bits(i, 45, 2) as u32) << 8
+                | (bits(i, 3, 3) as u32) << 10
+                | (bits(i, 0, 3) as u32) << 13
+                | (bit(48) as u32) << 16;
+            a.load(b, false, false);
+            a.e.mov_rr(RDX, RAX);
+            a.load(ra, false, false);
+            a.e.mov_rr(RSI, RAX);
+            a.e.mov_ri(RCX, packed);
+            a.e.mov_rr64(RDI, RBX);
+            a.e.call_abs(isetp_helper as *const () as usize as u64);
+        }
+        Op::IADD32I => {
+            a.load(ra, false, false);
+            if bit(56) {
+                a.e.neg(RAX, false);
+            }
+            a.e.alu_ri(Alu::Add, RAX, imm32(i));
+            a.store(d);
+        }
+        Op::IADD_reg | Op::IADD_cbuf | Op::IADD_imm => {
+            let b = match op {
+                Op::IADD_reg => rb,
+                Op::IADD_cbuf => Src::C,
+                _ => Src::K(imm20(i)),
+            };
+            a.load(b, false, false);
+            if bit(48) {
+                a.e.neg(RAX, false);
+            }
+            a.e.mov_rr(RCX, RAX);
+            a.load(ra, false, false);
+            if bit(49) {
+                a.e.neg(RAX, false);
+            }
+            a.e.alu_rr(Alu::Add, RAX, RCX);
+            a.store(d);
+        }
+        Op::LOP32I => {
+            a.load(ra, false, false);
+            if bit(55) {
+                a.e.not(RAX);
+            }
+            let b = if bit(56) { !imm32(i) } else { imm32(i) };
+            match bits(i, 53, 2) {
+                0 => a.e.alu_ri(Alu::And, RAX, b),
+                1 => a.e.alu_ri(Alu::Or, RAX, b),
+                2 => a.e.alu_ri(Alu::Xor, RAX, b),
+                _ => a.e.mov_ri(RAX, b),
+            }
+            a.store(d);
+        }
+        Op::SHR_imm => {
+            let b = imm20(i).min(31) as u8;
+            a.load(ra, false, false);
+            a.e.shift_ri(if bit(48) { Shift::Sar } else { Shift::Shr }, RAX, b);
+            a.store(d);
         }
         _ => emit_exec(a, here),
     }

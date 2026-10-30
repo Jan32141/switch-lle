@@ -169,6 +169,16 @@ pub fn to_rgb(format: u32, p: &[u8]) -> [u8; 3] {
     }
 }
 
+/// A pixel's alpha (0..=255), for the formats `to_rgb` reads.
+pub fn alpha(format: u32, p: &[u8]) -> u8 {
+    match format {
+        0xca if p.len() >= 8 => (f16_to_f32(u16::from_le_bytes([p[6], p[7]])).clamp(0.0, 1.0) * 255.0) as u8,
+        0xd1 => (u32::from_le_bytes([p[0], p[1], p[2], p[3]]) >> 30) as u8 * 85,
+        _ if p.len() >= 4 => p[3],
+        _ => 255,
+    }
+}
+
 pub fn f16_to_f32(h: u16) -> f32 {
     let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exp = ((h >> 10) & 0x1f) as i32;
@@ -199,8 +209,16 @@ pub struct Engines {
     regs: HashMap<(u32, u32), Vec<u32>>,
     /// The render target last drawn to, with its channel's instance block.
     pub last_rt: Option<(RenderTarget, u64)>,
-    /// The render target last drawn to (not merely cleared).
+    /// The render target last drawn to (not merely cleared), that is not
+    /// an overlay.
     pub last_draw_rt: Option<(RenderTarget, u64)>,
+    /// The overlay layer last drawn to: a target last cleared to
+    /// transparent (notifications drawn over the screen).
+    pub last_overlay_rt: Option<(RenderTarget, u64)>,
+    /// An overlay was drawn since the GPU last looked.
+    pub overlay_drawn: bool,
+    /// Per target address: whether its last clear was transparent.
+    clear_transparent: HashMap<u64, bool>,
     /// Last fill per surface address (pattern), to skip repeated clears.
     filled: HashMap<u64, Vec<u8>>,
     /// Current instance ID per channel (VERTEX_BEGIN [27:26]: 0 first,
@@ -316,7 +334,12 @@ impl Engines {
                 let rt = RenderTarget { va: (r[0] as u64 & 0xff) << 32 | r[1] as u64, width: r[2], height: r[3], format: r[4], tile_mode: r[5] };
                 if rt.va != 0 && rt.width != 0 {
                     self.last_rt = Some((rt, inst));
-                    self.last_draw_rt = Some((rt, inst));
+                    if self.clear_transparent.get(&rt.va) == Some(&true) {
+                        self.last_overlay_rt = Some((rt, inst));
+                        self.overlay_drawn = true;
+                    } else {
+                        self.last_draw_rt = Some((rt, inst));
+                    }
                 }
                 let instance = self.instance.get(&ch).copied().unwrap_or(0);
                 self.actions.push(Action::Draw { regs, cbufs, instance });
@@ -383,6 +406,7 @@ impl Engines {
             return;
         }
         let rgba = [0, 1, 2, 3].map(|i| f32::from_bits(regs[CLEAR_COLOR + i]));
+        self.clear_transparent.insert(rt.va, rgba[3] == 0.0);
         let pattern = pack_color(rt.format, rgba);
         if self.last_rt.map(|l| l.0) != Some(rt) {
             crate::info!(

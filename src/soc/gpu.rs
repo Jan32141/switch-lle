@@ -238,6 +238,9 @@ impl Gpu {
                 super::maxwell3d::Action::Draw { regs, cbufs, instance } => self.renderer.draw(ctx, inst, &regs, &cbufs, instance),
             }
         }
+        if std::mem::take(&mut self.engines.overlay_drawn) {
+            self.overlay_us = ctx.clock.us();
+        }
     }
 
     /// The last render target, de-tiled to RGB (width, height, pixels).
@@ -246,10 +249,39 @@ impl Gpu {
         Self::target_rgb(ctx, rt, inst)
     }
 
-    /// The render target last drawn to, de-tiled to RGB.
+    /// The screen as last drawn, de-tiled to RGB: the last drawn layer,
+    /// with the overlay layer (notifications) blended over it while it is
+    /// being drawn. (On hardware the layers are composited by VIC, which
+    /// is not emulated.)
     pub fn draw_target_rgb(&self, ctx: &mut Ctx) -> Option<(u32, u32, Vec<u8>)> {
-        let (rt, inst) = self.engines.last_draw_rt?;
-        Self::target_rgb(ctx, rt, inst)
+        let overlay = self.engines.last_overlay_rt.filter(|_| ctx.clock.us().saturating_sub(self.overlay_us) < 500_000);
+        let Some((rt, inst)) = self.engines.last_draw_rt else {
+            let (rt, inst) = overlay?;
+            return Self::target_rgb(ctx, rt, inst);
+        };
+        let (w, h, mut rgb) = Self::target_rgb(ctx, rt, inst)?;
+        if let Some((ort, oinst)) = overlay.filter(|(o, _)| o.pixels_wide() == w && o.height == h) {
+            let mut raw = vec![0u8; ort.size() as usize];
+            gpu_read(ctx, oinst, ort.va, &mut raw);
+            let bpp = ort.bytes_per_pixel() as usize;
+            for y in 0..h {
+                for x in 0..w {
+                    let o = ort.offset(x, y) as usize;
+                    let Some(p) = raw.get(o..o + bpp) else { continue };
+                    let a = super::maxwell3d::alpha(ort.format, p) as u32;
+                    if a == 0 {
+                        continue;
+                    }
+                    // Premultiplied alpha, as the layers are.
+                    let c = super::maxwell3d::to_rgb(ort.format, p);
+                    let d = ((y * w + x) * 3) as usize;
+                    for k in 0..3 {
+                        rgb[d + k] = (c[k] as u32 + rgb[d + k] as u32 * (255 - a) / 255).min(255) as u8;
+                    }
+                }
+            }
+        }
+        Some((w, h, rgb))
     }
 
     fn target_rgb(ctx: &mut Ctx, rt: super::maxwell3d::RenderTarget, inst: u64) -> Option<(u32, u32, Vec<u8>)> {
@@ -342,6 +374,8 @@ pub struct Gpu {
     /// Engines bound to the channels' subchannels (Maxwell 3D, ...).
     pub engines: super::maxwell3d::Engines,
     pub renderer: super::gpu3d::Renderer,
+    /// When the overlay layer was last drawn (emulated µs).
+    overlay_us: u64,
 }
 
 impl Gpu {
@@ -358,6 +392,7 @@ impl Gpu {
             methods_seen: HashSet::new(),
             engines: Default::default(),
             renderer: Default::default(),
+            overlay_us: 0,
         }
     }
 

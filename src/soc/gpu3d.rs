@@ -1231,7 +1231,7 @@ impl Renderer {
 
 /// An RGBA8 render target pixel as 0..1 floats.
 fn read_pixel(format: u32, p: &[u8]) -> [f32; 4] {
-    let c = p.iter().map(|&b| b as f32 / 255.0).collect::<Vec<_>>();
+    let c: [f32; 4] = std::array::from_fn(|i| p.get(i).map_or(0.0, |&b| b as f32 / 255.0));
     match format {
         0xcf | 0xd0 => [c[2], c[1], c[0], c[3]],
         _ => [c[0], c[1], c[2], c[3]],
