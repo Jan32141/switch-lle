@@ -979,10 +979,26 @@ impl Renderer {
         let debug_draw = std::env::var("SL_DEBUG_TEX").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).is_some_and(|va| {
             env.textures.iter().any(|(_, t)| t.as_ref().is_some_and(|t| t.va == va))
         });
+        // SL_DEBUG_PIXEL=x,y: log draws covering that pixel, with their
+        // depth state.
+        let debug_px: Option<(i32, i32)> = std::env::var("SL_DEBUG_PIXEL").ok().and_then(|v| {
+            let (a, b) = v.split_once(',')?;
+            Some((a.parse().ok()?, b.parse().ok()?))
+        });
+        let debug_px = debug_px.filter(|&(px, py)| (xlo..xhi).contains(&px) && (ylo..yhi).contains(&py));
+        if debug_px.is_some() {
+            crate::info!(
+                "pxdbg: draw {} rt {:#x} ps {} insns blend {} {:x?} z {:?} depth test {:#x} write {:#x} func {:#x} stencil {:#x} zeta_enable {:#x} zeta {:x?} textures {:x?}",
+                self.draws, rt.va, ps.code.len(), blend_on, b,
+                outs.iter().take(4).map(|o| o[0x78 / 4] / o[0x7c / 4]).collect::<Vec<_>>(),
+                regs[0x4b3], regs[0x4ba], regs[0x4c3], regs[0x4e0], regs[0x54e], &regs[0x3f8..0x3fd],
+                env.textures.iter().map(|(_, t)| t.as_ref().map(|t| (t.va, t.w, t.h))).collect::<Vec<_>>()
+            );
+        }
         if debug_draw {
             crate::info!(
-                "texdbg: draw {} rt {:#x} fmt {:#x} tris {} blend {} {:x?} ps {} insns, textures {:x?}",
-                self.draws, rt.va, rt.format, tris.len(), blend_on, b, ps.code.len(),
+                "texdbg: draw {} bbox x {}..{} y {}..{} instance {} rt {:#x} fmt {:#x} tris {} blend {} {:x?} ps {} insns, textures {:x?}",
+                self.draws, xlo, xhi, ylo, yhi, instance, rt.va, rt.format, tris.len(), blend_on, b, ps.code.len(),
                 env.textures.iter().map(|(h, t)| (*h, t.as_ref().map(|t| (t.va, t.w, t.h)))).collect::<Vec<_>>()
             );
             static VS_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1058,7 +1074,10 @@ impl Renderer {
                         t.p = fresh_p;
                         t.killed = false;
                         shader::run(&mut t, &ps, &mut pio);
-                        if debug_draw && x == (minx + maxx) / 2 {
+                        if debug_px == Some((x, y)) {
+                            crate::info!("pxdbg:   -> killed {} r0-3 {:?}", t.killed, [f(t.r[0]), f(t.r[1]), f(t.r[2]), f(t.r[3])]);
+                        }
+                        if debug_draw && y == (miny + maxy) / 2 && (x - minx) % 3 == 0 {
                             crate::info!("texdbg: px ({},{}) killed {} r0-3 {:?}", x, y, t.killed, [f(t.r[0]), f(t.r[1]), f(t.r[2]), f(t.r[3])]);
                         }
                         if t.killed {
