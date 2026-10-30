@@ -591,9 +591,14 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                             set(&mut keys.right, r);
                             set(&mut keys.shared, s);
                             set(&mut keys.left, l);
+                            let tap = switch_lle::soc::joycon::Buttons { right: r, shared: s, left: l };
                             for u in [1, 2] {
                                 if let Some(jc) = m.bus.dev.uart[u].joycon.as_mut() {
                                     jc.buttons = keys;
+                                    // However short the tap, the console sees it.
+                                    if pressed {
+                                        jc.hold(tap, 50_000);
+                                    }
                                 }
                             }
                         }

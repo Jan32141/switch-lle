@@ -40,6 +40,8 @@ pub struct JoyCon {
     script: Vec<(u64, u64, Buttons)>,
     /// Emulated time (microseconds), kept by the UART.
     pub now_us: u64,
+    /// When the last queued tap (`hold`) and its release end.
+    taps_end: u64,
 }
 
 /// Bits of a named button: (right byte, shared byte, left byte).
@@ -121,7 +123,7 @@ fn packet(cmd: u8, subcmd: u8, status: u8, payload: &[u8]) -> Vec<u8> {
 impl JoyCon {
     pub fn new(right: bool) -> JoyCon {
         let script = std::env::var("SL_PRESS").map(|s| parse_script(&s)).unwrap_or_default();
-        JoyCon { right, inbuf: Vec::new(), timer: 0, buttons: Buttons::default(), stick: (0x800, 0x800), packets: 0, host_addr: None, script, now_us: 0 }
+        JoyCon { right, inbuf: Vec::new(), timer: 0, buttons: Buttons::default(), stick: (0x800, 0x800), packets: 0, host_addr: None, script, now_us: 0, taps_end: 0 }
     }
 
     fn mac(&self) -> [u8; 6] {
@@ -187,6 +189,19 @@ impl JoyCon {
             crate::info!("joycon {}: {:02x?} -> {:02x?}", if self.right { 'R' } else { 'L' }, p, reply);
         }
         reply
+    }
+
+    /// Hold `b` for at least `us` microseconds of emulated time from now,
+    /// whenever it is released: a key tapped on the host while emulation
+    /// runs slower than real time would otherwise fall between reports.
+    /// Taps queue up, each followed by a release as long as the hold, so
+    /// quick taps stay separate presses.
+    pub fn hold(&mut self, b: Buttons, us: u64) {
+        let now = self.now_us;
+        let start = self.taps_end.max(now);
+        self.script.retain(|&(_, until, _)| until > now);
+        self.script.push((start, start + us, b));
+        self.taps_end = start + 2 * us;
     }
 
     /// The report header shared by 0x30 and 0x21: timer, battery and
