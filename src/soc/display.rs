@@ -198,6 +198,12 @@ impl Display {
         })
     }
 
+    /// Is Horizon's compositor scanning out (an enabled column-scanned
+    /// window)?
+    pub fn composited(&self) -> bool {
+        (0..NUM_WINDOWS).any(|w| self.window_enabled(w) && self.win[w].get(WIN_OPTIONS) & WIN_OPTIONS_SCAN_COLUMN != 0)
+    }
+
     /// Window `w`'s non-zero registers (word index, value), for logs.
     pub fn window_regs(&self, w: usize) -> Vec<(u32, u32)> {
         (WIN_FIRST / 4..=WIN_LAST / 4).map(|i| (i, self.win[w].get(i * 4))).filter(|&(_, v)| v != 0).collect()

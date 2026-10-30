@@ -346,6 +346,19 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
     Ok(o)
 }
 
+/// The picture for the window: what the display controllers scan out once
+/// Horizon's compositor drives them; before that, the GPU's last drawn
+/// frame when there is one.
+fn shown_frame(m: &mut switch_lle::machine::Machine) -> Option<(u32, u32, Vec<u8>)> {
+    if m.bus.dev.display.iter().any(|d| d.composited()) {
+        if let Some(s) = screen_rgb(m, false) {
+            return Some(s);
+        }
+    }
+    let b = &mut m.bus;
+    b.dev.gpu_draw_target(&mut b.mem, &b.clock, &mut b.sig).or_else(|| screen_rgb(m, false))
+}
+
 /// Write the current scan-out framebuffer as PPM. Returns its size.
 fn dump_framebuffer(m: &switch_lle::machine::Machine, path: &std::path::Path, raw: bool) -> Option<(u32, u32)> {
     let (w, h, rgb) = screen_rgb(m, raw)?;
@@ -634,13 +647,9 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
             if menu_dirty || last_present.elapsed() >= std::time::Duration::from_millis(33) {
                 menu_dirty = false;
                 last_present = std::time::Instant::now();
-                // Until Horizon's compositor reaches the display, show the
-                // GPU's last drawn frame when there is one.
-                let b = &mut m.bus;
-                let drawn = b.dev.gpu_draw_target(&mut b.mem, &b.clock, &mut b.sig);
                 let mut frame = vec![0u8; 1280 * (720 + menubar::HEIGHT) * 3];
                 // No picture yet (or not landscape) leaves the screen black.
-                if let Some((1280, 720, rgb)) = drawn.or_else(|| screen_rgb(m, false)) {
+                if let Some((1280, 720, rgb)) = shown_frame(m) {
                     frame[1280 * menubar::HEIGHT * 3..].copy_from_slice(&rgb);
                 }
                 menubar::draw(&mut frame, 1280, &toggles(m));
@@ -675,9 +684,7 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
             );
             // The frame --window would show (same code path), for checking.
             if std::env::var_os("SL_NO_WIN_SNAP").is_none() {
-                let b = &mut m.bus;
-                let drawn = b.dev.gpu_draw_target(&mut b.mem, &b.clock, &mut b.sig);
-                if let Some((w, h, rgb)) = drawn.or_else(|| screen_rgb(m, false)) {
+                if let Some((w, h, rgb)) = shown_frame(m) {
                     let path = format!("{}-win-{:04}.png", stem.display(), n);
                     let _ = std::fs::write(&path, switch_lle::png::encode_rgb(w, h, &rgb));
                 }
