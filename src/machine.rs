@@ -32,13 +32,14 @@ pub enum StopReason {
 /// Display refresh period (60 Hz).
 const VBLANK_PERIOD_US: u64 = 16_667;
 
-/// The display's refresh period: SL_REFRESH_HZ (default 60). Horizon draws
+/// The display's refresh period: SL_REFRESH_HZ (default 30). Horizon draws
 /// a frame per refresh, so a lower rate leaves more host time per frame
-/// when drawing is the bottleneck.
+/// when drawing is the bottleneck (on the HOME menu, 30 Hz moves emulated
+/// time about 1.6x faster than 60 Hz).
 fn vblank_period_us() -> u64 {
     static P: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *P.get_or_init(|| {
-        let hz: u64 = std::env::var("SL_REFRESH_HZ").ok().and_then(|v| v.parse().ok()).unwrap_or(60).clamp(1, 240);
+        let hz: u64 = std::env::var("SL_REFRESH_HZ").ok().and_then(|v| v.parse().ok()).unwrap_or(30).clamp(1, 240);
         1_000_000 / hz
     })
 }
