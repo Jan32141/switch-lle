@@ -260,6 +260,22 @@ impl Storage {
         Ok(())
     }
 
+    /// A hash of the contents (Sparse: of the chunks present, in order),
+    /// to tell one generated image from another.
+    pub fn fingerprint(&mut self) -> u64 {
+        let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+        let words = |h: u64, b: &[u8]| b.chunks(8).fold(h, |h, c| mix(h, c.iter().fold(0u64, |a, &x| a << 8 | x as u64)));
+        match self {
+            Storage::Memory(v) => words(v.len() as u64, v),
+            Storage::Sparse { len, chunks } => {
+                let mut keys: Vec<&u64> = chunks.keys().collect();
+                keys.sort();
+                keys.into_iter().fold(*len, |h, k| words(mix(h, *k), &chunks[k][..]))
+            }
+            Storage::File { len, .. } => *len,
+        }
+    }
+
     pub fn write_at(&mut self, off: u64, buf: &[u8]) {
         let len = self.len();
         if off >= len {
@@ -359,6 +375,83 @@ pub struct Card {
     app_cmd: bool,
     ext_csd: [u8; 512],
     block_count_preset: Option<u32>,
+    /// Kept guest writes to the user partition (see `Journal`).
+    pub journal: Option<Journal>,
+}
+
+/// Guest writes to a generated (in-memory) user partition, saved to a file
+/// and applied again on the next start, so what the console stores (its
+/// settings, users, the end of system setup) is kept between runs.
+pub struct Journal {
+    pub path: std::path::PathBuf,
+    /// Fingerprint of the partition as generated: a file saved over a
+    /// different one (other firmware) is not applied.
+    pub base: u64,
+    /// 512-byte sectors written.
+    pub sectors: std::collections::BTreeSet<u64>,
+    /// Sectors written since the last save.
+    pub dirty: bool,
+}
+
+const JOURNAL_MAGIC: &[u8; 8] = b"SLNWRT01";
+
+impl Journal {
+    /// Start a journal for `part` (just generated): apply a saved file if it
+    /// belongs to this partition.
+    pub fn open(path: std::path::PathBuf, part: &mut Storage) -> Journal {
+        let base = part.fingerprint();
+        let mut j = Journal { path, base, sectors: Default::default(), dirty: false };
+        let Ok(data) = std::fs::read(&j.path) else { return j };
+        if data.len() < 24 || &data[..8] != JOURNAL_MAGIC {
+            crate::warn!("{}: not a saved-writes file; ignored", j.path.display());
+            return j;
+        }
+        let saved_base = u64::from_le_bytes(data[8..16].try_into().unwrap());
+        if saved_base != base {
+            crate::warn!(
+                "{}: saved for different system files (firmware changed?); not applied, the console starts fresh",
+                j.path.display()
+            );
+            return j;
+        }
+        let n = u64::from_le_bytes(data[16..24].try_into().unwrap()) as usize;
+        let mut o = 24;
+        for _ in 0..n {
+            let Some(rec) = data.get(o..o + 8 + 512) else { break };
+            let sector = u64::from_le_bytes(rec[..8].try_into().unwrap());
+            part.write_at(sector * 512, &rec[8..]);
+            j.sectors.insert(sector);
+            o += 8 + 512;
+        }
+        crate::info!("{}: applied {} saved sectors ({} KiB)", j.path.display(), j.sectors.len(), j.sectors.len() / 2);
+        j
+    }
+
+    /// Write the saved-writes file (to a temporary name, then renamed, so an
+    /// interrupted save leaves the old file).
+    pub fn save(&mut self, part: &mut Storage) {
+        if !self.dirty {
+            return;
+        }
+        let mut out = Vec::with_capacity(24 + self.sectors.len() * 520);
+        out.extend_from_slice(JOURNAL_MAGIC);
+        out.extend_from_slice(&self.base.to_le_bytes());
+        out.extend_from_slice(&(self.sectors.len() as u64).to_le_bytes());
+        let mut sector = [0u8; 512];
+        for &s in &self.sectors {
+            part.read_at(s * 512, &mut sector);
+            out.extend_from_slice(&s.to_le_bytes());
+            out.extend_from_slice(&sector);
+        }
+        let tmp = self.path.with_extension("tmp");
+        match std::fs::write(&tmp, &out).and_then(|_| std::fs::rename(&tmp, &self.path)) {
+            Ok(()) => {
+                self.dirty = false;
+                crate::info!("{}: saved {} written sectors", self.path.display(), self.sectors.len());
+            }
+            Err(e) => crate::warn!("{}: cannot save: {}", self.path.display(), e),
+        }
+    }
 }
 
 /// Responses produced by a command.
@@ -390,9 +483,31 @@ impl Card {
             app_cmd: false,
             ext_csd: [0; 512],
             block_count_preset: None,
+            journal: None,
         };
         c.init_ext_csd();
         c
+    }
+
+    /// A guest write to partition `part` at byte `addr`.
+    fn write(&mut self, part: usize, addr: u64, buf: &[u8]) {
+        if let Some(p) = self.parts.get_mut(part) {
+            p.write_at(addr, buf);
+        }
+        if part == 0 {
+            if let Some(j) = self.journal.as_mut() {
+                let (first, last) = (addr / 512, (addr + buf.len().max(1) as u64 - 1) / 512);
+                j.sectors.extend(first..=last);
+                j.dirty = true;
+            }
+        }
+    }
+
+    /// Save the journal, if any (see `Journal::save`).
+    pub fn save_journal(&mut self) {
+        if let (Some(j), Some(p)) = (self.journal.as_mut(), self.parts.get_mut(0)) {
+            j.save(p);
+        }
     }
 
     fn user_sectors(&self) -> u64 {
@@ -878,9 +993,7 @@ impl Sdmmc {
                 if dma {
                     let buf = self.dma_from_memory(ctx, len);
                     if let Some(c) = self.card.as_mut() {
-                        if let Some(p) = c.parts.get_mut(part) {
-                            p.write_at(addr, &buf);
-                        }
+                        c.write(part, addr, &buf);
                     }
                     self.finish_data(ctx, tm);
                     self.delay_completion(ctx, len, true);
@@ -1086,9 +1199,7 @@ impl Sdmmc {
         if done {
             let (part, addr, buf, _) = self.pio_write.take().unwrap();
             if let Some(c) = self.card.as_mut() {
-                if let Some(p) = c.parts.get_mut(part) {
-                    p.write_at(addr, &buf);
-                }
+                c.write(part, addr, &buf);
             }
             let tm = self.r16(TRANSFER_MODE);
             self.finish_data(ctx, tm);
@@ -1412,4 +1523,37 @@ mod storage_tests {
         assert_eq!(std::fs::read(&parts[2]).unwrap()[..2], [7, 2]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn journal_keeps_guest_writes_across_runs() {
+        let dir = std::env::temp_dir().join(format!("sl_journal_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("saved_writes.bin");
+        let base = || {
+            let mut s = Storage::sparse(1 << 20);
+            s.write_at(0, b"generated");
+            s
+        };
+        // Run 1: the guest writes two sectors; they are saved.
+        let mut card = Card::new(CardKind::Emmc, vec![base()]);
+        card.journal = Some(Journal::open(path.clone(), &mut card.parts[0]));
+        card.write(0, 512 * 3 + 10, &[0xab; 600]);
+        card.save_journal();
+        // Run 2: same generated image, the writes come back.
+        let mut part = base();
+        let j = Journal::open(path.clone(), &mut part);
+        assert_eq!(j.sectors.len(), 2);
+        let mut b = [0u8; 4];
+        part.read_at(512 * 3 + 10, &mut b);
+        assert_eq!(b, [0xab; 4]);
+        // A different generated image (other firmware): not applied.
+        let mut other = Storage::sparse(1 << 20);
+        other.write_at(0, b"different");
+        let j = Journal::open(path, &mut other);
+        assert!(j.sectors.is_empty());
+        other.read_at(512 * 3 + 10, &mut b);
+        assert_eq!(b, [0; 4]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

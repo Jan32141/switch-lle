@@ -30,6 +30,8 @@ STORAGE / CONSOLE DATA (all are your own dumps):
     --firmware <dir>               system update .nca files for the virtual SYSTEM
     --sd <file>                    raw SD card image
     --writable                     let the guest write to the images
+    --fresh                        with --nand <dir>: start without the console's saved
+                                   writes (<dir>/saved_writes.bin) and do not save them
     --fuses <file>                 fuse cache dump (0x7000F900.., 0x300 bytes)
     --keyslot <n>=<hex>            preload an SE AES key slot
     --keys <prod.keys>             console keys (Lockpick_RCM format) for secrets the
@@ -214,6 +216,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--rawnand" => cfg.rawnand = Some(next(&mut it, &a)?.into()),
             "--sd" => cfg.sd = Some(next(&mut it, &a)?.into()),
             "--writable" => cfg.writable_storage = true,
+            "--fresh" => cfg.fresh_nand = true,
             "--fuses" => cfg.fuses = Some(next(&mut it, &a)?.into()),
             "--rcm-bootrom" => cfg.bootrom_for_rcm = Some(next(&mut it, &a)?.into()),
             "--mariko" => cfg.mariko = true,
@@ -417,6 +420,14 @@ fn run_with_profile(m: &mut switch_lle::machine::Machine, o: &Options) -> StopRe
     r
 }
 
+/// Save what the console wrote to a generated NAND (see
+/// `sdmmc::Journal`), so the next run starts where this one left off.
+fn save_storage(m: &mut switch_lle::machine::Machine) {
+    if let Some(card) = m.bus.dev.sdmmc[3].card.as_mut() {
+        card.save_journal();
+    }
+}
+
 /// The Joy-Con button an X11 key code stands for, as (right, shared,
 /// left) report bits: arrows = D-pad, Enter / A = A, Backspace / B = B,
 /// X, Y, Q / E = L / R, Z / C = ZL / ZR, + / - (= and - keys), H or Home =
@@ -458,6 +469,7 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
     let mut menu_dirty = false;
     // Joy-Con buttons held on the keyboard.
     let mut keys = switch_lle::soc::joycon::Buttons::default();
+    let mut last_save = std::time::Instant::now();
     let mut joycon_script: Vec<(u64, bool, bool)> = std::env::var("SL_JOYCON_AT")
         .unwrap_or_default()
         .split(',')
@@ -486,6 +498,11 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
     };
     let mut last_gpu = gpu_stats(&m);
     loop {
+        // Keep the console's storage writes even if the run is killed.
+        if last_save.elapsed() >= std::time::Duration::from_secs(30) {
+            last_save = std::time::Instant::now();
+            save_storage(m);
+        }
         if last.0.elapsed() >= std::time::Duration::from_secs(5) {
             let (now, total, adsp) = (std::time::Instant::now(), m.total_instructions(), m.adsp.instructions);
             let dt = now.duration_since(last.0).as_secs_f64();
@@ -818,6 +835,7 @@ fn main() -> ExitCode {
         None if o.fb_every_ms > 0 || o.window || !o.taps.is_empty() => run_with_snapshots(&mut m, &o),
         None => m.run(o.max_instr),
     };
+    save_storage(&mut m);
     let elapsed = t0.elapsed();
     m.flush_uarts();
     switch_lle::log::flush();

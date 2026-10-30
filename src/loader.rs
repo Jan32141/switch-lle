@@ -34,6 +34,8 @@ pub struct Config {
     pub rawnand: Option<PathBuf>,
     pub sd: Option<PathBuf>,
     pub writable_storage: bool,
+    /// Generated NAND: ignore and do not write `saved_writes.bin`.
+    pub fresh_nand: bool,
     /// Extra blobs: (path, physical address)
     pub loads: Vec<(PathBuf, u64)>,
     /// Pre-installed SE AES key slots: (slot, key bytes)
@@ -145,9 +147,18 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
             }
             None => mk(&cfg.rawnand, 64 << 20)?,
         };
+        let mut user = user;
+        // A generated NAND keeps the console's writes in <dir>/saved_writes.bin.
+        let journal = cfg
+            .nand
+            .as_ref()
+            .filter(|_| !cfg.fresh_nand)
+            .map(|dir| crate::soc::sdmmc::Journal::open(dir.join("saved_writes.bin"), &mut user));
         let boot0 = mk(&cfg.boot0, 4 << 20)?;
         let boot1 = mk(&cfg.boot1, 4 << 20)?;
-        m.bus.dev.sdmmc[3].attach(Card::new(CardKind::Emmc, vec![user, boot0, boot1]));
+        let mut card = Card::new(CardKind::Emmc, vec![user, boot0, boot1]);
+        card.journal = journal;
+        m.bus.dev.sdmmc[3].attach(card);
     } else {
         // A blank eMMC so drivers can still initialise the controller.
         m.bus.dev.sdmmc[3].attach(Card::new(
