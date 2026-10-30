@@ -288,9 +288,9 @@ impl Asm {
     }
 }
 
-/// Compile `prog`. Off unless SL_SHADER_JIT=1 for now.
+/// Compile `prog` (SL_SHADER_JIT=0: never, use the interpreter).
 pub fn compile(prog: &Program) -> Option<Code> {
-    if !std::env::var("SL_SHADER_JIT").is_ok_and(|v| v == "1") {
+    if std::env::var("SL_SHADER_JIT").is_ok_and(|v| v == "0") {
         return None;
     }
     let code = &prog.code;

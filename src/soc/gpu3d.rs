@@ -99,6 +99,16 @@ fn data_hash(data: &[u8]) -> u64 {
     h
 }
 
+/// The bytes of a slice of plain numbers (u32, f32, u64 and arrays of
+/// them), for hashing without copying. Little-endian hosts only, so the
+/// bytes are what `to_le_bytes` would give.
+fn as_bytes<T: Copy>(v: &[T]) -> &[u8] {
+    const { assert!(cfg!(target_endian = "little")) };
+    // SAFETY: plain-old-data elements without padding; the bytes live as
+    // long as `v`.
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
 /// Instructions of a program up to its end: words at multiples of 4 are
 /// scheduling control and skipped. Ends at an unconditional EXIT that no
 /// earlier branch jumps past.
@@ -841,7 +851,7 @@ impl Renderer {
             io.vout[0x7c / 4] = 1.0;
             io.stage = 0;
             let mut t = Thread::default();
-            shader::run(&mut t, &vs, &mut io);
+            shader::run_fast(&mut t, &vs, &mut io);
             outs.push(io.vout);
         }
 
@@ -876,7 +886,9 @@ impl Renderer {
                 if env.cbufs.len() <= slot {
                     env.cbufs.resize(slot + 1, Vec::new());
                 }
-                env.cbufs[slot] = io.cbuf_words(slot as u32).clone();
+                // Read (if not yet), then hand over: vertex shading is done.
+                io.cbuf_words(slot as u32);
+                env.cbufs[slot] = io.cb_cache.remove(&(4, slot as u32)).unwrap_or_default();
             }
         }
         for (i, name) in ps.insns() {
@@ -962,14 +974,14 @@ impl Renderer {
         self.stage_ns[1] += t_read.duration_since(t_setup).as_nanos() as u64;
         let memo_key = {
             if std::env::var_os("SL_MEMO_DEBUG").is_some() {
-                let cb: Vec<u64> = env.cbufs.iter().map(|w| data_hash(&w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())).collect();
+                let cb: Vec<u64> = env.cbufs.iter().map(|w| data_hash(as_bytes(w))).collect();
                 crate::info!(
                     "memo: draw {} rt {:#x} band {:#x}+{:#x} surf {:016x} regs {:016x} outs {:016x} ps {:016x} cb {:x?} tex {:x?}",
                     self.draws, rt.va, spans.first().map_or(0, |s| s.0), spans.iter().map(|s| s.1).sum::<usize>(),
                     spans_hash(),
-                    data_hash(&regs.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()),
-                    data_hash(&outs.iter().flatten().flat_map(|v| v.to_bits().to_le_bytes()).collect::<Vec<u8>>()),
-                    data_hash(&ps.code.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()),
+                    data_hash(as_bytes(regs)),
+                    data_hash(as_bytes(&outs)),
+                    data_hash(as_bytes(&ps.code)),
                     cb,
                     env.textures.iter().map(|(h, t)| (*h, t.as_ref().map_or(0, |t| t.hash))).collect::<Vec<_>>()
                 );
@@ -987,12 +999,12 @@ impl Renderer {
                 .chain(vp.iter().map(|v| v.to_bits()))
                 .chain(indices.iter().copied())
                 .collect();
-            mix(data_hash(&state.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()));
-            mix(data_hash(&outs.iter().flatten().flat_map(|v| v.to_bits().to_le_bytes()).collect::<Vec<u8>>()));
-            mix(data_hash(&ps.code.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()));
+            mix(data_hash(as_bytes(&state)));
+            mix(data_hash(as_bytes(&outs)));
+            mix(data_hash(as_bytes(&ps.code)));
             for (slot, words) in env.cbufs.iter().enumerate() {
                 mix(slot as u64);
-                mix(data_hash(&words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()));
+                mix(data_hash(as_bytes(words)));
             }
             for (handle, t) in &env.textures {
                 mix(*handle as u64);
