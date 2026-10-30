@@ -973,11 +973,12 @@ mod tests {
             let gpu: Vec<u32> = used.iter().map(|&r| dump[r as usize]).chain((0..7).map(|p| if used_p[p] { dump[256 + p] } else { t.p[p] as u32 })).collect();
             Some((used, cpu, gpu))
         };
-        let differs = |n: u32| state(n).is_some_and(|(_, c, g)| c != g);
+        // Differs: different state, or the GPU already finished.
+        let differs = |n: u32| state(n).is_none_or(|(_, c, g)| c != g);
         // Grow until they differ, then bisect.
         let mut hi = 2;
         while !differs(hi) {
-            if state(hi).is_none() || hi > 200_000 {
+            if hi > 200_000 {
                 return None;
             }
             hi *= 2;
@@ -987,9 +988,15 @@ mod tests {
             let mid = (lo + hi) / 2;
             if differs(mid) { hi = mid } else { lo = mid }
         }
-        let (used, cpu, gpu) = state(hi)?;
+        // What the interpreter runs up to there (its last trace lines
+        // in the log show the instructions just before).
         let mut t = Thread::default();
-        run_steps(&mut t, prog, &mut Inputs, hi as usize - 2);
+        t.trace = true;
+        run_steps(&mut t, prog, &mut Inputs, hi as usize);
+        crate::log::flush();
+        let Some((used, cpu, gpu)) = state(hi) else {
+            return Some((hi, "the GPU had finished".into()));
+        };
         let detail: Vec<String> = used
             .iter()
             .map(|r| format!("r{}", r))
