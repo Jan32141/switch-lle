@@ -12,6 +12,12 @@
 //! Control messages handled: buffer posts for ioctl responses and events,
 //! ioctl requests (acknowledged, then completed into a posted response
 //! buffer), flow ring create/delete.
+//!
+//! Events (WL_EVENT messages into posted event buffers): an Ethernet frame
+//! with Broadcom's event header and a big-endian wl_event_msg. A scan
+//! (the `escan` iovar) finds one open network, SSID "switch-lle" on
+//! channel 6, then reports the scan complete (layouts as in Linux's
+//! brcmfmac: brcmf_event, brcmf_escan_result_le, brcmf_bss_info_le).
 
 use super::Ctx;
 use std::collections::{HashMap, VecDeque};
@@ -27,6 +33,17 @@ const IOCTLRESP_BUF_POST: u8 = 0xb;
 const IOCTL_CMPLT: u8 = 0xc;
 const EVENT_BUF_POST: u8 = 0xd;
 const RXBUF_POST: u8 = 0x11;
+const WL_EVENT: u8 = 0xe;
+
+// Events and their status values.
+const WLC_E_ESCAN_RESULT: u32 = 69;
+const WLC_E_STATUS_SUCCESS: u32 = 0;
+const WLC_E_STATUS_PARTIAL: u32 = 8;
+
+/// The network a scan finds.
+pub const FAKE_SSID: &[u8] = b"switch-lle";
+const FAKE_BSSID: [u8; 6] = [0x02, 0x53, 0x4c, 0x4c, 0x45, 0x01];
+const FAKE_CHANNEL: u8 = 6;
 
 const CTRL_SUBMIT: u32 = 0;
 const RXPOST_SUBMIT: u32 = 1;
@@ -88,6 +105,10 @@ pub struct Firmware {
     ioctls: HashMap<u32, Vec<u8>>,
     /// Answer to the `ver` iovar.
     pub version: String,
+    /// Events to deliver once event buffers allow: (type, status, data).
+    pending_events: VecDeque<(u32, u32, Vec<u8>)>,
+    /// The chip's MAC address (for event frames).
+    mac: [u8; 6],
 }
 
 /// The chip's RAM as the firmware sees it (addresses are backplane ones).
@@ -139,6 +160,8 @@ impl Firmware {
             // Until the host sets the console's own address: Nintendo's OUI.
             vars: HashMap::from([("cur_etheraddr".to_string(), vec![0x98, 0xb6, 0xe9, 0x00, 0x00, 0x01])]),
             ioctls: HashMap::new(),
+            pending_events: VecDeque::new(),
+            mac: [0x98, 0xb6, 0xe9, 0x00, 0x00, 0x01],
             version: FW_VERSION.to_string(),
         }
     }
@@ -216,6 +239,7 @@ impl Firmware {
                 c[14..16].copy_from_slice(&trans_id.to_le_bytes());
                 c[16..20].copy_from_slice(&cmd.to_le_bytes());
                 self.post(tcm, ctx, CTRL_COMPLETE, &c);
+                self.deliver_events(tcm, ctx);
                 true
             }
             FLOW_RING_CREATE | FLOW_RING_DELETE => {
@@ -232,6 +256,96 @@ impl Firmware {
                 crate::warn!("BCM4356: unhandled message type {:#x}", ty);
                 false
             }
+        }
+    }
+
+    /// The results of an escan: one partial result with the fake network,
+    /// then completion. `params` is the host's escan parameters (version
+    /// u32, action u16, sync id u16, ...).
+    fn queue_escan(&mut self, params: &[u8]) {
+        let sync_id = params.get(6..8).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+        // brcmf_bss_info_le (128 bytes) and its information elements.
+        let mut ies = vec![0u8, FAKE_SSID.len() as u8];
+        ies.extend_from_slice(FAKE_SSID);
+        ies.extend_from_slice(&[1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24]); // rates
+        ies.extend_from_slice(&[3, 1, FAKE_CHANNEL]); // DS parameter set
+        let mut bss = vec![0u8; 128];
+        bss[0..4].copy_from_slice(&109u32.to_le_bytes()); // version
+        bss[4..8].copy_from_slice(&((128 + ies.len()) as u32).to_le_bytes());
+        bss[8..14].copy_from_slice(&FAKE_BSSID);
+        bss[14..16].copy_from_slice(&100u16.to_le_bytes()); // beacon period
+        bss[16..18].copy_from_slice(&0x0401u16.to_le_bytes()); // ESS, short slot
+        bss[18] = FAKE_SSID.len() as u8;
+        bss[19..19 + FAKE_SSID.len()].copy_from_slice(FAKE_SSID);
+        bss[52..56].copy_from_slice(&8u32.to_le_bytes());
+        bss[56..64].copy_from_slice(&[0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24]);
+        bss[72..74].copy_from_slice(&(0x1000 | FAKE_CHANNEL as u16).to_le_bytes()); // chanspec: 2.4 GHz, 20 MHz
+        bss[76] = 1; // DTIM period
+        bss[78..80].copy_from_slice(&(-45i16).to_le_bytes()); // RSSI
+        bss[80] = -92i8 as u8; // noise
+        bss[88] = FAKE_CHANNEL;
+        bss[116..118].copy_from_slice(&128u16.to_le_bytes()); // ie offset
+        bss[120..124].copy_from_slice(&(ies.len() as u32).to_le_bytes());
+        bss[124..126].copy_from_slice(&40i16.to_le_bytes()); // SNR
+        bss.extend_from_slice(&ies);
+        // brcmf_escan_result_le: buflen, version, sync id, bss count.
+        let mut result = Vec::new();
+        result.extend_from_slice(&((12 + bss.len()) as u32).to_le_bytes());
+        result.extend_from_slice(&109u32.to_le_bytes());
+        result.extend_from_slice(&sync_id.to_le_bytes());
+        result.extend_from_slice(&1u16.to_le_bytes());
+        result.extend_from_slice(&bss);
+        self.pending_events.push_back((WLC_E_ESCAN_RESULT, WLC_E_STATUS_PARTIAL, result));
+        let mut done = Vec::new();
+        done.extend_from_slice(&12u32.to_le_bytes());
+        done.extend_from_slice(&109u32.to_le_bytes());
+        done.extend_from_slice(&sync_id.to_le_bytes());
+        done.extend_from_slice(&0u16.to_le_bytes());
+        self.pending_events.push_back((WLC_E_ESCAN_RESULT, WLC_E_STATUS_SUCCESS, done));
+    }
+
+    /// Hand queued events to the host, one per posted event buffer.
+    fn deliver_events(&mut self, tcm: &mut Tcm, ctx: &mut Ctx) {
+        while !self.pending_events.is_empty() {
+            let Some((buf_id, addr, len)) = self.event_bufs.pop_front() else { return };
+            let (ty, status, data) = self.pending_events.pop_front().unwrap();
+            // Ethernet header (to us, from us, Broadcom's ethertype),
+            // bcmeth header, then wl_event_msg (big endian) and the data.
+            let mut f = Vec::new();
+            f.extend_from_slice(&self.mac);
+            f.extend_from_slice(&self.mac);
+            f.extend_from_slice(&0x886cu16.to_be_bytes());
+            let msg_len = 10 + 48 + data.len();
+            f.extend_from_slice(&0x8001u16.to_be_bytes()); // subtype
+            f.extend_from_slice(&(msg_len as u16).to_be_bytes());
+            f.push(0); // version
+            f.extend_from_slice(&[0x00, 0x10, 0x18]); // Broadcom OUI
+            f.extend_from_slice(&1u16.to_be_bytes()); // user subtype: event
+            f.extend_from_slice(&2u16.to_be_bytes()); // event message version
+            f.extend_from_slice(&0u16.to_be_bytes()); // flags
+            f.extend_from_slice(&ty.to_be_bytes());
+            f.extend_from_slice(&status.to_be_bytes());
+            f.extend_from_slice(&0u32.to_be_bytes()); // reason
+            f.extend_from_slice(&0u32.to_be_bytes()); // auth type
+            f.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            f.extend_from_slice(&FAKE_BSSID);
+            let mut ifname = [0u8; 16];
+            ifname[..4].copy_from_slice(b"wlan");
+            f.extend_from_slice(&ifname);
+            f.push(0); // ifidx
+            f.push(0); // bsscfgidx
+            f.extend_from_slice(&data);
+            if f.len() > len {
+                crate::warn!("BCM4356: event {} ({} bytes) does not fit a {}-byte buffer", ty, f.len(), len);
+                f.truncate(len);
+            }
+            ctx.dma_write(addr, &f);
+            let mut c = [0u8; 24];
+            c[0] = WL_EVENT;
+            c[4..8].copy_from_slice(&buf_id.to_le_bytes());
+            c[12..14].copy_from_slice(&(f.len() as u16).to_le_bytes());
+            self.post(tcm, ctx, CTRL_COMPLETE, &c);
+            crate::info!("BCM4356: event {} status {} ({} bytes)", ty, status, data.len());
         }
     }
 
@@ -262,6 +376,10 @@ impl Firmware {
         let mut out = vec![0u8; input.len().max(4)];
         match (cmd, name.as_str()) {
             (WLC_SET_VAR, _) => {
+                if name == "escan" {
+                    let params = input.get(end + 1..).unwrap_or(&[]).to_vec();
+                    self.queue_escan(&params);
+                }
                 if name == "event_msgs" {
                     let mask = input.get(end + 1..).unwrap_or(&[]);
                     let on: Vec<usize> = (0..mask.len() * 8).filter(|&e| mask[e / 8] >> (e % 8) & 1 != 0).collect();
@@ -307,6 +425,28 @@ impl Firmware {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escan_finds_the_fake_network_then_completes() {
+        let mut fw = Firmware::new(Layout { ringmem: 0, h2d_w: 0, h2d_r: 0, d2h_w: 0, d2h_r: 0 });
+        // escan iovar: name, then version 1, action 1 (start), sync id 0x1234.
+        let mut input = b"escan\0".to_vec();
+        input.extend_from_slice(&1u32.to_le_bytes());
+        input.extend_from_slice(&1u16.to_le_bytes());
+        input.extend_from_slice(&0x1234u16.to_le_bytes());
+        fw.ioctl(WLC_SET_VAR, &input);
+        let events: Vec<_> = fw.pending_events.iter().cloned().collect();
+        assert_eq!(events.len(), 2);
+        let (ty, status, data) = &events[0];
+        assert_eq!((*ty, *status), (WLC_E_ESCAN_RESULT, WLC_E_STATUS_PARTIAL));
+        assert_eq!(u16::from_le_bytes([data[8], data[9]]), 0x1234); // sync id
+        assert_eq!(u16::from_le_bytes([data[10], data[11]]), 1); // one BSS
+        let bss = &data[12..];
+        assert_eq!(bss[18] as usize, FAKE_SSID.len());
+        assert_eq!(&bss[19..19 + FAKE_SSID.len()], FAKE_SSID);
+        assert_eq!(u32::from_le_bytes(bss[4..8].try_into().unwrap()) as usize, bss.len());
+        assert_eq!((events[1].0, events[1].1), (WLC_E_ESCAN_RESULT, WLC_E_STATUS_SUCCESS));
+    }
 
     #[test]
     fn version_comes_from_the_image_trailer() {
