@@ -510,7 +510,7 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
             let g = gpu_stats(&m);
             let pct = |a: u64, b: u64| (a - b) as f64 / 1e9 / dt * 100.0;
             eprintln!(
-                "[gpu  ] {} draws ({} reused), {:.1}M pixels, {:.0}% of host time drawing (setup {:.0}, target read {:.0}, memo key {:.0}, reuse {:.0}, shading {:.0}), {} GPU TLB invalidates",
+                "[gpu  ] {} draws ({} reused), {:.1}M pixels, {:.0}% of host time drawing (setup {:.0}, target read {:.0}, memo key {:.0}, reuse {:.0}, shading {:.0}), {} GPU TLB invalidates, {:.0}% waiting for the GPU thread",
                 g.0 - last_gpu.0,
                 g.3 - last_gpu.3,
                 (g.1 - last_gpu.1) as f64 / 1e6,
@@ -520,7 +520,8 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                 pct(g.4[2], last_gpu.4[2]),
                 pct(g.4[3], last_gpu.4[3]),
                 pct(g.4[4], last_gpu.4[4]),
-                switch_lle::soc::gpu::GMMU_INVALIDATES.load(std::sync::atomic::Ordering::Relaxed)
+                switch_lle::soc::gpu::GMMU_INVALIDATES.load(std::sync::atomic::Ordering::Relaxed),
+                switch_lle::soc::gpu::WAIT_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9 / dt * 100.0
             );
             last_gpu = g;
             // Buffered [info] lines would otherwise lag behind this line.

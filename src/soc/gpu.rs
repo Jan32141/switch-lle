@@ -472,6 +472,16 @@ struct Worker {
     seen_done: u64,
 }
 
+/// Host time the CPU thread spent waiting for the worker (ns).
+pub static WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct Defer<F: FnMut()>(F);
+impl<F: FnMut()> Drop for Defer<F> {
+    fn drop(&mut self) {
+        (self.0)()
+    }
+}
+
 #[derive(Default)]
 struct WorkerShared {
     /// Kicks submitted and not yet done.
@@ -525,6 +535,10 @@ impl Worker {
     }
 
     fn wait_idle(&self) {
+        let t = std::time::Instant::now();
+        let _time = Defer(|| {
+            WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        });
         let mut p = self.shared.pending.lock().unwrap();
         while *p != 0 {
             p = self.shared.idle.wait(p).unwrap();
