@@ -186,10 +186,14 @@ fn bop(op: u64, a: &str, b: &str) -> String {
     }
 }
 
-/// Branch target of the instruction at `here`.
+/// Branch target of the instruction at `here`: the instruction run next.
+/// A target on a scheduling word (index % 4 == 0, where branches usually
+/// point: the start of a bundle) runs the instruction after it, as `run`
+/// does.
 fn target(here: usize, i: u64) -> usize {
     let off = ((bits(i, 20, 24) as u32) << 8) as i32 >> 8;
-    ((here as i64 + 1) * 8 + off as i64) as usize / 8
+    let t = ((here as i64 + 1) * 8 + off as i64) as usize / 8;
+    if t % 4 == 0 { t + 1 } else { t }
 }
 
 /// Translate `prog`; None if it uses something not translated.
@@ -236,8 +240,8 @@ fn translate_with(prog: &Program, stop: Option<u32>) -> Option<Translation> {
         }
         let i = code[here];
         let op = prog.kinds[here];
-        if let Some(n) = stop {
-            let _ = writeln!(g.out, "nexec++; if (nexec == {}) DUMP;", n);
+        if stop.is_some() {
+            g.out.push_str("nexec++; if (nexec == stop_at) DUMP;\n");
         }
         if op == Op::Other {
             continue; // the interpreter skips these too
@@ -270,7 +274,7 @@ fn translate_with(prog: &Program, stop: Option<u32>) -> Option<Translation> {
         let _ = writeln!(s, "layout(binding = {n}) uniform sampler2D t{n};");
     }
     if stop.is_some() {
-        s.push_str("layout(std430, binding = 31) buffer DBG { uint v[]; } dbg;\n");
+        s.push_str("layout(std430, binding = 31) buffer DBG { uint v[]; } dbg;\nuniform int stop_at;\n");
     }
     s.push_str("uint cb(uint s, uint o) {\n  uint w = o >> 2;\n  switch (s) {\n");
     for &slot in &cbufs {
@@ -297,6 +301,7 @@ fn translate_with(prog: &Program, stop: Option<u32>) -> Option<Translation> {
         }
         dump.push_str("dbg.v[300] = 1u; FINISH; }");
         let _ = writeln!(s, "#define DUMP {}\nint nexec = 0;", dump);
+        let _ = stop;
     }
     if looped {
         s.push_str("int pc = 1;\nint ssy[16];\nint ssyn = 0;\nint pbk[16];\nint pbkn = 0;\n");
@@ -843,7 +848,7 @@ mod tests {
 
     /// Run on the GPU; with `dbg`, also return storage buffer 31 (the
     /// register dump of `translate_with`).
-    fn gpu_run(h: &HostGl, tr: &Translation, dbg: Option<()>) -> Result<([f32; 4], Vec<u32>), String> {
+    fn gpu_run(h: &HostGl, tr: &Translation, dbg: Option<i32>) -> Result<([f32; 4], Vec<u32>), String> {
         let gl = &h.gl;
         let mut vs = String::from("#version 430 core\nlayout(location = 0) in vec2 p;\n");
         for a in &tr.attrs {
@@ -855,7 +860,19 @@ mod tests {
             vs += &format!("  a{} = uintBitsToFloat({}u);\n", a, v.to_bits());
         }
         vs += "}\n";
-        let prog = h.program(&vs, &tr.source)?;
+        // Compiled once per source (the bisection reruns the same one).
+        thread_local! {
+            static PROGRAMS: std::cell::RefCell<std::collections::HashMap<String, GLuint>> = Default::default();
+        }
+        let key = format!("{}\n{}", vs, tr.source);
+        let prog = match PROGRAMS.with(|p| p.borrow().get(&key).copied()) {
+            Some(p) => p,
+            None => {
+                let p = h.program(&vs, &tr.source)?;
+                PROGRAMS.with(|m| m.borrow_mut().insert(key, p));
+                p
+            }
+        };
         unsafe {
             let (mut tex, mut fbo, mut vao, mut vbo) = (0, 0, 0, 0);
             (gl.gen_textures)(1, &mut tex);
@@ -906,6 +923,10 @@ mod tests {
             (gl.use_program)(prog);
             let name = CString::new("origin").unwrap();
             (gl.uniform_2f)((gl.get_uniform_location)(prog, name.as_ptr()), ORIGIN.0, ORIGIN.1);
+            if let Some(n) = dbg {
+                let name = CString::new("stop_at").unwrap();
+                (gl.uniform_1i)((gl.get_uniform_location)(prog, name.as_ptr()), n);
+            }
             (gl.clear_color)(-7.0, -7.0, -7.0, -7.0);
             (gl.clear)(GL_COLOR_BUFFER_BIT);
             (gl.draw_arrays)(GL_TRIANGLES, 0, 3);
@@ -918,7 +939,6 @@ mod tests {
                 (gl.delete_buffers)(1, &dbg_buf);
             }
             let err = (gl.get_error)();
-            (gl.delete_program)(prog);
             (gl.delete_textures)(1, &tex);
             (gl.delete_textures)(texs.len() as i32, texs.as_ptr());
             (gl.delete_buffers)(bufs.len() as i32, bufs.as_ptr());
@@ -934,9 +954,9 @@ mod tests {
     /// The first instruction count at which the GPU's registers or
     /// predicates part from the interpreter's, with both states.
     fn first_difference(h: &HostGl, prog: &Program) -> Option<(u32, String)> {
+        let tr = translate_with(prog, Some(0))?;
         let state = |n: u32| -> Option<(Vec<u32>, Vec<u32>, Vec<u32>)> {
-            let tr = translate_with(prog, Some(n))?;
-            let (_, dump) = gpu_run(h, &tr, Some(())).ok()?;
+            let (_, dump) = gpu_run(h, &tr, Some(n as i32)).ok()?;
             if dump[300] == 0 {
                 return None; // finished before instruction n
             }
