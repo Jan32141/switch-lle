@@ -997,6 +997,13 @@ impl Translator<'_> {
 
     /// Native translation if supported.
     fn native(&mut self, i: u32, pc: u64, idx: u32) -> Option<Flow> {
+        // LDAR / STLR (and the byte / halfword forms): ordinary loads and
+        // stores here, where cores run one at a time; translated as LDR /
+        // STR [Xn] of the same size.
+        if i & 0x3fa0_fc00 == 0x089f_fc00 {
+            let ldr = (i & 0xc000_0000) | 0x3900_0000 | (i & 0x0040_0000) | (i & 0x3ff);
+            return self.ldst(ldr, pc, idx);
+        }
         if i & 0x0a00_0000 == 0x0800_0000 {
             return self.ldst(i, pc, idx);
         }
@@ -1009,6 +1016,11 @@ impl Translator<'_> {
             return Some(Flow::Continue);
         }
         if i & 0xffff_f0df == 0xd503_309f {
+            return Some(Flow::Continue);
+        }
+        // DC / IC by VA (SYS #3, C7): caches are not modelled, as in the
+        // interpreter. Not DC ZVA (C4, writes memory) or AT (C8, C9).
+        if i & 0xffff_f000 == 0xd50b_7000 && !matches!(bits(i, 11, 8), 4 | 8 | 9) {
             return Some(Flow::Continue);
         }
         // MRS TPIDR_EL0 / TPIDRRO_EL0, MSR TPIDR_EL0
@@ -1083,6 +1095,144 @@ impl Translator<'_> {
                 self.e.alu_rr64(Alu::Add, RAX, RDX);
                 self.st(rd, RAX, false, true);
             }
+            return Some(Flow::Continue);
+        }
+        // MADD / MSUB (MUL / MNEG with XZR)
+        if i & 0x7fe0_0000 == 0x1b00_0000 {
+            let (rm, ra, rn, rd) = (bits(i, 20, 16), bits(i, 14, 10), bits(i, 9, 5), bits(i, 4, 0));
+            self.ld(RAX, rn, false);
+            self.ld(RCX, rm, false);
+            if sf {
+                self.e.imul_rr64(RAX, RCX);
+            } else {
+                self.e.imul_rr(RAX, RCX);
+            }
+            self.ld(RDX, ra, false);
+            if bit(i, 15) {
+                self.e.alu_rr_w(Alu::Sub, RDX, RAX, sf);
+                self.st(rd, RDX, false, sf);
+            } else {
+                self.e.alu_rr_w(Alu::Add, RAX, RDX, sf);
+                self.st(rd, RAX, false, sf);
+            }
+            return Some(Flow::Continue);
+        }
+        // UDIV / SDIV: x / 0 = 0, and MIN / -1 = MIN (x86 would trap on both)
+        if i & 0x7fe0_f800 == 0x1ac0_0800 {
+            let (rm, rn, rd) = (bits(i, 20, 16), bits(i, 9, 5), bits(i, 4, 0));
+            let signed = bit(i, 10);
+            self.ld(RAX, rn, false);
+            self.ld(RCX, rm, false);
+            let e = &mut self.e;
+            if sf {
+                e.test_rr64(RCX, RCX);
+            } else {
+                e.test_rr(RCX, RCX);
+            }
+            let nonzero = e.jcc_fwd(cc::NE);
+            e.alu_rr(Alu::Xor, RAX, RAX);
+            let zero_done = e.jmp_fwd();
+            e.bind(nonzero);
+            let mut minus_one_done = None;
+            if signed {
+                if sf {
+                    e.alu_ri64(Alu::Cmp, RCX, -1);
+                } else {
+                    e.alu_ri(Alu::Cmp, RCX, u32::MAX);
+                }
+                let divide = e.jcc_fwd(cc::NE);
+                e.neg(RAX, sf);
+                minus_one_done = Some(e.jmp_fwd());
+                e.bind(divide);
+                // cqo / cdq; idiv rcx / ecx
+                e.code.extend_from_slice(if sf { &[0x48, 0x99, 0x48, 0xf7, 0xf9] } else { &[0x99, 0xf7, 0xf9] });
+            } else {
+                e.alu_rr(Alu::Xor, RDX, RDX);
+                // div rcx / ecx
+                e.code.extend_from_slice(if sf { &[0x48, 0xf7, 0xf1] } else { &[0xf7, 0xf1] });
+            }
+            e.bind(zero_done);
+            if let Some(l) = minus_one_done {
+                e.bind(l);
+            }
+            self.st(rd, RAX, false, sf);
+            return Some(Flow::Continue);
+        }
+        // ADD / SUB (extended register)
+        if i & 0x1fe0_0000 == 0x0b20_0000 {
+            let (rm, option, imm3, rn, rd) = (bits(i, 20, 16), bits(i, 15, 13), bits(i, 12, 10), bits(i, 9, 5), bits(i, 4, 0));
+            if imm3 > 4 {
+                return None;
+            }
+            let (sub, s) = (bit(i, 30), bit(i, 29));
+            self.ld(RAX, rn, true);
+            self.ld(RCX, rm, false);
+            let e = &mut self.e;
+            match option {
+                0 => e.movzx_r8(RCX, RCX),
+                1 => e.alu_ri(Alu::And, RCX, 0xffff),
+                2 => e.mov_rr(RCX, RCX),
+                4 | 5 => {
+                    let k = if option == 4 { 56 } else { 48 };
+                    e.shift_ri64(Shift::Shl, RCX, k);
+                    e.shift_ri64(Shift::Sar, RCX, k);
+                }
+                6 => e.movsxd_rr(RCX, RCX),
+                _ => {}
+            }
+            if imm3 != 0 {
+                e.shift_ri64(Shift::Shl, RCX, imm3 as u8);
+            }
+            e.alu_rr_w(if sub { Alu::Sub } else { Alu::Add }, RAX, RCX, sf);
+            if s {
+                self.arith_flags(sub);
+            }
+            self.st(rd, RAX, !s, sf);
+            return Some(Flow::Continue);
+        }
+        // ADC / ADCS / SBC / SBCS
+        if i & 0x1fe0_fc00 == 0x1a00_0000 {
+            let (rm, rn, rd) = (bits(i, 20, 16), bits(i, 9, 5), bits(i, 4, 0));
+            let (sub, s) = (bit(i, 30), bit(i, 29));
+            self.ld(RAX, rn, false);
+            self.ld(RCX, rm, false);
+            let e = &mut self.e;
+            // x86 CF = carry in (ADC), or borrow = !C (SBC).
+            e.load8(RDX, RBX, OFF_C);
+            if sub {
+                e.alu_ri(Alu::Xor, RDX, 1);
+            }
+            e.bt_ri(RDX, 0);
+            e.alu_rr_w(if sub { Alu::Sbb } else { Alu::Adc }, RAX, RCX, sf);
+            if s {
+                self.arith_flags(sub);
+            }
+            self.st(rd, RAX, false, sf);
+            return Some(Flow::Continue);
+        }
+        // CCMP / CCMN (register and immediate)
+        if i & 0x1fe0_0410 == 0x1a40_0000 && bit(i, 29) {
+            let (rm, cond, rn, nzcv) = (bits(i, 20, 16), bits(i, 15, 12), bits(i, 9, 5), bits(i, 3, 0));
+            let sub = bit(i, 30);
+            self.cond(cond);
+            self.e.test_rr(RAX, RAX);
+            let holds = self.e.jcc_fwd(cc::NE);
+            // Condition false: NZCV from the immediate.
+            for (k, off) in [(3, OFF_N), (2, OFF_Z), (1, OFF_C), (0, OFF_V)] {
+                self.e.mov_ri(R8, (nzcv >> k) & 1);
+                self.e.store8(RBX, off, R8);
+            }
+            let done = self.e.jmp_fwd();
+            self.e.bind(holds);
+            self.ld(RAX, rn, false);
+            if bit(i, 11) {
+                self.e.mov_ri(RCX, rm);
+            } else {
+                self.ld(RCX, rm, false);
+            }
+            self.e.alu_rr_w(if sub { Alu::Sub } else { Alu::Add }, RAX, RCX, sf);
+            self.arith_flags(sub);
+            self.e.bind(done);
             return Some(Flow::Continue);
         }
         // UMULH / SMULH

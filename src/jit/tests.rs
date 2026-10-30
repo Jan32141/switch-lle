@@ -286,7 +286,7 @@ fn random_a64(rng: &mut Rng, remaining: u32, mem: bool) -> u32 {
         if mem && rng.below(3) == 0 {
             return random_a64_mem(rng);
         }
-        let i = match rng.below(14) {
+        let i = match rng.below(17) {
             0 => sf | rng.below(8) << 29 & 0x6000_0000 | 0x1100_0000 | rng.below(2) << 22 | rng.below(0x1000) << 10
                 | r(rng) << 5 | r(rng),
             1 => {
@@ -321,7 +321,15 @@ fn random_a64(rng: &mut Rng, remaining: u32, mem: bool) -> u32 {
             }
             8 => sf | rng.below(2) << 30 | 0x1a80_0000 | r(rng) << 16 | rng.below(16) << 12 | rng.below(2) << 10
                 | r(rng) << 5 | r(rng),
-            // interpreted: MADD/MSUB, ADC/SBC
+            // UDIV / SDIV
+            14 => sf | 0x1ac0_0800 | r(rng) << 16 | rng.below(2) << 10 | r(rng) << 5 | r(rng),
+            // ADD / SUB (extended register)
+            15 => sf | rng.below(4) << 29 | 0x0b20_0000 | r(rng) << 16 | rng.below(8) << 13 | rng.below(5) << 10
+                | r(rng) << 5 | r(rng),
+            // CCMP / CCMN (register / immediate)
+            16 => sf | rng.below(2) << 30 | 0x3a40_0000 | r(rng) << 16 | rng.below(16) << 12 | rng.below(2) << 11
+                | r(rng) << 5 | rng.below(16),
+            // MADD/MSUB, ADC/SBC
             9 => sf | 0x1b00_0000 | r(rng) << 16 | rng.below(2) << 15 | r(rng) << 10 | r(rng) << 5 | r(rng),
             10 => sf | rng.below(4) << 29 | 0x1a00_0000 | r(rng) << 16 | r(rng) << 5 | r(rng),
             // forward branches that stay inside the sequence
