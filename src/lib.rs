@@ -11,6 +11,7 @@ pub mod bus;
 pub mod cpu;
 pub mod crypto;
 pub mod fat;
+pub mod hostgl;
 pub mod jit;
 pub mod loader;
 pub mod machine;
