@@ -45,7 +45,7 @@ fn must_exit(cpu: &Arm7, bus: &Bus) -> u32 {
         || s.bpmp_in_reset
         || (s.bpmp_irq && cpu.cpsr & FLAG_I == 0)
         || (s.bpmp_fiq && cpu.cpsr & FLAG_F == 0)
-        || !bus.mem.code_pages.dirty.is_empty()) as u32
+        || bus.mem.code_pages.has_dirty()) as u32
 }
 
 pub const LD_WORD: u32 = 0;

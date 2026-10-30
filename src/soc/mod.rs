@@ -124,8 +124,40 @@ pub struct PhysMem {
     /// clears the page's bit, telling the renderer to check it again.
     pub gpu_pages: crate::jit::code_pages::CodePages,
     /// GPU MMU translations: (instance block, VA page) -> physical page.
-    /// Cleared when the GPU's TLB is invalidated or the SMMU changes.
-    pub gmmu_cache: FxMap<(u64, u64), u64>,
+    /// Invalidated when the GPU's TLB is invalidated or the SMMU changes.
+    pub gmmu_cache: GmmuCache,
+}
+
+thread_local! {
+    /// Set on the GPU worker thread (`gpu::Worker`).
+    pub static ON_GPU_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// GPU MMU translation cache: one table for the CPU thread and one for the
+/// GPU worker, so each only touches its own. Invalidating bumps a
+/// generation both check before use.
+#[derive(Default)]
+pub struct GmmuCache {
+    gen: std::sync::atomic::AtomicU64,
+    tables: [(u64, FxMap<(u64, u64), u64>); 2],
+}
+
+impl GmmuCache {
+    pub fn invalidate(&self) {
+        self.gen.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// This thread's table (emptied if invalidated since last use).
+    pub fn table(&mut self) -> &mut FxMap<(u64, u64), u64> {
+        let i = ON_GPU_WORKER.with(|w| w.get()) as usize;
+        let gen = self.gen.load(std::sync::atomic::Ordering::Acquire);
+        let t = &mut self.tables[i];
+        if t.0 != gen {
+            t.1.clear();
+            t.0 = gen;
+        }
+        &mut t.1
+    }
 }
 
 impl PhysMem {

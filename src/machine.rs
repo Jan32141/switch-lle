@@ -177,6 +177,9 @@ impl Machine {
                 self.bus.dev.update_sdmmc_irq(i);
             }
         }
+        if self.bus.dev.gpu.finished_work() {
+            self.bus.dev.update_syncpts();
+        }
         let now = self.bus.clock.us();
         if now >= self.next_vblank_us {
             self.next_vblank_us = now + VBLANK_PERIOD_US;
@@ -371,6 +374,12 @@ impl Machine {
                 let adsp_runnable = self.adsp_running && !self.adsp.halted && (!self.adsp.waiting || self.adsp.irq_line);
                 let any_runnable = !self.bpmp.halted || self.cores.iter().any(Self::core_runnable) || adsp_runnable;
                 if any_runnable {
+                    continue;
+                }
+                // Everything waits, likely on the GPU: let it finish before
+                // time jumps ahead (drawing takes no emulated time).
+                if self.bus.dev.gpu.busy() {
+                    self.bus.dev.gpu.wait_idle();
                     continue;
                 }
                 if !self.fast_forward() {

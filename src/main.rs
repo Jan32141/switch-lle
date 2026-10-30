@@ -493,7 +493,8 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
     let t0 = std::time::Instant::now();
     let mut last = (std::time::Instant::now(), m.total_instructions(), m.adsp.instructions);
     let gpu_stats = |m: &switch_lle::machine::Machine| {
-        let r = &m.bus.dev.gpu.renderer;
+        let b = m.bus.dev.gpu.back();
+        let r = &b.renderer;
         (r.draws, r.pixels, r.draw_ns, r.memo_hits, r.stage_ns)
     };
     let mut last_gpu = gpu_stats(&m);

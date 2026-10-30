@@ -112,7 +112,7 @@ struct PageGens(HashMap<u64, u32>);
 impl PageGens {
     /// Count the watched pages written since the last call.
     fn absorb(&mut self, ctx: &mut Ctx) {
-        for p in ctx.mem.gpu_pages.dirty.drain(..) {
+        for p in ctx.mem.gpu_pages.take_dirty() {
             *self.0.entry(p as u64).or_default() += 1;
         }
     }

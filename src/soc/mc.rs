@@ -120,7 +120,7 @@ impl Mmio for Mc {
         // pointers, client ASIDs, config) invalidates translation caches.
         if off < 0x40 || (0x200..0xb00).contains(&off) {
             self.smmu_gen = self.smmu_gen.wrapping_add(1);
-            ctx.mem.gmmu_cache.clear();
+            ctx.mem.gmmu_cache.invalidate();
         }
         match off {
             MC_SMMU_TLB_FLUSH | MC_SMMU_PTC_FLUSH => {}

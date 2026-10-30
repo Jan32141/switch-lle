@@ -147,7 +147,7 @@ extern "C" fn h_interp(ctx: *mut A64Ctx, instr: u32, pc: u64) -> u32 {
     if hist_enabled() {
         *HIST.lock().unwrap().get_or_insert_with(Default::default).entry(instr & 0xffe0_fc00).or_default() += 1;
     }
-    let marks = |b: &Bus| b.mem.code_pages.marks + b.mem.code_pages_a64.marks + b.mem.gpu_pages.marks;
+    let marks = |b: &Bus| b.mem.code_pages.marks() + b.mem.code_pages_a64.marks() + b.mem.gpu_pages.marks();
     let before = marks(bus);
     let r = core.jit_exec(bus, instr, pc) as u32;
     // The instruction may have newly watched pages (an MMIO write that

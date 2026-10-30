@@ -46,17 +46,33 @@ pub const CHUNK_SHIFT: u32 = 16;
 pub const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
 
 /// Lazily allocated RAM for DRAM: a 4 GiB console only costs host memory for
-/// the 64 KiB chunks that are actually touched.
+/// the 64 KiB chunks that are actually touched. Chunks are allocated with a
+/// compare-and-swap, so a second thread (the GPU worker) may touch memory
+/// while the CPU thread does.
 pub struct SparseRam {
     size: u64,
-    chunks: Vec<Option<Box<[u8; CHUNK_SIZE]>>>,
+    chunks: Vec<AtomicPtr<u8>>,
+}
+
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+impl Drop for SparseRam {
+    fn drop(&mut self) {
+        for c in &self.chunks {
+            let p = c.load(Ordering::Relaxed);
+            if !p.is_null() {
+                // SAFETY: allocated in `chunk_ptr` as a Box<[u8; CHUNK_SIZE]>.
+                drop(unsafe { Box::from_raw(p as *mut [u8; CHUNK_SIZE]) });
+            }
+        }
+    }
 }
 
 impl SparseRam {
     pub fn new(size: u64) -> SparseRam {
         let n = size.div_ceil(CHUNK_SIZE as u64) as usize;
         let mut chunks = Vec::with_capacity(n);
-        chunks.resize_with(n, || None);
+        chunks.resize_with(n, || AtomicPtr::new(std::ptr::null_mut()));
         SparseRam { size, chunks }
     }
 
@@ -67,7 +83,7 @@ impl SparseRam {
     /// Table of chunk pointers (null = not allocated yet), for generated
     /// code. The table itself never moves.
     pub fn chunk_table(&self) -> *const *const u8 {
-        // Option<Box<T>> has the layout of a nullable pointer.
+        // AtomicPtr<u8> has the layout of *mut u8.
         self.chunks.as_ptr() as *const *const u8
     }
 
@@ -78,14 +94,42 @@ impl SparseRam {
         let idx = (off >> CHUNK_SHIFT) as usize;
         let co = (off as usize) & (CHUNK_SIZE - 1);
         // SAFETY: co < CHUNK_SIZE.
-        unsafe { self.chunk_mut(idx).as_mut_ptr().add(co) }
+        unsafe { self.chunk_ptr(idx).add(co) }
+    }
+
+    /// The chunk's memory, allocating it on first use.
+    #[inline]
+    fn chunk_ptr(&self, idx: usize) -> *mut u8 {
+        let p = self.chunks[idx].load(Ordering::Acquire);
+        if !p.is_null() {
+            return p;
+        }
+        // Box::new([0; N]) would build the array on the stack first.
+        let fresh: Box<[u8; CHUNK_SIZE]> = vec![0u8; CHUNK_SIZE].into_boxed_slice().try_into().unwrap();
+        let fresh = Box::into_raw(fresh) as *mut u8;
+        match self.chunks[idx].compare_exchange(std::ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => fresh,
+            Err(other) => {
+                // Another thread allocated it first.
+                // SAFETY: `fresh` was never shared.
+                drop(unsafe { Box::from_raw(fresh as *mut [u8; CHUNK_SIZE]) });
+                other
+            }
+        }
     }
 
     fn chunk_mut(&mut self, idx: usize) -> &mut [u8; CHUNK_SIZE] {
-        self.chunks[idx].get_or_insert_with(|| {
-            // Box::new([0; N]) would build the array on the stack first.
-            vec![0u8; CHUNK_SIZE].into_boxed_slice().try_into().unwrap()
-        })
+        // SAFETY: the chunk is allocated and CHUNK_SIZE bytes long.
+        unsafe { &mut *(self.chunk_ptr(idx) as *mut [u8; CHUNK_SIZE]) }
+    }
+
+    /// The chunk's memory, if allocated.
+    #[inline]
+    fn chunk(&self, idx: usize) -> Option<&[u8; CHUNK_SIZE]> {
+        let p = self.chunks[idx].load(Ordering::Acquire);
+        // SAFETY: a non-null chunk is CHUNK_SIZE bytes and never freed while
+        // `self` lives.
+        (!p.is_null()).then(|| unsafe { &*(p as *const [u8; CHUNK_SIZE]) })
     }
 
     #[inline]
@@ -93,7 +137,7 @@ impl SparseRam {
         let idx = (off >> CHUNK_SHIFT) as usize;
         let co = (off as usize) & (CHUNK_SIZE - 1);
         if co + size <= CHUNK_SIZE {
-            match &self.chunks[idx] {
+            match self.chunk(idx) {
                 Some(c) => load(&c[..], co, size),
                 None => 0,
             }
@@ -121,7 +165,7 @@ impl SparseRam {
             let idx = (off >> CHUNK_SHIFT) as usize;
             let co = (off as usize) & (CHUNK_SIZE - 1);
             let n = (CHUNK_SIZE - co).min(out.len() - done);
-            match &self.chunks[idx] {
+            match self.chunk(idx) {
                 Some(c) => out[done..done + n].copy_from_slice(&c[co..co + n]),
                 None => out[done..done + n].fill(0),
             }

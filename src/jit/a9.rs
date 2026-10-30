@@ -50,7 +50,7 @@ extern "C" fn h_store(ctx: *mut A9Ctx, addr: u32, size: u32, val: u32, pc: u32) 
     // SAFETY: the dispatcher passes valid, exclusively owned pointers.
     let (cpu, bus) = unsafe { (&mut *(*ctx).cpu, &mut *(*ctx).bus) };
     let ok = cpu.jit_store(&mut AdspMem(bus), addr, size, val, pc, 2);
-    (!ok || !bus.mem.code_pages_a9.dirty.is_empty()) as u32
+    (!ok || bus.mem.code_pages_a9.has_dirty()) as u32
 }
 
 const OFF_CTX_HCACHE: i32 = std::mem::offset_of!(A9Ctx, hcache) as i32;

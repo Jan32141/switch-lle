@@ -878,7 +878,7 @@ impl Core {
             || self.stopped
             || self.sev_request
             || !self.tlbi_request.is_empty()
-            || !bus.mem.code_pages_a64.dirty.is_empty()
+            || bus.mem.code_pages_a64.has_dirty()
     }
 
     fn execute(&mut self, bus: &mut Bus, i: u32) -> Exec {

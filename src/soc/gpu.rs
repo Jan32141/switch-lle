@@ -14,8 +14,9 @@
 //! the access goes to that memory.
 
 use super::stub::PollBreaker;
-use super::{Ctx, Mmio, RegFile};
+use super::{Clock, Ctx, Mmio, RegFile};
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 /// NV_PMC_BOOT_0: architecture [28:20] (0x12b = GM20B), revision [7:0] (A1).
 pub const NV_PMC_BOOT_0: u32 = 0x0000;
@@ -157,16 +158,17 @@ pub fn gmmu_translate(ctx: &mut Ctx, inst_block: u64, va: u64) -> Option<u64> {
     let cache = *CACHE.get_or_init(|| !std::env::var("SL_GMMU_CACHE").is_ok_and(|v| v == "0"));
     let key = (inst_block, va >> 12);
     if cache {
-        if let Some(&page) = ctx.mem.gmmu_cache.get(&key) {
+        if let Some(&page) = ctx.mem.gmmu_cache.table().get(&key) {
             return Some(page | (va & 0xfff));
         }
     }
     let pa = gmmu_walk(ctx, inst_block, va)?;
     if cache {
-        if ctx.mem.gmmu_cache.len() >= 1 << 16 {
-            ctx.mem.gmmu_cache.clear();
+        let t = ctx.mem.gmmu_cache.table();
+        if t.len() >= 1 << 16 {
+            t.clear();
         }
-        ctx.mem.gmmu_cache.insert(key, pa & !0xfff);
+        t.insert(key, pa & !0xfff);
     }
     Some(pa)
 }
@@ -254,7 +256,7 @@ pub fn gpu_read(ctx: &mut Ctx, inst: u64, va: u64, out: &mut [u8]) {
     }
 }
 
-impl Gpu {
+impl GpuBack {
     fn run_actions(&mut self, inst: u64, ctx: &mut Ctx) {
         for a in std::mem::take(&mut self.engines.actions) {
             match a {
@@ -401,15 +403,133 @@ pub struct Gpu {
     fecs_methods: HashSet<u32>,
     /// Syncpoint increments for host1x (drained by the bus).
     pub syncpt_incrs: Vec<u32>,
+    /// The command processor and renderer.
+    back: Arc<Mutex<GpuBack>>,
+    /// The thread running `back` (SL_GPU_THREAD=1), started on the first
+    /// kick.
+    worker: Option<Worker>,
+    /// The last screen `draw_target_rgb` returned, shown again while the
+    /// worker is busy.
+    last_screen: Option<(u32, u32, Vec<u8>)>,
+}
+
+/// The GPU's command processing: pushbuffers, engines and the renderer.
+/// With SL_GPU_THREAD=1 it runs on its own thread while the CPUs go on.
+pub struct GpuBack {
+    /// Syncpoint increments for host1x (moved to `Gpu::syncpt_incrs`).
+    syncpt_incrs: Vec<u32>,
     /// Per channel: the last method arguments (method -> value).
     chan_state: std::collections::HashMap<(u32, u32), u32>,
     /// Engine methods seen so far (logged once each).
     methods_seen: HashSet<(u32, u32, u32)>,
+    /// Unmapped BAR1 pages warned about.
+    bar1_seen: HashSet<u32>,
     /// Engines bound to the channels' subchannels (Maxwell 3D, ...).
     pub engines: super::maxwell3d::Engines,
     pub renderer: super::gpu3d::Renderer,
     /// When the overlay layer was last drawn (emulated µs).
     overlay_us: u64,
+}
+
+// SAFETY: the renderer holds compiled shader code (raw pointers to
+// executable memory) that it owns; GpuBack is only ever used by one thread
+// at a time, behind its mutex.
+unsafe impl Send for GpuBack {}
+
+/// The registers a kick needs, as they were when the driver kicked.
+#[derive(Clone, Copy)]
+struct KickRegs {
+    /// PCCSR_CHANNEL_INST of the channel.
+    ccsr: u32,
+    bar1_base: u32,
+    bar1_block: u32,
+}
+
+/// A kick for the worker thread.
+struct Job {
+    ch: u32,
+    put: u32,
+    regs: KickRegs,
+    iommu: Option<[u64; 4]>,
+    clock: Clock,
+    mem: MemPtr,
+}
+
+/// Guest memory, shared with the worker thread. The CPU thread keeps
+/// running while the worker reads and writes guest memory, as on hardware:
+/// DRAM chunks are allocated atomically, the watched-page bitmaps are
+/// atomic and each thread has its own GPU translation cache; everything
+/// else the GPU touches is plain guest memory, whose concurrent use the
+/// guest orders with syncpoints and semaphores.
+struct MemPtr(*mut super::PhysMem);
+// SAFETY: see above.
+unsafe impl Send for MemPtr {}
+
+struct Worker {
+    tx: std::sync::mpsc::Sender<Job>,
+    shared: Arc<WorkerShared>,
+    /// `shared.done` when last polled.
+    seen_done: u64,
+}
+
+#[derive(Default)]
+struct WorkerShared {
+    /// Kicks submitted and not yet done.
+    pending: Mutex<usize>,
+    idle: std::sync::Condvar,
+    busy: std::sync::atomic::AtomicBool,
+    /// Kicks finished so far.
+    done: std::sync::atomic::AtomicU64,
+    /// Syncpoint increments of finished kicks.
+    incrs: Mutex<Vec<u32>>,
+}
+
+impl Worker {
+    fn start(back: Arc<Mutex<GpuBack>>) -> Worker {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let shared = Arc::new(WorkerShared::default());
+        let sh = shared.clone();
+        std::thread::Builder::new()
+            .name("gpu".into())
+            .spawn(move || {
+                super::ON_GPU_WORKER.with(|w| w.set(true));
+                while let Ok(job) = rx.recv() {
+                    let incrs = {
+                        let mut b = back.lock().unwrap();
+                        // SAFETY: see MemPtr.
+                        let mem = unsafe { &mut *job.mem.0 };
+                        let mut sig = super::Signals::default();
+                        let mut ctx = Ctx { mem, clock: &job.clock, sig: &mut sig, cpu: super::REQ_DMA, iommu: job.iommu };
+                        b.kick(job.ch, job.put, job.regs, &mut ctx);
+                        std::mem::take(&mut b.syncpt_incrs)
+                    };
+                    sh.incrs.lock().unwrap().extend(incrs);
+                    sh.done.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    let mut p = sh.pending.lock().unwrap();
+                    *p -= 1;
+                    if *p == 0 {
+                        sh.busy.store(false, std::sync::atomic::Ordering::Release);
+                        sh.idle.notify_all();
+                    }
+                }
+            })
+            .expect("GPU worker thread");
+        crate::info!("GPU: command processing runs on its own thread (SL_GPU_THREAD=1)");
+        Worker { tx, shared, seen_done: 0 }
+    }
+
+    fn submit(&self, job: Job) {
+        *self.shared.pending.lock().unwrap() += 1;
+        self.shared.busy.store(true, std::sync::atomic::Ordering::Release);
+        self.tx.send(job).expect("GPU worker gone");
+    }
+
+    fn wait_idle(&self) {
+        let mut p = self.shared.pending.lock().unwrap();
+        while *p != 0 {
+            p = self.shared.idle.wait(p).unwrap();
+        }
+    }
 }
 
 impl Gpu {
@@ -422,12 +542,66 @@ impl Gpu {
             seen: HashSet::new(),
             fecs_methods: HashSet::new(),
             syncpt_incrs: Vec::new(),
-            chan_state: Default::default(),
-            methods_seen: HashSet::new(),
-            engines: Default::default(),
-            renderer: Default::default(),
-            overlay_us: 0,
+            back: Arc::new(Mutex::new(GpuBack {
+                syncpt_incrs: Vec::new(),
+                chan_state: Default::default(),
+                methods_seen: HashSet::new(),
+                bar1_seen: HashSet::new(),
+                engines: Default::default(),
+                renderer: Default::default(),
+                overlay_us: 0,
+            })),
+            worker: None,
+            last_screen: None,
         }
+    }
+
+    /// The command processor and renderer (waits for the worker thread's
+    /// current kick to finish).
+    pub fn back(&self) -> std::sync::MutexGuard<'_, GpuBack> {
+        self.back.lock().unwrap()
+    }
+
+    /// Is the worker thread still processing kicks?
+    pub fn busy(&self) -> bool {
+        self.worker.as_ref().is_some_and(|w| w.shared.busy.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Wait until the worker thread has processed every kick.
+    pub fn wait_idle(&self) {
+        if let Some(w) = &self.worker {
+            w.wait_idle();
+        }
+    }
+
+    /// Collect the syncpoint increments of the kicks the worker finished.
+    pub fn poll(&mut self) {
+        if let Some(w) = &self.worker {
+            self.syncpt_incrs.append(&mut w.shared.incrs.lock().unwrap());
+        }
+    }
+
+    /// Has the worker finished kicks since the last call? (Cheap; the
+    /// machine checks it every slice and then has syncpoints updated.)
+    pub fn finished_work(&mut self) -> bool {
+        let Some(w) = &mut self.worker else { return false };
+        let done = w.shared.done.load(std::sync::atomic::Ordering::Acquire);
+        std::mem::replace(&mut w.seen_done, done) != done
+    }
+
+    /// The last render target, de-tiled to RGB (width, height, pixels).
+    pub fn render_target_rgb(&self, ctx: &mut Ctx) -> Option<(u32, u32, Vec<u8>)> {
+        self.back().render_target_rgb(ctx)
+    }
+
+    /// The screen as last drawn (see `GpuBack::draw_target_rgb`). While the
+    /// worker thread is drawing, the previous screen.
+    pub fn draw_target_rgb(&mut self, ctx: &mut Ctx) -> Option<(u32, u32, Vec<u8>)> {
+        let Ok(mut b) = self.back.try_lock() else { return self.last_screen.clone() };
+        let s = b.draw_target_rgb(ctx);
+        drop(b);
+        self.last_screen = s.clone();
+        s
     }
 
     /// Level of the non-stall interrupt.
@@ -530,10 +704,41 @@ impl Gpu {
         (rel < USERD_CHANNELS * USERD_SIZE && rel % USERD_SIZE == USERD_GP_PUT).then_some(rel / USERD_SIZE)
     }
 
+    /// The driver added GPFIFO entries to channel `ch` (up to `put`): run
+    /// them, here or on the worker thread.
+    fn kick(&mut self, ch: u32, put: u32, ctx: &mut Ctx) {
+        let regs = KickRegs {
+            ccsr: self.regs.get(CCSR_CHANNEL_INST + 8 * ch),
+            bar1_base: self.regs.get(FIFO_BAR1_BASE),
+            bar1_block: self.regs.get(BUS_BAR1_BLOCK),
+        };
+        static THREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if self.worker.is_none() && *THREAD.get_or_init(|| std::env::var("SL_GPU_THREAD").is_ok_and(|v| v == "1")) {
+            self.worker = Some(Worker::start(self.back.clone()));
+        }
+        match &self.worker {
+            Some(w) => w.submit(Job {
+                ch,
+                put,
+                regs,
+                iommu: ctx.iommu,
+                clock: ctx.clock.clone(),
+                mem: MemPtr(ctx.mem as *mut _),
+            }),
+            None => {
+                let mut b = self.back.lock().unwrap();
+                b.kick(ch, put, regs, ctx);
+                self.syncpt_incrs.append(&mut b.syncpt_incrs);
+            }
+        }
+    }
+}
+
+impl GpuBack {
     /// Run the GPFIFO entries the driver added to channel `ch` (up to
     /// `put`), then report them done in USERD GP_GET.
-    fn kick(&mut self, ch: u32, put: u32, ctx: &mut Ctx) {
-        let ccsr = self.regs.get(CCSR_CHANNEL_INST + 8 * ch);
+    fn kick(&mut self, ch: u32, put: u32, regs: KickRegs, ctx: &mut Ctx) {
+        let ccsr = regs.ccsr;
         if ccsr & (1 << 31) == 0 {
             crate::warn!("GPU: channel {} kicked but not bound", ch);
             return;
@@ -547,8 +752,8 @@ impl Gpu {
         let (lo, hi) = (rd32(ctx, inst + 18 * 4), rd32(ctx, inst + 19 * 4));
         let gp_base = (lo & !7) as u64 | ((hi & 0xff) as u64) << 32;
         let entries = 1u32 << ((hi >> 16) & 0x1f);
-        let userd = ((self.regs.get(FIFO_BAR1_BASE) & 0x0fff_ffff) << 12) + ch * USERD_SIZE;
-        let Some(get_addr) = self.bar1_address(userd + USERD_GP_GET, ctx) else { return };
+        let userd = ((regs.bar1_base & 0x0fff_ffff) << 12) + ch * USERD_SIZE;
+        let Some(get_addr) = bar1_address(regs.bar1_block, userd + USERD_GP_GET, ctx, &mut self.bar1_seen) else { return };
         let mut get = rd32(ctx, get_addr) % entries;
         let put = put % entries;
         while get != put {
@@ -658,19 +863,27 @@ impl Gpu {
         }
     }
 
+}
+
+impl Gpu {
     /// The memory address behind BAR1 offset `off`, if mapped.
     fn bar1_address(&mut self, off: u32, ctx: &mut Ctx) -> Option<u64> {
-        let block = self.regs.get(BUS_BAR1_BLOCK);
-        if block & (1 << 31) == 0 {
-            return None;
-        }
-        let inst = ((block & 0x0fff_ffff) as u64) << 12;
-        let a = gmmu_translate(ctx, inst, off as u64);
-        if a.is_none() && self.seen.insert(off & !0xfff) {
-            crate::warn!("GPU: BAR1 offset {:#x} is not mapped", off);
-        }
-        a
+        bar1_address(self.regs.get(BUS_BAR1_BLOCK), off, ctx, &mut self.seen)
     }
+}
+
+/// The memory address behind BAR1 offset `off` (BUS_BAR1_BLOCK = `block`),
+/// if mapped; unmapped pages are warned about once (`seen`).
+fn bar1_address(block: u32, off: u32, ctx: &mut Ctx, seen: &mut HashSet<u32>) -> Option<u64> {
+    if block & (1 << 31) == 0 {
+        return None;
+    }
+    let inst = ((block & 0x0fff_ffff) as u64) << 12;
+    let a = gmmu_translate(ctx, inst, off as u64);
+    if a.is_none() && seen.insert(off & !0xfff) {
+        crate::warn!("GPU: BAR1 offset {:#x} is not mapped", off);
+    }
+    a
 }
 
 impl Mmio for Gpu {
@@ -691,7 +904,7 @@ impl Mmio for Gpu {
         // FB_MMU_INVALIDATE_PDB / FB_MMU_INVALIDATE: the driver changed GPU
         // page tables.
         if off == 0x10_0cb8 || off == 0x10_0cbc {
-            ctx.mem.gmmu_cache.clear();
+            ctx.mem.gmmu_cache.invalidate();
             GMMU_INVALIDATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if off >= BAR1 {

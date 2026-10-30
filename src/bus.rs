@@ -236,6 +236,7 @@ impl Devices {
                 self.host1x.incr_from(id, "display GENERAL_INCR_SYNCPT");
             }
         }
+        self.gpu.poll();
         for id in self.gpu.syncpt_incrs.drain(..) {
             self.host1x.incr_from(id as usize, "gpu");
         }
@@ -941,7 +942,7 @@ impl crate::cpu::a9::A9Mem for AdspMem<'_> {
     }
     fn host_gen_w(&self) -> u64 {
         let m = &self.0.mem;
-        self.0.dev.mc.smmu_gen << 40 ^ (m.code_pages.marks + m.code_pages_a64.marks + m.code_pages_a9.marks + m.gpu_pages.marks)
+        self.0.dev.mc.smmu_gen << 40 ^ (m.code_pages.marks() + m.code_pages_a64.marks() + m.code_pages_a9.marks() + m.gpu_pages.marks())
     }
     fn exclusive_armed(&self) -> bool {
         !self.0.exclusive_all_free

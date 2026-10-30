@@ -80,7 +80,7 @@ mod imp {
         }
 
         fn invalidate_dirty(&mut self, bus: &mut Bus) {
-            for page in std::mem::take(&mut bus.mem.code_pages.dirty) {
+            for page in bus.mem.code_pages.take_dirty() {
                 if let Some(keys) = self.page_blocks.remove(&page) {
                     for k in keys {
                         self.blocks.remove(&k);
@@ -149,7 +149,7 @@ mod imp {
                 if (bus.sig.bpmp_irq || bus.sig.bpmp_fiq) && cpu.check_interrupts(bus) {
                     continue;
                 }
-                if !bus.mem.code_pages.dirty.is_empty() {
+                if bus.mem.code_pages.has_dirty() {
                     self.invalidate_dirty(bus);
                 }
                 let pc = cpu.r[15];
@@ -256,7 +256,7 @@ mod imp {
 
         fn invalidate_dirty(&mut self, bus: &mut Bus) {
             let mut dropped = false;
-            for page in std::mem::take(&mut bus.mem.code_pages_a64.dirty) {
+            for page in bus.mem.code_pages_a64.take_dirty() {
                 if let Some(keys) = self.page_blocks.remove(&(page as u64)) {
                     dropped |= !keys.is_empty();
                     for k in keys {
@@ -380,7 +380,7 @@ mod imp {
                         continue;
                     }
                 }
-                if !bus.mem.code_pages_a64.dirty.is_empty() {
+                if bus.mem.code_pages_a64.has_dirty() {
                     self.invalidate_dirty(bus);
                 }
                 if !core.tlbi_pages.is_empty() {
@@ -405,7 +405,7 @@ mod imp {
                 let el = core.el as usize & 3;
                 let k = match self.lookup(core, bus) {
                     Some(f) => {
-                        let marks = bus.mem.code_pages.marks + bus.mem.code_pages_a64.marks + bus.mem.gpu_pages.marks;
+                        let marks = bus.mem.code_pages.marks() + bus.mem.code_pages_a64.marks() + bus.mem.gpu_pages.marks();
                         if marks != self.marks_seen {
                             self.marks_seen = marks;
                             for t in self.htlb.iter_mut() {
@@ -490,7 +490,7 @@ mod imp {
         }
 
         fn invalidate_dirty(&mut self, bus: &mut Bus) {
-            for page in std::mem::take(&mut bus.mem.code_pages_a9.dirty) {
+            for page in bus.mem.code_pages_a9.take_dirty() {
                 if let Some(keys) = self.page_blocks.remove(&(page as u64)) {
                     for k in keys {
                         self.blocks.remove(&k);
@@ -552,7 +552,7 @@ mod imp {
                 if (cpu.irq_line || cpu.fiq_line) && cpu.check_interrupts() {
                     continue;
                 }
-                if !bus.mem.code_pages_a9.dirty.is_empty() {
+                if bus.mem.code_pages_a9.has_dirty() {
                     self.invalidate_dirty(bus);
                 }
                 let f = if cpu.it_active() { None } else { self.lookup(cpu, bus) };
