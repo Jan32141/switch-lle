@@ -153,8 +153,8 @@ const BUS_BAR1_BLOCK: u32 = 0x1704;
 /// in [31:4]. A page table entry: [0] valid, address >> 12 in [31:4].
 pub fn gmmu_translate(ctx: &mut Ctx, inst_block: u64, va: u64) -> Option<u64> {
     static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Opt-in (SL_GMMU_CACHE=1) until checked against full runs.
-    let cache = *CACHE.get_or_init(|| std::env::var("SL_GMMU_CACHE").is_ok_and(|v| v == "1"));
+    // SL_GMMU_CACHE=0 turns it off.
+    let cache = *CACHE.get_or_init(|| !std::env::var("SL_GMMU_CACHE").is_ok_and(|v| v == "0"));
     let key = (inst_block, va >> 12);
     if cache {
         if let Some(&page) = ctx.mem.gmmu_cache.get(&key) {
