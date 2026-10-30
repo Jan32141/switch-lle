@@ -681,6 +681,44 @@ fn emit(a: &mut Asm, prog: &Program, here: usize, i: u64, op: Op, target: &dyn F
             a.e.shift_ri(if bit(48) { Shift::Sar } else { Shift::Shr }, RAX, b);
             a.store(d);
         }
+        Op::SHL_imm => {
+            // Shifts of 32 and more give 0.
+            match imm20(i) {
+                b @ 0..=31 => {
+                    a.load(ra, false, false);
+                    a.e.shift_ri(Shift::Shl, RAX, b as u8);
+                }
+                _ => a.e.mov_ri(RAX, 0),
+            }
+            a.store(d);
+        }
+        // Min or max by the predicate: compiled when that is PT (fixed).
+        Op::IMNMX_imm if bits(i, 39, 3) == 7 => {
+            let min = !bit(42);
+            a.e.mov_ri(RCX, imm20(i));
+            a.load(ra, false, false);
+            a.e.alu_rr(Alu::Cmp, RAX, RCX);
+            // Take b when a is past it in the chosen direction.
+            let c = match (min, bit(48)) {
+                (true, true) => cc::G,
+                (true, false) => cc::A,
+                (false, true) => cc::L,
+                (false, false) => cc::B,
+            };
+            a.e.cmov64(c, RAX, RCX);
+            a.store(d);
+        }
+        // 32-bit loads, unsegmented: the address goes to the cbuf helper.
+        Op::LDC if bits(i, 44, 2) != 2 && !matches!(bits(i, 48, 3), 0..=3 | 5) => {
+            a.load(ra, false, false);
+            a.e.alu_ri(Alu::Add, RAX, (bits(i, 20, 16) as u16 as i16) as i32 as u32);
+            a.e.alu_ri(Alu::And, RAX, !3);
+            a.e.mov_rr(RDX, RAX);
+            a.e.mov_rr64(RDI, R12);
+            a.e.mov_ri(RSI, bits(i, 36, 5) as u32);
+            a.call_ctx(offset_of!(Ctx, cbuf));
+            a.store(d);
+        }
         _ => emit_exec(a, here),
     }
 }

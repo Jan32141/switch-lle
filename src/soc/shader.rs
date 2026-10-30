@@ -1041,6 +1041,61 @@ mod tests {
         }
     }
 
+    /// SHL, IMNMX and LDC compiled give what the interpreter gives.
+    #[test]
+    fn compiled_integer_ops_match_the_interpreter() {
+        std::env::set_var("SL_SHADER_JIT", "1");
+        struct Cb;
+        impl Io for Cb {
+            fn attr(&mut self, _: u32) -> f32 {
+                0.0
+            }
+            fn set_attr(&mut self, _: u32, _: f32) {}
+            fn ipa(&mut self, _: u32) -> f32 {
+                0.0
+            }
+            fn cbuf(&mut self, slot: u32, offset: u32) -> u32 {
+                slot.wrapping_mul(0x1_0000).wrapping_add(offset).wrapping_mul(2_654_435_761)
+            }
+            fn sample(&mut self, _: u32, _: f32, _: f32) -> [f32; 4] {
+                [0.0; 4]
+            }
+        }
+        // Guarded by PT (bits 16-19 = 7).
+        let op = |hi: u64, d: u64, ra: u64, rest: u64| hi << 48 | rest | 7 << 16 | ra << 8 | d;
+        let imm = |v: i32| ((v as u32 as u64) & 0x7_ffff) << 20 | if v < 0 { 1 << 56 } else { 0 };
+        for &x in &[0u32, 1, 7, 0x7fff_ffff, 0x8000_0000, 0xffff_fff0, 300, 12345] {
+            for &k in &[0i32, 3, 31, 32, 40, -5, 100] {
+                // [ctrl, MOV32I R1 = x, SHL R2 = R1 << k, IMNMX R3 = min(R1, k) (PT),
+                //  ctrl, IMNMX.S32 max R4, LDC R5 = c[3][R1 + 8], LDC R6 = c[2][R1 - 4],
+                //  ctrl, IMNMX unsigned max R7 (!PT), EXIT, NOP]
+                let code = vec![
+                    0,
+                    0x0100_0000_0007_f001 | (x as u64) << 20,
+                    op(0x3848, 2, 1, imm(k)),
+                    op(0x3820, 3, 1, imm(k) | 7 << 39),
+                    0,
+                    op(0x3821, 4, 1, imm(k) | 7 << 39 | 1 << 42),
+                    op(0xef94, 5, 1, 3 << 36 | 8 << 20),
+                    op(0xef94, 6, 1, 2 << 36 | (0xfffc << 20)),
+                    0,
+                    op(0x3820, 7, 1, imm(k) | 7 << 39 | 1 << 42),
+                    0xe300_0000_0007_000f,
+                    0,
+                ];
+                let prog = Program::new(code);
+                let (mut a, mut b) = (Thread::default(), Thread::default());
+                run(&mut a, &prog, &mut Cb);
+                run_fast(&mut b, &prog, &mut Cb);
+                assert_eq!(a.r[1], x, "the program ran");
+                assert_ne!(a.r[5], 0, "LDC loaded");
+                assert_eq!(a.r[..8], b.r[..8], "x {:#x} k {}", x, k);
+                #[cfg(all(target_arch = "x86_64", unix))]
+                assert!(prog.jit.get().is_some_and(|c| c.is_some()), "compiled");
+            }
+        }
+    }
+
     #[test]
     fn mov32i_and_fmul32i() {
         std::env::set_var("SL_SHADER_JIT", "1");
