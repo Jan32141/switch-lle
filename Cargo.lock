@@ -3,5 +3,14 @@
 version = 4
 
 [[package]]
+name = "astc-decode"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d6058e6202e20b7fa445692ec4b77ca8eb02508091fcd479ea753d9f60e376b"
+
+[[package]]
 name = "switch-lle"
 version = "0.1.0"
+dependencies = [
+ "astc-decode",
+]

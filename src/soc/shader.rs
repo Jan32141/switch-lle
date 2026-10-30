@@ -35,13 +35,15 @@ pub struct Thread {
     pub p: [bool; 8],
     /// The pixel was killed (KIL).
     pub killed: bool,
+    /// Log each executed instruction and its result (debugging).
+    pub trace: bool,
 }
 
 impl Default for Thread {
     fn default() -> Self {
         let mut p = [false; 8];
         p[PT] = true;
-        Thread { r: [0; 256], p, killed: false }
+        Thread { r: [0; 256], p, killed: false, trace: false }
     }
 }
 
@@ -865,6 +867,12 @@ pub fn run<I: Io + ?Sized>(t: &mut Thread, prog: &Program, io: &mut I) -> bool {
                 t.set(d, v);
             }
             _ => missing(name, i),
+        }
+        if t.trace {
+            crate::info!(
+                "trace: {:4} {:016x} {:12} d r{} = {:#010x} ({}) p {:?}",
+                here, i, name, d, t.x(d), f32::from_bits(t.x(d)), t.p
+            );
         }
     }
     false

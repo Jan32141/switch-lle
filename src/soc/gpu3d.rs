@@ -307,6 +307,7 @@ impl TexFormat {
             0x1d | 0x34 => ((1, 1), 1),
             0x24 | 0x27 => ((4, 4), 8),
             0x25 | 0x26 | 0x28 => ((4, 4), 16),
+            f if astc_footprint(f).is_some() => (astc_footprint(f).unwrap(), 16),
             _ => {
                 static WARNED: std::sync::Mutex<Option<HashSet<u32>>> = std::sync::Mutex::new(None);
                 if WARNED.lock().unwrap().get_or_insert_with(HashSet::new).insert(format) {
@@ -319,8 +320,40 @@ impl TexFormat {
     }
 }
 
+/// ASTC block size of a Maxwell texture format (Eden's TextureFormat).
+fn astc_footprint(format: u32) -> Option<(u32, u32)> {
+    Some(match format {
+        0x40 => (4, 4),
+        0x41 => (5, 5),
+        0x42 => (6, 6),
+        0x44 => (8, 8),
+        0x45 => (10, 10),
+        0x46 => (12, 12),
+        0x50 => (5, 4),
+        0x51 => (6, 5),
+        0x52 => (8, 6),
+        0x53 => (10, 8),
+        0x54 => (12, 10),
+        0x55 => (8, 5),
+        0x56 => (10, 5),
+        0x57 => (10, 6),
+        _ => return None,
+    })
+}
+
 /// Texels of one block as RGBA (R, G, B, A before the swizzle).
 fn decode_block(format: u32, b: &[u8]) -> Vec<[u8; 4]> {
+    if let Some((bw, bh)) = astc_footprint(format) {
+        let mut out = vec![[0u8; 4]; (bw * bh) as usize];
+        if let Ok(block) = <&[u8; 16]>::try_from(&b[..16]) {
+            astc_decode::astc_decode_block(block, astc_decode::Footprint::new(bw, bh), |x, y, c| {
+                if let Some(t) = out.get_mut((y * bw + x) as usize) {
+                    *t = c;
+                }
+            });
+        }
+        return out;
+    }
     let x5 = |v: u32| ((v << 3) | (v >> 2)) as u8;
     let x6 = |v: u32| ((v << 2) | (v >> 4)) as u8;
     let x4 = |v: u32| (v * 17) as u8;
@@ -1073,6 +1106,7 @@ impl Renderer {
                         pio.frag = [px, py];
                         t.p = fresh_p;
                         t.killed = false;
+                        t.trace = debug_px == Some((x, y)) && std::env::var_os("SL_TRACE_SHADER").is_some();
                         shader::run(&mut t, &ps, &mut pio);
                         if debug_px == Some((x, y)) {
                             crate::info!("pxdbg:   -> killed {} r0-3 {:?}", t.killed, [f(t.r[0]), f(t.r[1]), f(t.r[2]), f(t.r[3])]);
