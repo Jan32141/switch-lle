@@ -35,11 +35,46 @@ impl Gpio {
     }
 
     pub fn set_input(&mut self, port: usize, pin: u32, high: bool) {
+        let old = self.level(port);
         if high {
             self.input_level[port] |= 1 << pin;
         } else {
             self.input_level[port] &= !(1 << pin);
         }
+        self.latch(port, old, self.level(port));
+    }
+
+    /// The pins' levels as IN reads them.
+    fn level(&self, port: usize) -> u32 {
+        let oe = self.regs[1][port];
+        ((self.regs[2][port] & oe) | (self.input_level[port] & !oe)) & 0xff
+    }
+
+    /// Latch interrupt status for pins whose level went from `old` to
+    /// `new`. INT_LVL per pin: bit n = high / rising, bit n+8 = edge,
+    /// bit n+16 = both edges.
+    fn latch(&mut self, port: usize, old: u32, new: u32) {
+        let lvl = self.regs[6][port];
+        for pin in 0..8 {
+            let bit = 1 << pin;
+            let (o, n) = (old & bit != 0, new & bit != 0);
+            let hit = if lvl & bit << 16 != 0 {
+                o != n
+            } else if lvl & bit << 8 != 0 {
+                o != n && n == (lvl & bit != 0)
+            } else {
+                n == (lvl & bit != 0)
+            };
+            if hit {
+                self.regs[4][port] |= bit;
+            }
+        }
+    }
+
+    /// Whether bank `bank` (ports 4*bank..4*bank+4) has an enabled,
+    /// pending interrupt.
+    pub fn irq_line(&self, bank: usize) -> bool {
+        (bank * 4..bank * 4 + 4).any(|p| self.regs[4][p] & self.regs[5][p] & self.regs[0][p] != 0)
     }
 
     fn decode(off: u32) -> (usize, usize, bool) {
@@ -75,30 +110,61 @@ impl Mmio for Gpio {
         if field == 3 {
             return; // IN is read only
         }
+        let level = self.level(port);
         if field == 7 {
-            // INT_CLR: write 1 to clear status
+            // INT_CLR: write 1 to clear status; a level that still holds
+            // sets it again.
             self.regs[4][port] &= !val;
+            self.latch(port, level, level);
             return;
         }
         let r = &mut self.regs[field][port];
         if masked {
             let mask = (val >> 8) & 0xff;
             *r = (*r & !mask) | (val & mask);
+        } else if field == 6 {
+            // INT_LVL holds three bytes per port (level, edge, both edges).
+            *r = val & 0xff_ffff;
         } else {
             *r = val & 0xff;
+        }
+        if field == 6 || field == 5 {
+            self.latch(port, level, level);
         }
     }
 
     fn peek(&self, off: u32) -> u32 {
         let (field, port, _) = Self::decode(off);
         if field == 3 {
-            let oe = self.regs[1][port];
-            let out = self.regs[2][port];
-            return ((out & oe) | (self.input_level[port] & !oe)) & 0xff;
+            return self.level(port);
         }
         if field == 7 {
             return 0;
         }
         self.regs[field][port]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_pin_change_raises_the_bank_interrupt() {
+        let mut g = Gpio::new();
+        let e = port_index("E");
+        // GPIO mode, interrupt enabled, both edges, on pin 6.
+        g.regs[0][e] = 1 << 6;
+        g.regs[5][e] = 1 << 6;
+        g.regs[6][e] = 1 << (6 + 16);
+        assert!(!g.irq_line(1));
+        g.set_input(e, 6, false);
+        assert!(g.irq_line(1));
+        // INT_CLR clears an edge interrupt for good.
+        g.regs[4][e] &= !(1 << 6);
+        g.latch(e, g.level(e), g.level(e));
+        assert!(!g.irq_line(1));
+        g.set_input(e, 6, true);
+        assert!(g.irq_line(1));
     }
 }

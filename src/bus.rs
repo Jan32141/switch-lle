@@ -282,6 +282,15 @@ impl Devices {
         self.gpio.set_input(CRADLE_IRQ.0, CRADLE_IRQ.1, !alert);
     }
 
+    /// Drive the eight GPIO bank interrupt lines.
+    pub fn update_gpio_irqs(&mut self) {
+        const GPIO_IRQS: [usize; 8] = [32, 33, 34, 35, 55, 87, 89, 125];
+        for (bank, &irq) in GPIO_IRQS.iter().enumerate() {
+            let level = self.gpio.irq_line(bank);
+            self.gic.set_spi(irq, level);
+        }
+    }
+
     /// Drive the interrupt line of the I2C controller at `addr`, if any.
     fn update_i2c_irq(&mut self, addr: u64) {
         if let Some(i) = I2C_BASES.iter().position(|&b| (b..b + 0x100).contains(&addr)) {
@@ -680,6 +689,9 @@ impl Bus {
         if size >= 4 && addr & 3 == 0 {
             route(&mut self.dev, addr, |d, off| d.write(off, val, &mut ctx));
             self.dev.update_i2c_irq(addr);
+            if (0x6000_d000..0x6000_e000).contains(&addr) {
+                self.dev.update_gpio_irqs();
+            }
             // CAR RST_DEV_Y_CLR bit 7 releases the audio DSP.
             if addr == CAR_BASE + 0x2ac && val & 0x80 != 0 {
                 if self.dev.ape.lle {

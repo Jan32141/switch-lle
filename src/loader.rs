@@ -165,14 +165,11 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
         let z = crate::soc::gpio::port_index("Z");
         m.bus.dev.gpio.set_input(z, 1, false);
     }
-    // SL_JOYCON=1: Joy-Con attached on both rails (detect lines H6 right,
-    // E6 left are active low).
-    if std::env::var("SL_JOYCON").is_ok_and(|v| v == "1") {
-        use crate::soc::gpio::port_index;
-        m.bus.dev.gpio.set_input(port_index("H"), 6, false);
-        m.bus.dev.gpio.set_input(port_index("E"), 6, false);
-        m.bus.dev.uart[1].joycon = Some(crate::soc::joycon::JoyCon::new(true));
-        m.bus.dev.uart[2].joycon = Some(crate::soc::joycon::JoyCon::new(false));
+    // SL_JOYCON=1: Joy-Con attached on both rails at boot; L or R: only
+    // that one. The window's menu bar attaches and detaches them live.
+    if let Ok(v) = std::env::var("SL_JOYCON") {
+        attach_joycon(&mut m, false, v == "1" || v.eq_ignore_ascii_case("l"));
+        attach_joycon(&mut m, true, v == "1" || v.eq_ignore_ascii_case("r"));
     }
 
     if let Some(path) = &cfg.keys {
@@ -301,4 +298,23 @@ mod tests {
         assert_eq!(split_parts(&single), vec![single.clone()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Attach (or detach) the right or left Joy-Con: its rail detect line (H6
+/// right, E6 left, active low) and the UART it talks on (B right, C left).
+pub fn attach_joycon(m: &mut Machine, right: bool, attached: bool) {
+    use crate::soc::gpio::port_index;
+    let (port, uart) = if right { ("H", 1) } else { ("E", 2) };
+    if m.bus.dev.uart[uart].joycon.is_some() == attached {
+        return;
+    }
+    m.bus.dev.gpio.set_input(port_index(port), 6, !attached);
+    m.bus.dev.uart[uart].joycon = attached.then(|| crate::soc::joycon::JoyCon::new(right));
+    m.bus.dev.update_gpio_irqs();
+    crate::info!("Joy-Con {}: {}", if right { "right" } else { "left" }, if attached { "attached" } else { "detached" });
+}
+
+/// Whether the right or left Joy-Con is attached.
+pub fn joycon_attached(m: &Machine, right: bool) -> bool {
+    m.bus.dev.uart[if right { 1 } else { 2 }].joycon.is_some()
 }

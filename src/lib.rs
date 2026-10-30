@@ -22,6 +22,7 @@ pub mod png;
 pub mod prodinfo;
 pub mod save;
 pub mod soc;
+pub mod menubar;
 pub mod window;
 
 #[cfg(test)]

@@ -66,7 +66,9 @@ EXECUTION:
 DISPLAY:
     --window                       show the emulated screen in a window (X11/XWayland);
                                    the left mouse button is your finger on the
-                                   touchscreen; closing the window stops the emulator
+                                   touchscreen; closing the window stops the emulator.
+                                   The menu bar on top attaches / detaches the left and
+                                   right Joy-Con (click, or F1 / F2)
     --tap <x>,<y>@<ms>[+<dur>]     touch the screen at (x, y) (1280x720 landscape) at
                                    <ms> of emulated time for <dur> ms (default 100)
 
@@ -418,12 +420,28 @@ fn run_with_profile(m: &mut switch_lle::machine::Machine, o: &Options) -> StopRe
 fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> StopReason {
     let mut window = None;
     if o.window {
-        match switch_lle::window::Window::open("switch-lle", 1280, 720) {
+        match switch_lle::window::Window::open("switch-lle", 1280, 720 + switch_lle::menubar::HEIGHT as u32) {
             Ok(w) => window = Some(w),
             Err(e) => eprintln!("[warn ] cannot open a window ({}); continuing without one", e),
         }
     }
     let mut last_present = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    // A menu bar change to show at once.
+    let mut menu_dirty = false;
+    let mut joycon_script: Vec<(u64, bool, bool)> = std::env::var("SL_JOYCON_AT")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|e| {
+            let (at, what) = e.trim().split_once(':')?;
+            let right = match what.get(..1)? {
+                "L" | "l" => false,
+                "R" | "r" => true,
+                _ => return None,
+            };
+            Some((at.parse().ok()?, right, what.ends_with('+')))
+        })
+        .collect();
+    joycon_script.sort_by_key(|e| e.0);
     let base = o.fb_dump.clone().unwrap_or_else(|| PathBuf::from("fb.png"));
     let ext = base.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "png".into());
     let stem = base.with_extension("");
@@ -475,33 +493,66 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                 m.bus.dev.touch.borrow_mut().down = false;
             }
         }
+        // SL_JOYCON_AT="80000:L-,95000:R+": detach (-) or attach (+) the
+        // left / right Joy-Con at those emulated milliseconds.
+        while let Some(&(at, right, attached)) = joycon_script.first() {
+            if now_ms < at {
+                break;
+            }
+            switch_lle::loader::attach_joycon(m, right, attached);
+            joycon_script.remove(0);
+            menu_dirty = true;
+        }
         if let Some(win) = window.as_mut() {
+            use switch_lle::loader::{attach_joycon, joycon_attached};
+            use switch_lle::menubar::{self, Toggle};
             use switch_lle::window::Event;
+            // Menu bar toggles: left and right Joy-Con (F1 / F2).
+            let labels = ["LEFT JOY-CON (F1)", "RIGHT JOY-CON (F2)"];
+            let toggles = |m: &switch_lle::machine::Machine| {
+                [Toggle { label: labels[0], on: joycon_attached(m, false) }, Toggle { label: labels[1], on: joycon_attached(m, true) }]
+            };
+            let bar = menubar::HEIGHT as i32;
             for ev in win.poll_events() {
+                let mut flip = |m: &mut switch_lle::machine::Machine, i: usize| {
+                    let right = i == 1;
+                    attach_joycon(m, right, !joycon_attached(m, right));
+                    menu_dirty = true;
+                };
                 match ev {
                     Event::Close => return StopReason::Interrupted,
+                    Event::Button { x, y, button: 1, pressed: true } if y < bar => {
+                        if let Some(i) = menubar::hit(&toggles(m), x, y) {
+                            flip(m, i);
+                        }
+                    }
+                    // F1 / F2 (X11 keycodes 67 / 68).
+                    Event::Key { keycode: k @ (67 | 68), pressed: true } => flip(m, (k - 67) as usize),
                     // Left mouse button = finger on the touchscreen.
                     Event::Button { x, y, button: 1, pressed } => {
                         *m.bus.dev.touch.borrow_mut() =
-                            TouchState { down: pressed, x: x.clamp(0, 1279) as u32, y: y.clamp(0, 719) as u32 };
+                            TouchState { down: pressed, x: x.clamp(0, 1279) as u32, y: (y - bar).clamp(0, 719) as u32 };
                     }
-                    Event::Motion { x, y, buttons } if buttons & 0x100 != 0 => {
+                    Event::Motion { x, y, buttons } if buttons & 0x100 != 0 && y >= bar => {
                         *m.bus.dev.touch.borrow_mut() =
-                            TouchState { down: true, x: x.clamp(0, 1279) as u32, y: y.clamp(0, 719) as u32 };
+                            TouchState { down: true, x: x.clamp(0, 1279) as u32, y: (y - bar).clamp(0, 719) as u32 };
                     }
                     _ => {}
                 }
             }
-            if last_present.elapsed() >= std::time::Duration::from_millis(33) {
+            if menu_dirty || last_present.elapsed() >= std::time::Duration::from_millis(33) {
+                menu_dirty = false;
                 last_present = std::time::Instant::now();
                 // Until Horizon's compositor reaches the display, show the
                 // GPU's last drawn frame when there is one.
                 let b = &mut m.bus;
                 let drawn = b.dev.gpu_draw_target(&mut b.mem, &b.clock, &mut b.sig);
-                let frame = match drawn.or_else(|| screen_rgb(m, false)) {
-                    Some((1280, 720, rgb)) => rgb,
-                    _ => vec![0u8; 1280 * 720 * 3], // no picture yet (or not landscape)
-                };
+                let mut frame = vec![0u8; 1280 * (720 + menubar::HEIGHT) * 3];
+                // No picture yet (or not landscape) leaves the screen black.
+                if let Some((1280, 720, rgb)) = drawn.or_else(|| screen_rgb(m, false)) {
+                    frame[1280 * menubar::HEIGHT * 3..].copy_from_slice(&rgb);
+                }
+                menubar::draw(&mut frame, 1280, &toggles(m));
                 if let Err(e) = win.present(&frame) {
                     eprintln!("[warn ] window: {}; closing it", e);
                     window = None;
