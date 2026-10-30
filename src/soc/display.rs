@@ -61,6 +61,34 @@ pub struct FbInfo {
     pub depth: u32,
 }
 
+impl FbInfo {
+    /// Bytes per pixel of the colour depth: 16-bit formats (4..=7) or
+    /// 32-bit ones.
+    pub fn bytes_per_pixel(&self) -> u32 {
+        if (4..=7).contains(&self.depth) { 2 } else { 4 }
+    }
+
+    /// Pixel `x` of a line as (r, g, b, a). Depths as the Linux Tegra DC
+    /// driver maps them: 4 = ARGB4444, 5 = ARGB1555, 6 = RGB565, 7 =
+    /// RGBA5551 (16-bit words); 12 = B8G8R8A8 in memory order, 13 =
+    /// R8G8B8A8. Past the line's end reads as black.
+    pub fn pixel(&self, line: &[u8], x: u32) -> [u8; 4] {
+        let bpp = self.bytes_per_pixel() as usize;
+        let o = x as usize * bpp;
+        let Some(p) = line.get(o..o + bpp) else { return [0, 0, 0, 255] };
+        let w = u16::from_le_bytes([p[0], p.get(1).copied().unwrap_or(0)]) as u32;
+        let scale = |v: u32, bits: u32| (v * 255 / ((1 << bits) - 1)) as u8;
+        match self.depth {
+            4 => [scale(w >> 8 & 15, 4), scale(w >> 4 & 15, 4), scale(w & 15, 4), scale(w >> 12, 4)],
+            5 => [scale(w >> 10 & 31, 5), scale(w >> 5 & 31, 5), scale(w & 31, 5), if w >> 15 != 0 { 255 } else { 0 }],
+            6 => [scale(w >> 11, 5), scale(w >> 5 & 63, 6), scale(w & 31, 5), 255],
+            7 => [scale(w >> 11, 5), scale(w >> 6 & 31, 5), scale(w >> 1 & 31, 5), if w & 1 != 0 { 255 } else { 0 }],
+            13 => [p[0], p[1], p[2], p[3]],
+            _ => [p[2], p[1], p[0], p[3]],
+        }
+    }
+}
+
 impl Display {
     pub fn new() -> Display {
         Display { regs: RegFile::default(), win: Default::default(), syncpt_incrs: Vec::new(), pending_incrs: Vec::new() }
@@ -99,11 +127,12 @@ impl Display {
         if addr == 0 || width == 0 || height == 0 {
             return None;
         }
+        let depth = r.get(WIN_COLOR_DEPTH) & 0x7f;
         let stride = match r.get(WIN_LINE_STRIDE) & 0xffff {
-            0 => width * 4,
+            0 => width * if (4..=7).contains(&depth) { 2 } else { 4 },
             s => s,
         };
-        Some(FbInfo { addr, width, height, stride, depth: r.get(WIN_COLOR_DEPTH) & 0x7f })
+        Some(FbInfo { addr, width, height, stride, depth })
     }
 
     pub fn window_enabled(&self, w: usize) -> bool {
@@ -128,10 +157,9 @@ impl Display {
             for y in 0..fb.height {
                 read(fb.addr + y as u64 * fb.stride as u64, &mut line);
                 for x in 0..fb.width {
-                    let p = &line[(x * 4) as usize..(x * 4 + 4) as usize];
-                    let (r, g, b) = if fb.depth == 13 { (p[0], p[1], p[2]) } else { (p[2], p[1], p[0]) };
+                    let [r, g, b, a] = fb.pixel(&line, x);
                     // The bottom window is opaque; others blend by alpha.
-                    let a = if i == 0 { 255 } else { p[3] as u32 };
+                    let a = if i == 0 { 255 } else { a as u32 };
                     let o = (((y + py) * width + x + px) * 3) as usize;
                     for (c, v) in [r, g, b].into_iter().enumerate() {
                         img[o + c] = ((v as u32 * a + img[o + c] as u32 * (255 - a)) / 255) as u8;
@@ -208,16 +236,26 @@ pub fn framebuffer_to_ppm(fb: &FbInfo, read: impl Fn(u64, &mut [u8])) -> Vec<u8>
     let mut line = vec![0u8; fb.stride as usize];
     for y in 0..fb.height {
         read(fb.addr + y as u64 * fb.stride as u64, &mut line);
-        for x in 0..fb.width as usize {
-            let p = &line[x * 4..x * 4 + 4];
-            // Depth 12 = B8G8R8A8 in memory order (A8R8G8B8 little-endian
-            // word); 13 = R8G8B8A8.
-            if fb.depth == 13 {
-                out.extend_from_slice(&[p[0], p[1], p[2]]);
-            } else {
-                out.extend_from_slice(&[p[2], p[1], p[0]]);
-            }
+        for x in 0..fb.width {
+            out.extend_from_slice(&fb.pixel(&line, x)[..3]);
         }
     }
     out
+}
+
+#[cfg(test)]
+mod pixel_tests {
+    use super::*;
+
+    #[test]
+    fn sixteen_bit_framebuffers_decode() {
+        let fb = FbInfo { addr: 0, width: 2, height: 1, stride: 4, depth: 6 };
+        // RGB565: pure red, then pure blue; a third pixel is past the line.
+        let line = [0x00, 0xf8, 0x1f, 0x00];
+        assert_eq!(fb.pixel(&line, 0), [255, 0, 0, 255]);
+        assert_eq!(fb.pixel(&line, 1), [0, 0, 255, 255]);
+        assert_eq!(fb.pixel(&line, 2), [0, 0, 0, 255]);
+        let fb = FbInfo { depth: 12, stride: 4, ..fb };
+        assert_eq!(fb.pixel(&[1, 2, 3, 4], 0), [3, 2, 1, 4]);
+    }
 }
