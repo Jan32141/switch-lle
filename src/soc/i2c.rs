@@ -494,8 +494,10 @@ pub fn attach_board_devices(i2c1: &mut I2c, i2c5: &mut I2c, mariko: bool) {
     pmic.regs[0x5c] = if mariko { 0x53 } else { 0x35 };
     i2c5.attach(MAX77620_PMIC_ADDR, Box::new(pmic));
 
-    let now =
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    // SL_RTC=<unix seconds>: a fixed start time, so runs are repeatable.
+    let now = std::env::var("SL_RTC").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    });
     i2c5.attach(MAX77620_RTC_ADDR, Box::new(super::max77620_rtc::Max77620Rtc::new(now)));
 
     let mut cpu = RegChip::new("MAX77621 CPU");
