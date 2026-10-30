@@ -8,7 +8,7 @@
 //! the software path's write-back and draw reuse carry on unchanged.
 
 use super::Texture;
-use crate::soc::shader::glsl::{translate, Translation};
+use crate::soc::shader::glsl::{brx_targets, translate_brx, Translation};
 use crate::soc::shader::Program;
 use crate::hostgl::*;
 use std::collections::HashMap;
@@ -117,9 +117,14 @@ impl GlRenderer {
         Ok(GlRenderer { h, programs: HashMap::new(), textures: HashMap::new(), missing, targets: HashMap::new(), cbuf_buffers, vao, vbo, draws: 0, fallbacks: 0, broken: false })
     }
 
-    fn program(&mut self, ps: &Program, hash: u64) -> Option<&GlProgram> {
+    fn program(&mut self, ps: &Program, ps_hash: u64, cbufs: &[Arc<Vec<u32>>]) -> Option<&GlProgram> {
+        // Indirect branch targets come from the constant buffers: they are
+        // part of what was compiled.
+        let cbuf = |slot: u32, o: u32| cbufs.get(slot as usize).and_then(|w| w.get(o as usize / 4)).copied().unwrap_or(0);
+        let targets = brx_targets(ps, &cbuf);
+        let hash = ps_hash ^ targets.as_ref().map_or(1, |t| super::data_hash(super::as_bytes(t)).rotate_left(17));
         if !self.programs.contains_key(&hash) {
-            let p = translate(ps).and_then(|tr| {
+            let p = targets.as_deref().and_then(|t| translate_brx(ps, t)).and_then(|tr| {
                 let groups = tr.attrs.len().div_ceil(4);
                 if groups > 15 {
                     return None;
@@ -138,6 +143,9 @@ impl GlRenderer {
                 vs += "}\n";
                 match self.h.program(&vs, &tr.source) {
                     Ok(prog) => {
+                        if let Some(t) = targets.as_ref().filter(|t| !t.is_empty()) {
+                            crate::info!("GPU: pixel shader {:016x} on the host GPU, indirect branch targets {:?}", ps_hash, t);
+                        }
                         let gl = &self.h.gl;
                         unsafe {
                             (gl.use_program)(prog);
@@ -210,7 +218,7 @@ impl GlRenderer {
         if self.broken {
             return false;
         }
-        let Some(p) = self.program(d.ps, d.ps_hash) else {
+        let Some(p) = self.program(d.ps, d.ps_hash, d.cbufs) else {
             self.fallbacks += 1;
             return false;
         };

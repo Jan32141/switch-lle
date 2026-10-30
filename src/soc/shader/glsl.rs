@@ -198,13 +198,68 @@ fn target(here: usize, i: u64) -> usize {
 
 /// Translate `prog`; None if it uses something not translated.
 pub fn translate(prog: &Program) -> Option<Translation> {
-    translate_with(prog, None)
+    translate_with(prog, None, None)
+}
+
+/// `translate` for a program whose indirect branches (BRX) can land only
+/// on `targets` (instruction indices; see `brx_targets`).
+pub fn translate_brx(prog: &Program, targets: &[usize]) -> Option<Translation> {
+    translate_with(prog, None, Some(targets))
+}
+
+/// Where the program's indirect branches can go, read from the constant
+/// buffers (`cbuf(slot, byte offset)`). Compilers emit a switch as: clamp
+/// the case index (IMNMX with an immediate, PT), scale it (SHL by 2), load
+/// the target from a table in a constant buffer (LDC), BRX to it. Returns
+/// None when a BRX does not follow that pattern; Some(empty) when the
+/// program has no BRX.
+pub fn brx_targets(prog: &Program, cbuf: &dyn Fn(u32, u32) -> u32) -> Option<Vec<usize>> {
+    let code = &prog.code;
+    let mut out = BTreeSet::new();
+    // The nearest earlier instruction writing register `r`.
+    let writer = |from: usize, r: u64| (from.saturating_sub(24)..from).rev().find(|&k| k % 4 != 0 && prog.kinds[k] != Op::Other && bits(code[k], 0, 8) == r);
+    for here in 0..code.len() {
+        if here % 4 == 0 || prog.kinds[here] != Op::BRX {
+            continue;
+        }
+        let i = code[here];
+        let off = ((bits(i, 20, 24) as u32) << 8) as i32 >> 8;
+        let base = (here as i64 + 1) * 8 + off as i64;
+        let ldc = writer(here, bits(i, 8, 8))?;
+        let l = code[ldc];
+        // A plain 32-bit load: c[slot][Ra + offset].
+        if prog.kinds[ldc] != Op::LDC || bits(l, 44, 2) == 2 || matches!(bits(l, 48, 3), 0..=3 | 5) {
+            return None;
+        }
+        let (slot, loff) = (bits(l, 36, 5) as u32, (bits(l, 20, 16) as u16 as i16) as i32);
+        let shl = writer(ldc, bits(l, 8, 8))?;
+        let s = code[shl];
+        if prog.kinds[shl] != Op::SHL_imm || imm20(s) != 2 {
+            return None;
+        }
+        let mnmx = writer(shl, bits(s, 8, 8))?;
+        let m = code[mnmx];
+        // Unsigned min against an immediate (predicate PT): index 0..=max.
+        if prog.kinds[mnmx] != Op::IMNMX_imm || bits(m, 39, 3) != 7 || bit(m, 42) || bit(m, 48) || imm20(m) > 64 {
+            return None;
+        }
+        for k in 0..=imm20(m) as i32 {
+            let a = (loff + 4 * k) as u32;
+            let tgt = base + cbuf(slot, a & !3) as i32 as i64;
+            if tgt < 0 || tgt / 8 >= code.len() as i64 {
+                continue;
+            }
+            let t = (tgt / 8) as usize;
+            out.insert(if t % 4 == 0 { t + 1 } else { t });
+        }
+    }
+    Some(out.into_iter().collect())
 }
 
 /// `translate`; with `stop` = Some(n), the shader writes its registers and
 /// predicates to storage buffer 31 when it is about to run its n-th
 /// instruction (for finding where it parts from the interpreter).
-fn translate_with(prog: &Program, stop: Option<u32>) -> Option<Translation> {
+fn translate_with(prog: &Program, stop: Option<u32>, brx: Option<&[usize]>) -> Option<Translation> {
     let code = &prog.code;
     // Labels: the start and every branch target.
     let mut labels = BTreeSet::new();
@@ -223,10 +278,14 @@ fn translate_with(prog: &Program, stop: Option<u32>) -> Option<Translation> {
             // Indirect branches: not drawn on the GPU yet (their
             // translation does not match the interpreter); SL_GLSL_BRX=1
             // tries it.
-            Op::BRX if std::env::var_os("SL_GLSL_BRX").is_none() => return None,
-            // An indirect branch may land on any instruction.
+            // Indirect branches: labels at the targets the caller found;
+            // with SL_GLSL_BRX=1 (slow to compile), at every instruction.
             Op::BRX => {
-                labels.extend((0..code.len()).filter(|k| k % 4 != 0));
+                match brx {
+                    Some(targets) => labels.extend(targets.iter().copied()),
+                    None if std::env::var_os("SL_GLSL_BRX").is_some() => labels.extend((0..code.len()).filter(|k| k % 4 != 0)),
+                    None => return None,
+                }
                 looped = true;
             }
             Op::LDG | Op::AST => return None,
@@ -958,7 +1017,7 @@ mod tests {
     /// The first instruction count at which the GPU's registers or
     /// predicates part from the interpreter's, with both states.
     fn first_difference(h: &HostGl, prog: &Program) -> Option<(u32, String)> {
-        let tr = translate_with(prog, Some(0))?;
+        let tr = translate_with(prog, Some(0), None)?;
         let state = |n: u32| -> Option<(Vec<u32>, Vec<u32>, Vec<u32>)> {
             let (_, dump) = gpu_run(h, &tr, Some(n as i32)).ok()?;
             if dump[300] == 0 {
@@ -1073,6 +1132,32 @@ mod tests {
             let mut t = Thread::default();
             let done = run(&mut t, &prog, &mut Inputs);
             println!("{}: finished {}", path.file_name().unwrap().to_string_lossy(), done);
+        }
+    }
+
+    /// Print the instructions around each BRX of the dumped shaders.
+    #[test]
+    #[ignore]
+    fn show_brx() {
+        let Ok(dir) = std::env::var("SL_GLSL_SHADERS") else { return };
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let raw = std::fs::read(e.path()).unwrap();
+            let words: Vec<u64> = raw[crate::soc::gpu3d::SPH_SIZE..].chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+            let prog = Program::new(words);
+            println!("== {}", e.path().display());
+            for here in 0..prog.code.len() {
+                if prog.kinds[here] == Op::BRX {
+                    let i = prog.code[here];
+                    let off = ((bits(i, 20, 24) as u32) << 8) as i32 >> 8;
+                    println!("BRX at {} reg r{} base {} guard {:#x}", here, bits(i, 8, 8), (here as i64 + 1) * 8 + off as i64, prog.guards[here]);
+                    for k in here.saturating_sub(10)..here {
+                        if k % 4 != 0 {
+                            let w = prog.code[k];
+                            println!("   {:4} {:12} d r{} a r{} b r{} c r{} {:016x}", k, prog.ops[k].unwrap_or("?"), bits(w, 0, 8), bits(w, 8, 8), bits(w, 20, 8), bits(w, 39, 8), w);
+                        }
+                    }
+                }
+            }
         }
     }
 }
