@@ -220,6 +220,10 @@ fn translate_with(prog: &Program, stop: Option<u32>) -> Option<Translation> {
                 looped = true;
             }
             Op::SYNC | Op::BRK => looped = true,
+            // Indirect branches: not drawn on the GPU yet (their
+            // translation does not match the interpreter); SL_GLSL_BRX=1
+            // tries it.
+            Op::BRX if std::env::var_os("SL_GLSL_BRX").is_none() => return None,
             // An indirect branch may land on any instruction.
             Op::BRX => {
                 labels.extend((0..code.len()).filter(|k| k % 4 != 0));
