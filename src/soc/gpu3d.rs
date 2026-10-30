@@ -39,8 +39,22 @@ const MAX_CODE: usize = 0x4000;
 /// Attribute space of a vertex (byte addresses 0..0x400).
 const ATTRS: usize = 0x100;
 
+#[path = "gpu3d_gl.rs"]
+mod gl;
+
+/// The host-GPU renderer: not tried yet, unavailable, or running.
+#[derive(Default)]
+enum HostGpu {
+    #[default]
+    Untried,
+    Off,
+    On(Box<gl::GlRenderer>),
+}
+
 #[derive(Default)]
 pub struct Renderer {
+    /// SL_HOST_GPU=1: pixel shading on the host's GPU.
+    host_gpu: HostGpu,
     /// Programs already surveyed (GPU VA).
     seen: HashSet<u64>,
     pub draws: u64,
@@ -767,6 +781,67 @@ fn equation(op: u32, s: f32, d: f32) -> f32 {
 }
 
 impl Renderer {
+    /// Shade on the host's GPU (SL_HOST_GPU=1). False: draw in software.
+    #[allow(clippy::too_many_arguments)]
+    fn host_gpu_draw(
+        &mut self,
+        ps: &Program,
+        rt: &RenderTarget,
+        tris: &[[usize; 3]],
+        screen: &[[f32; 3]],
+        outs: &[[f32; ATTRS]],
+        env: &PixelEnv,
+        blend: Option<[u32; 7]>,
+        bbox: (i32, i32, i32, i32),
+        surf: &mut [u8],
+    ) -> bool {
+        if matches!(self.host_gpu, HostGpu::Untried) {
+            self.host_gpu = if std::env::var("SL_HOST_GPU").is_ok_and(|v| v == "1") {
+                match gl::GlRenderer::new() {
+                    Ok(r) => HostGpu::On(Box::new(r)),
+                    Err(e) => {
+                        crate::warn!("GPU: no host GPU ({}); drawing in software", e);
+                        HostGpu::Off
+                    }
+                }
+            } else {
+                HostGpu::Off
+            };
+        }
+        let HostGpu::On(r) = &mut self.host_gpu else { return false };
+        // The triangles the software rasterizer would draw.
+        let list: Vec<[([f32; 3], &[f32]); 3]> = tris
+            .iter()
+            .filter_map(|t| {
+                if t.iter().any(|&v| v >= screen.len() || v >= outs.len()) {
+                    return None;
+                }
+                let p = t.map(|v| screen[v]);
+                let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
+                if area.abs() < 1e-6 || !area.is_finite() {
+                    return None;
+                }
+                Some(t.map(|v| (screen[v], &outs[v][..])))
+            })
+            .collect();
+        let (xlo, xhi, ylo, yhi) = bbox;
+        let offset = |x: u32, y: u32| rt.offset(x, y) as usize;
+        r.draw(gl::GlDraw {
+            ps,
+            ps_hash: data_hash(as_bytes(&ps.code)),
+            width: rt.pixels_wide(),
+            height: rt.height,
+            bgra: matches!(rt.format, 0xcf | 0xd0),
+            offset: &offset,
+            surf,
+            bbox: (xlo.max(0) as u32, xhi.max(0) as u32, ylo.max(0) as u32, yhi.max(0) as u32),
+            tris: list,
+            textures: &env.textures,
+            cbufs: &env.cbufs,
+            blend,
+        })
+    }
+
     fn survey(&mut self, va: u64, stage: usize, raw: &[u8], code: &[(usize, u64)], kind: u32) {
         if !self.seen.insert(va) {
             return;
@@ -1186,7 +1261,13 @@ impl Renderer {
                 crate::info!("texdbg:  v{} outputs {:x?}", k, nz);
             }
         }
-        for tri in &tris {
+        let on_host_gpu = debug_px.is_none()
+            && !debug_draw
+            && self.host_gpu_draw(&ps, &rt, &tris, &screen, &outs, &env, blend_on.then_some(b), (xlo, xhi, ylo, yhi), &mut surf);
+        if on_host_gpu {
+            self.pixels += ((xhi - xlo).max(0) * (yhi - ylo).max(0)) as u64;
+        }
+        for tri in tris.iter().filter(|_| !on_host_gpu) {
             let (Some(&i0), Some(&i1), Some(&i2)) = (tri.first(), tri.get(1), tri.get(2)) else { continue };
             if i2 >= screen.len() {
                 continue;
