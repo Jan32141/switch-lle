@@ -8,7 +8,7 @@
 
 use super::{bits, fimm20, imm20, imm32, Io, Op, Program, Thread, ALWAYS, RZ};
 use crate::jit::exec_mem::ExecMem;
-use crate::jit::x86::{cc, Alu, Emitter, RAX, RBX, RDI, RDX, RSI, R12, R13};
+use crate::jit::x86::{cc, Alu, Emitter, Shift, RAX, RBX, RDI, RDX, RSI, R12, R13};
 use std::ffi::c_void;
 use std::mem::offset_of;
 
@@ -126,6 +126,9 @@ struct Asm {
     fixups: Vec<(usize, usize)>,
     /// rel32 fields to point at the epilogue returning eax.
     to_exit: Vec<usize>,
+    /// rip-relative disp32 fields: to the code start (false) or to the
+    /// instruction offset table (true).
+    rip: Vec<(usize, bool)>,
     fma: bool,
 }
 
@@ -258,16 +261,12 @@ impl Asm {
     }
 }
 
-/// Compile `prog`, or None if it uses something only the interpreter
-/// handles (indirect branches). Off unless SL_SHADER_JIT=1 for now.
+/// Compile `prog`. Off unless SL_SHADER_JIT=1 for now.
 pub fn compile(prog: &Program) -> Option<Code> {
     if !std::env::var("SL_SHADER_JIT").is_ok_and(|v| v == "1") {
         return None;
     }
     let code = &prog.code;
-    if prog.kinds.iter().any(|&k| k == Op::BRX) {
-        return None;
-    }
     let target = |here: usize, i: u64| {
         let off = ((bits(i, 20, 24) as u32) << 8) as i32 >> 8;
         ((here as i64 + 1) * 8 + off as i64) as usize / 8
@@ -285,6 +284,7 @@ pub fn compile(prog: &Program) -> Option<Code> {
         at: vec![0; code.len() + 1],
         fixups: Vec::new(),
         to_exit: Vec::new(),
+        rip: Vec::new(),
         fma: is_x86_feature_detected!("fma"),
     };
     // Prologue: keep the thread in rbx and the context in r12 (rsp is 16
@@ -329,6 +329,20 @@ pub fn compile(prog: &Program) -> Option<Code> {
     for &p in &a.to_exit {
         a.e.code[p..p + 4].copy_from_slice(&((exit as i64 - (p as i64 + 4)) as i32).to_le_bytes());
     }
+    // BRX's table: each instruction word's code offset (u32).
+    while a.e.pos() % 4 != 0 {
+        a.raw(&[0xcc]);
+    }
+    let table = a.e.pos();
+    for k in 0..code.len() {
+        let t = if k % 4 == 0 { k + 1 } else { k };
+        let off = a.at[t.min(code.len())] as u32;
+        a.d32(off);
+    }
+    for &(p, to_table) in &a.rip {
+        let dest = if to_table { table } else { 0 };
+        a.e.code[p..p + 4].copy_from_slice(&((dest as i64 - (p as i64 + 4)) as i32).to_le_bytes());
+    }
     for &(p, t) in &a.fixups {
         // A target on a scheduling word runs from the next word; past the
         // end, the program is done.
@@ -365,7 +379,6 @@ fn emit(a: &mut Asm, prog: &Program, here: usize, i: u64, op: Op, target: &dyn F
         a.call_ctx(offset_of!(Ctx, cbuf));
         a.e.mov_rr(R13, RAX);
     }
-    let _ = prog;
     match op {
         Op::EXIT => a.ret_with(1),
         Op::KIL => {
@@ -387,6 +400,39 @@ fn emit(a: &mut Asm, prog: &Program, here: usize, i: u64, op: Op, target: &dyn F
                 a.e.bind(left);
             }
             a.jump(None, t);
+        }
+        Op::BRX => {
+            // Indirect: next instruction + Ra + offset (bytes), as the
+            // interpreter computes it; outside the program ends it.
+            let off = ((bits(i, 20, 24) as u32) << 8) as i32 >> 8;
+            a.load(ra, false, false);
+            a.e.movsxd_rr(RAX, RAX);
+            a.e.alu_ri64(Alu::Add, RAX, ((here as i64 + 1) * 8 + off as i64) as i32);
+            a.e.test_rr64(RAX, RAX);
+            let neg = a.e.jcc_fwd(cc::S);
+            a.e.shift_ri64(Shift::Shr, RAX, 3);
+            a.e.alu_ri64(Alu::Cmp, RAX, prog.code.len() as i32);
+            let inside = a.e.jcc_fwd(cc::B);
+            a.e.bind(neg);
+            a.ret_with(1);
+            a.e.bind(inside);
+            // Count it against the step budget (it may loop).
+            a.raw(&[0x41, 0xff]);
+            a.mem(1, R12, offset_of!(Ctx, budget) as i32);
+            let left = a.e.jcc_fwd(cc::NE);
+            a.ret_with(0);
+            a.e.bind(left);
+            a.raw(&[0x48, 0x8d, 0x0d]); // lea rcx, [rip + code start]
+            let p = a.e.pos();
+            a.d32(0);
+            a.rip.push((p, false));
+            a.raw(&[0x48, 0x8d, 0x15]); // lea rdx, [rip + table]
+            let p = a.e.pos();
+            a.d32(0);
+            a.rip.push((p, true));
+            a.raw(&[0x8b, 0x04, 0x82]); // mov eax, [rdx + rax*4]
+            a.raw(&[0x48, 0x01, 0xc1]); // add rcx, rax
+            a.raw(&[0xff, 0xe1]); // jmp rcx
         }
         Op::SSY => a.push(0, offset_of!(Ctx, ssy_n), target(here, i)),
         Op::PBK => a.push(16, offset_of!(Ctx, pbk_n), target(here, i)),
