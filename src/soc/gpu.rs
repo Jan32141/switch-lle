@@ -256,7 +256,14 @@ impl Gpu {
     /// with the overlay layer (notifications) blended over it while it is
     /// being drawn. (On hardware the layers are composited by VIC, which
     /// is not emulated.)
-    pub fn draw_target_rgb(&self, ctx: &mut Ctx) -> Option<(u32, u32, Vec<u8>)> {
+    pub fn draw_target_rgb(&mut self, ctx: &mut Ctx) -> Option<(u32, u32, Vec<u8>)> {
+        // A target whose address space is gone (its process exited) is
+        // forgotten rather than read through stale page tables.
+        let mapped = |ctx: &mut Ctx, t: Option<(super::maxwell3d::RenderTarget, u64)>| {
+            t.filter(|(rt, inst)| gmmu_translate(ctx, *inst, rt.va).is_some())
+        };
+        self.engines.last_draw_rt = mapped(ctx, self.engines.last_draw_rt);
+        self.engines.last_overlay_rt = mapped(ctx, self.engines.last_overlay_rt);
         let overlay = self.engines.last_overlay_rt.filter(|_| ctx.clock.us().saturating_sub(self.overlay_us) < 500_000);
         let Some((rt, inst)) = self.engines.last_draw_rt else {
             let (rt, inst) = overlay?;

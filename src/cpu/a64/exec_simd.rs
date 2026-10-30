@@ -1530,6 +1530,16 @@ impl Core {
             (true, 0b00000) => do_vec(self, &|a, _| if shr >= ebits { 0 } else { (a & m) >> shr }), // USHR
             (false, 0b00010) => do_vec(self, &|a, d| d.wrapping_add((sx(a, eb) >> shr.min(ebits - 1)) as u64)), // SSRA
             (true, 0b00010) => do_vec(self, &|a, d| d.wrapping_add(if shr >= ebits { 0 } else { (a & m) >> shr })), // USRA
+            (_, 0b00100) | (_, 0b00110) => {
+                // SRSHR / URSHR, and SRSRA / URSRA (accumulate): rounding
+                // shifts, computed wide so the rounding bit cannot overflow.
+                let acc = opcode == 0b00110;
+                let round = move |a: u64| -> u64 {
+                    let v: i128 = if u { (a & m) as i128 } else { sx(a, eb) as i128 };
+                    ((v + (1i128 << (shr - 1))) >> shr) as u64
+                };
+                do_vec(self, &|a, d| if acc { d.wrapping_add(round(a)) } else { round(a) })
+            }
             (false, 0b01010) => do_vec(self, &|a, _| a << shl), // SHL
             (true, 0b01010) => {
                 // SLI

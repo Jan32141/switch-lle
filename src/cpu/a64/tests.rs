@@ -951,3 +951,30 @@ fn simd_fp_pairwise() {
     assert_eq!((m.cores[0].vreg[12] >> 64) as u32, u32::MAX); // |3| >= |-2|
     assert_eq!((m.cores[0].vreg[12] >> 96) as u32, 0); // |4| < |10|
 }
+
+#[test]
+fn simd_rounding_shift_right() {
+    need_toolchain!();
+    // 0x4f1e2610 = srshr v16.8h, v16.8h, #2 (seen in the system setup).
+    let m = run("
+    _start:
+        mov x0, #0x0005
+        movk x0, #0xfffb, lsl #16
+        movk x0, #0x0006, lsl #32
+        movk x0, #0x7fff, lsl #48
+        fmov d16, x0
+        .inst 0x4f1e2610
+        fmov x1, d16
+        // ursra: d += round(a >> 2), unsigned
+        mov x2, #0x0007
+        fmov d3, x2
+        mov x4, #0x0100
+        fmov d5, x4
+        ursra v5.4h, v3.4h, #2
+        fmov x5, d5
+        hlt #0
+    ");
+    // 5 -> 1, -5 -> -1, 6 -> 2, 0x7fff -> 0x2000 (rounded, no overflow)
+    assert_eq!(x(&m, 1), 0x2000_0002_ffff_0001);
+    assert_eq!(x(&m, 5), 0x0102);
+}
