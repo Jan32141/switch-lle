@@ -262,17 +262,29 @@ impl Display {
             let mut src = vec![0u8; fb.source_size() as usize];
             read(fb.addr, &mut src);
             let bpp = fb.bytes_per_pixel() as usize;
+            let opaque = i == 0 || fb.opaque;
+            // The source offset is a column part plus a row part (in both
+            // layouts): look both up instead of computing per pixel.
+            let cols: Vec<usize> = (0..w).map(|x| fb.offset((x as u64 * fb.src_w as u64 / w as u64) as u32, 0) as usize).collect();
             for y in 0..h {
                 let sy = (y as u64 * fb.src_h as u64 / h as u64) as u32;
-                for x in 0..w {
-                    let sx = (x as u64 * fb.src_w as u64 / w as u64) as u32;
-                    let o = fb.offset(sx, sy) as usize;
+                let row = fb.offset(0, sy) as usize;
+                let line = &mut img[(y * w * 3) as usize..((y + 1) * w * 3) as usize];
+                for (x, &c) in cols.iter().enumerate() {
+                    let o = row + c;
                     let Some(p) = src.get(o..o + bpp) else { continue };
+                    let d = &mut line[x * 3..x * 3 + 3];
+                    if opaque && fb.depth == 13 {
+                        d.copy_from_slice(&p[..3]);
+                        continue;
+                    }
                     let [r, g, b, a] = fb.pixel(p, 0);
-                    let a = if i == 0 || fb.opaque { 255 } else { a as u32 };
-                    let d = ((y * w + x) * 3) as usize;
-                    for (c, v) in [r, g, b].into_iter().enumerate() {
-                        img[d + c] = ((v as u32 * a + img[d + c] as u32 * (255 - a)) / 255) as u8;
+                    let a = if opaque { 255 } else { a as u32 };
+                    if a == 0 {
+                        continue;
+                    }
+                    for (k, v) in [r, g, b].into_iter().enumerate() {
+                        d[k] = ((v as u32 * a + d[k] as u32 * (255 - a)) / 255) as u8;
                     }
                 }
             }
@@ -356,6 +368,14 @@ pub fn framebuffer_to_ppm(fb: &FbInfo, read: impl Fn(u64, &mut [u8])) -> Vec<u8>
 #[cfg(test)]
 mod pixel_tests {
     use super::*;
+
+    #[test]
+    fn block_linear_offsets_split_into_column_and_row() {
+        let fb = FbInfo { addr: 0, width: 720, height: 1280, stride: 5120, depth: 13, block_height: Some(16), scan_column: true, src_w: 1280, src_h: 720, layer_depth: 255, opaque: true };
+        for (x, y) in [(0, 0), (17, 9), (1279, 719), (640, 130), (63, 127)] {
+            assert_eq!(fb.offset(x, y), fb.offset(x, 0) + fb.offset(0, y), "({}, {})", x, y);
+        }
+    }
 
     #[test]
     fn sixteen_bit_framebuffers_decode() {

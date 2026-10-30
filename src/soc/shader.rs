@@ -216,6 +216,26 @@ pub struct Program {
 #[cfg(all(target_arch = "x86_64", unix))]
 mod jit;
 
+/// SL_SHADER_HIST=1: count the instructions the JIT hands to the
+/// interpreter, by opcode (see `hist_report`).
+fn hist_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SL_SHADER_HIST").is_some())
+}
+
+static HIST: std::sync::Mutex<Option<std::collections::HashMap<&'static str, u64>>> = std::sync::Mutex::new(None);
+
+fn hist_count(op: &'static str) {
+    *HIST.lock().unwrap().get_or_insert_with(Default::default).entry(op).or_default() += 1;
+}
+
+/// The most frequent interpreted instructions so far (SL_SHADER_HIST).
+pub fn hist_report() -> Vec<(&'static str, u64)> {
+    let mut v: Vec<_> = HIST.lock().unwrap().as_ref().map(|h| h.iter().map(|(k, v)| (*k, *v)).collect()).unwrap_or_default();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v
+}
+
 /// Run `prog` as native code where possible, else interpret it.
 pub fn run_fast<I: Io>(t: &mut Thread, prog: &Program, io: &mut I) -> bool {
     #[cfg(all(target_arch = "x86_64", unix))]

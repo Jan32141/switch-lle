@@ -36,6 +36,9 @@ unsafe extern "C" fn exec_helper<I: Io>(t: *mut Thread, c: *mut Ctx, here: u32) 
     let prog = unsafe { &*c.prog };
     let io = unsafe { &mut *(c.io as *mut I) };
     let here = here as usize;
+    if super::hist_enabled() {
+        super::hist_count(prog.ops[here].unwrap_or("?"));
+    }
     super::exec(t, prog, io, here, prog.code[here], prog.kinds[here]);
 }
 

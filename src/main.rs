@@ -988,6 +988,11 @@ fn main() -> ExitCode {
             }
         }
     }
+    let hist = switch_lle::soc::shader::hist_report();
+    if !hist.is_empty() {
+        let top: Vec<String> = hist.iter().take(25).map(|(op, n)| format!("{} {}", op, n)).collect();
+        eprintln!("     shader instructions interpreted: {}", top.join(", "));
+    }
     if std::env::var_os("SL_DC_DUMP").is_some() {
         let mc = &m.bus.dev.mc;
         eprintln!("     MC SMMU DC ASID {:#x}, DCB ASID {:#x}", switch_lle::soc::Mmio::peek(mc, 0x240), switch_lle::soc::Mmio::peek(mc, 0x244));
