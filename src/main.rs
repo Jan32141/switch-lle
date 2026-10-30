@@ -510,6 +510,15 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
             n += 1;
             let path = PathBuf::from(format!("{}-{:04}.{}", stem.display(), n, ext));
             let shot = dump_framebuffer(m, &path, o.fb_raw);
+            // SL_CORES=1: what each A57 core is doing (EL, ASID, PC, WFI).
+            if std::env::var_os("SL_CORES").is_some() {
+                let cores: Vec<String> = m
+                    .cores
+                    .iter()
+                    .map(|c| format!("EL{} asid {:#x} pc {:#x}{}", c.el, c.cur_asid(), c.pc, if c.halted { " (wfi)" } else { "" }))
+                    .collect();
+                eprintln!("[cores] {}", cores.join(" | "));
+            }
             eprintln!(
                 "[snap ] t={} ms bpmp pc {:#010x} -> {}",
                 m.bus.clock.us() / 1000,
