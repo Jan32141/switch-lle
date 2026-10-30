@@ -42,6 +42,17 @@ pub const WIN_POSITION: u32 = 0x704 * 4;
 const WIN_OPTIONS_ENABLE: u32 = 1 << 30;
 pub const NUM_WINDOWS: usize = 4;
 pub const WINBUF_START_ADDR: u32 = 0x800 * 4;
+/// DC_WIN_PRESCALED_SIZE: [14:0] bytes per source line, [28:16] lines.
+const WIN_PRESCALED_SIZE: u32 = 0x706 * 4;
+/// DC_WIN_BLEND_LAYER_CONTROL: [7:0] layer depth (255 = bottom), [24]
+/// blend bypass (opaque).
+const WIN_BLEND_LAYER_CONTROL: u32 = 0x716 * 4;
+/// DC_WINBUF_SURFACE_KIND: [1:0] 0 pitch, 2 block linear; [6:4] log2 GOBs
+/// per block.
+const WINBUF_SURFACE_KIND: u32 = 0x80b * 4;
+/// WIN_OPTIONS [4]: scan column (the source is read column by column: the
+/// 90 degree rotation for the Switch's portrait-mounted panel).
+const WIN_OPTIONS_SCAN_COLUMN: u32 = 1 << 4;
 
 pub struct Display {
     regs: RegFile,
@@ -59,9 +70,36 @@ pub struct FbInfo {
     pub height: u32,
     pub stride: u32,
     pub depth: u32,
+    /// Block linear: GOBs per block (else pitch).
+    pub block_height: Option<u32>,
+    /// Read column by column (the source is the landscape picture).
+    pub scan_column: bool,
+    /// Source size in pixels (columns, rows), before scaling.
+    pub src_w: u32,
+    pub src_h: u32,
+    /// Layer depth (255 = bottom) and whether blending is bypassed.
+    pub layer_depth: u32,
+    pub opaque: bool,
 }
 
 impl FbInfo {
+    /// Byte offset of source pixel (x, y).
+    pub fn offset(&self, x: u32, y: u32) -> u64 {
+        let xb = x * self.bytes_per_pixel();
+        match self.block_height {
+            Some(bh) => super::maxwell3d::block_linear_offset(xb, y, self.stride.div_ceil(64), bh),
+            None => y as u64 * self.stride as u64 + xb as u64,
+        }
+    }
+
+    /// Bytes the source occupies.
+    pub fn source_size(&self) -> u64 {
+        match self.block_height {
+            Some(bh) => self.stride.div_ceil(64) as u64 * 512 * bh as u64 * self.src_h.div_ceil(8 * bh) as u64,
+            None => self.stride as u64 * self.src_h as u64,
+        }
+    }
+
     /// Bytes per pixel of the colour depth: 16-bit formats (4..=7) or
     /// 32-bit ones.
     pub fn bytes_per_pixel(&self) -> u32 {
@@ -132,7 +170,32 @@ impl Display {
             0 => width * if (4..=7).contains(&depth) { 2 } else { 4 },
             s => s,
         };
-        Some(FbInfo { addr, width, height, stride, depth })
+        let bpp = if (4..=7).contains(&depth) { 2 } else { 4 };
+        let kind = r.get(WINBUF_SURFACE_KIND);
+        let block_height = (kind & 3 == 2).then(|| 1 << ((kind >> 4) & 7));
+        let scan_column = r.get(WIN_OPTIONS) & WIN_OPTIONS_SCAN_COLUMN != 0;
+        let pre = r.get(WIN_PRESCALED_SIZE);
+        let (pre_px, pre_lines) = ((pre & 0x7fff) / bpp, (pre >> 16) & 0x1fff);
+        let (src_w, src_h) = match (pre_px, pre_lines) {
+            (0, _) | (_, 0) => (width, height),
+            // Scanning columns, a line of the window is a source column.
+            _ if scan_column => (pre_lines, pre_px),
+            _ => (pre_px, pre_lines),
+        };
+        let blend = r.get(WIN_BLEND_LAYER_CONTROL);
+        Some(FbInfo {
+            addr,
+            width,
+            height,
+            stride,
+            depth,
+            block_height,
+            scan_column,
+            src_w,
+            src_h,
+            layer_depth: blend & 0xff,
+            opaque: blend & (1 << 24) != 0,
+        })
     }
 
     /// Window `w`'s non-zero registers (word index, value), for logs.
@@ -154,6 +217,9 @@ impl Display {
                 self.framebuffer(w).map(|fb| (fb, pos & 0x1fff, (pos >> 16) & 0x1fff))
             })
             .collect();
+        if wins.iter().any(|(fb, _, _)| fb.scan_column) {
+            return Some(Self::composite_landscape(wins.into_iter().map(|w| w.0).collect(), read));
+        }
         let width = wins.iter().map(|(f, x, _)| f.width + x).max()?;
         let height = wins.iter().map(|(f, _, y)| f.height + y).max()?;
         let mut img = vec![0u8; (width * height * 3) as usize];
@@ -173,6 +239,39 @@ impl Display {
             }
         }
         Some((width, height, img))
+    }
+}
+
+impl Display {
+    /// Horizon's layout: full-screen windows scanned by column from
+    /// landscape buffers. Compose the buffers as the landscape picture the
+    /// user sees, bottom layer first, each scaled to the screen.
+    fn composite_landscape(mut wins: Vec<FbInfo>, read: impl Fn(u64, &mut [u8])) -> (u32, u32, Vec<u8>) {
+        // A scanned line is a source column: the screen is (lines, pixels).
+        let w = wins.iter().map(|f| f.height).max().unwrap_or(0);
+        let h = wins.iter().map(|f| f.width).max().unwrap_or(0);
+        wins.sort_by_key(|f| std::cmp::Reverse(f.layer_depth));
+        let mut img = vec![0u8; (w * h * 3) as usize];
+        for (i, fb) in wins.iter().enumerate() {
+            let mut src = vec![0u8; fb.source_size() as usize];
+            read(fb.addr, &mut src);
+            let bpp = fb.bytes_per_pixel() as usize;
+            for y in 0..h {
+                let sy = (y as u64 * fb.src_h as u64 / h as u64) as u32;
+                for x in 0..w {
+                    let sx = (x as u64 * fb.src_w as u64 / w as u64) as u32;
+                    let o = fb.offset(sx, sy) as usize;
+                    let Some(p) = src.get(o..o + bpp) else { continue };
+                    let [r, g, b, a] = fb.pixel(p, 0);
+                    let a = if i == 0 || fb.opaque { 255 } else { a as u32 };
+                    let d = ((y * w + x) * 3) as usize;
+                    for (c, v) in [r, g, b].into_iter().enumerate() {
+                        img[d + c] = ((v as u32 * a + img[d + c] as u32 * (255 - a)) / 255) as u8;
+                    }
+                }
+            }
+        }
+        (w, h, img)
     }
 }
 
@@ -254,7 +353,7 @@ mod pixel_tests {
 
     #[test]
     fn sixteen_bit_framebuffers_decode() {
-        let fb = FbInfo { addr: 0, width: 2, height: 1, stride: 4, depth: 6 };
+        let fb = FbInfo { addr: 0, width: 2, height: 1, stride: 4, depth: 6, block_height: None, scan_column: false, src_w: 2, src_h: 1, layer_depth: 0, opaque: true };
         // RGB565: pure red, then pure blue; a third pixel is past the line.
         let line = [0x00, 0xf8, 0x1f, 0x00];
         assert_eq!(fb.pixel(&line, 0), [255, 0, 0, 255]);

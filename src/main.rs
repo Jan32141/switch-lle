@@ -365,8 +365,24 @@ fn dump_framebuffer(m: &switch_lle::machine::Machine, path: &std::path::Path, ra
 
 /// The picture on the emulated screen as (width, height, RGB).
 fn screen_rgb(m: &switch_lle::machine::Machine, raw: bool) -> Option<(u32, u32, Vec<u8>)> {
-    let read = |a, out: &mut [u8]| m.bus.read_bytes(a, out);
-    let (w, h, rgb) = m.bus.dev.display[0].composite(read).or_else(|| m.bus.dev.display[1].composite(read))?;
+    // The display controllers are SMMU clients (swgroups DC and DCB).
+    let read = |d: usize| {
+        let pds = m.bus.dev.mc.smmu_client_pd([0x240, 0x244][d]);
+        move |a: u64, out: &mut [u8]| {
+            let Some(pds) = pds else { return m.bus.read_bytes(a, out) };
+            let mut done = 0;
+            while done < out.len() {
+                let va = a + done as u64;
+                let n = ((0x1000 - (va & 0xfff)) as usize).min(out.len() - done);
+                match switch_lle::soc::mc::smmu_translate(&m.bus.mem, pds[(va >> 32) as usize & 3], va & 0xffff_ffff) {
+                    Some(pa) => m.bus.read_bytes(pa, &mut out[done..done + n]),
+                    None => out[done..done + n].fill(0),
+                }
+                done += n;
+            }
+        }
+    };
+    let (w, h, rgb) = m.bus.dev.display[0].composite(read(0)).or_else(|| m.bus.dev.display[1].composite(read(1)))?;
     // The panel is mounted rotated: show portrait scan-out as the landscape
     // picture the user sees (portrait row 1279-x, column y = screen (x, y)).
     let (w, h, rgb) = if raw || w >= h {
