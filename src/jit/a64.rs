@@ -1000,7 +1000,7 @@ impl Translator<'_> {
         // LDAR / STLR (and the byte / halfword forms): ordinary loads and
         // stores here, where cores run one at a time; translated as LDR /
         // STR [Xn] of the same size.
-        if i & 0x3fa0_fc00 == 0x089f_fc00 {
+        if i & 0x3fbf_fc00 == 0x089f_fc00 {
             let ldr = (i & 0xc000_0000) | 0x3900_0000 | (i & 0x0040_0000) | (i & 0x3ff);
             return self.ldst(ldr, pc, idx);
         }

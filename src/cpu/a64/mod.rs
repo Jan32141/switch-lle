@@ -577,6 +577,12 @@ impl Core {
             self.stopped = true;
             return Err(Abort);
         }
+        // An exception return clears the local exclusive monitor
+        // (ClearExclusiveLocal in AArch64.ExceptionReturn): a reservation
+        // left by an interrupted or abandoned LDXR does not outlive it.
+        if bus.exclusive[self.id] != crate::bus::NO_EXCLUSIVE {
+            bus.set_exclusive(self.id, crate::bus::NO_EXCLUSIVE);
+        }
         let new_el = ((spsr >> 2) & 3) as u8;
         if new_el == 1 && self.el == 3 {
             if let Some((fid, pc)) = self.pending_smc.take() {

@@ -424,3 +424,15 @@ fn random_a64_memory_blocks_match_interpreter() {
         a64_compare(&code, seed, true);
     }
 }
+
+#[test]
+fn a64_load_acquire_store_release() {
+    // ldarb w5, [x1]; stlr w6, [x2]; ldar x7, [x3]; ldarh w8, [x0]; hlt #0
+    let code = [0x08df_fc25, 0x889f_fc46, 0xc8df_fc67, 0x48df_fc08, 0xd440_0000];
+    for seed in 0..8 {
+        a64_compare(&code, seed, true);
+    }
+    if std::env::var_os("SL_JIT_HIST").is_some() {
+        eprint!("{}", super::a64::hist_report());
+    }
+}
