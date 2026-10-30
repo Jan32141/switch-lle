@@ -725,7 +725,14 @@ impl Core {
                 }
             }
             if let Some((pc, t)) = self.trace_el0_at {
-                if pc == self.pc {
+                // --trace-el0-at 0: start once the Wi-Fi firmware stand-in
+                // sees the ioctl named by SL_TRACE_AFTER_IOCTL.
+                let hit = if pc == 0 {
+                    crate::soc::brcm_fw::TRACE_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed)
+                } else {
+                    pc == self.pc
+                };
+                if hit {
                     crate::info!("core{}: EL0 trace starts at {:#x}", self.id, pc);
                     bus.trace_el0_on = Some(t);
                 }
@@ -787,6 +794,14 @@ impl Core {
                 let pc = self.pc;
                 for (va, len) in self.dumps.iter().filter(|d| d.0 == pc).map(|d| (d.1, d.2)).collect::<Vec<_>>() {
                     let b = self.read_el0_bytes(bus, va, len);
+                    if len > 4096 {
+                        // Large dumps (code): once, to dump_<va>.bin.
+                        let path = format!("dump_{:x}.bin", va);
+                        let _ = std::fs::write(&path, &b);
+                        crate::info!("dump pc {:#x}: {:#x} bytes at {:#x} -> {}", pc, b.len(), va, path);
+                        self.dumps.retain(|d| !(d.0 == pc && d.1 == va));
+                        continue;
+                    }
                     for (i, row) in b.chunks(32).enumerate() {
                         let hex: Vec<String> = row.iter().map(|x| format!("{:02x}", x)).collect();
                         crate::info!("dump pc {:#x} {:#x}: {}", pc, va + 32 * i as u64, hex.join(" "));

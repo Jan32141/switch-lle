@@ -36,11 +36,15 @@ const RXBUF_POST: u8 = 0x11;
 const WL_EVENT: u8 = 0xe;
 
 // Events and their status values.
+const WLC_E_IF: u32 = 54;
 const WLC_E_ESCAN_RESULT: u32 = 69;
 const WLC_E_STATUS_SUCCESS: u32 = 0;
 const WLC_E_STATUS_PARTIAL: u32 = 8;
 
 /// The network a scan finds.
+/// Set when the ioctl named by SL_TRACE_AFTER_IOCTL arrives (debugging).
+pub static TRACE_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub const FAKE_SSID: &[u8] = b"switch-lle";
 const FAKE_BSSID: [u8; 6] = [0x02, 0x53, 0x4c, 0x4c, 0x45, 0x01];
 const FAKE_CHANNEL: u8 = 6;
@@ -53,6 +57,7 @@ const RING_MEM_SIZE: u32 = 16;
 
 // wl ioctls.
 const WLC_GET_VERSION: u32 = 1;
+const WLC_UP: u32 = 2;
 const WLC_GET_REVINFO: u32 = 98;
 const WLC_GET_VAR: u32 = 262;
 const WLC_SET_VAR: u32 = 263;
@@ -328,7 +333,7 @@ impl Firmware {
             f.extend_from_slice(&0u32.to_be_bytes()); // reason
             f.extend_from_slice(&0u32.to_be_bytes()); // auth type
             f.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            f.extend_from_slice(&FAKE_BSSID);
+            f.extend_from_slice(if ty == WLC_E_ESCAN_RESULT { &FAKE_BSSID } else { &self.mac });
             let mut ifname = [0u8; 16];
             ifname[..4].copy_from_slice(b"wlan");
             f.extend_from_slice(&ifname);
@@ -366,6 +371,9 @@ impl Firmware {
 
     /// Answer a wl ioctl: (status, output data).
     fn ioctl(&mut self, cmd: u32, input: &[u8]) -> (i16, Vec<u8>) {
+        if std::env::var("SL_TRACE_AFTER_IOCTL").is_ok_and(|v| v.parse() == Ok(cmd)) {
+            TRACE_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let end = input.iter().position(|&b| b == 0).unwrap_or(input.len());
         let name = if cmd == WLC_GET_VAR || cmd == WLC_SET_VAR {
             String::from_utf8_lossy(&input[..end]).into_owned()
@@ -392,6 +400,14 @@ impl Firmware {
                 out.iter_mut().for_each(|b| *b = 0);
                 let n = v.len().min(out.len());
                 out[..n].copy_from_slice(&v[..n]);
+            }
+            (WLC_UP, _) => {
+                // The firmware announces the primary interface; wlan's
+                // driver turns that into CTRL-EVENT-INTERFACE-UP and only
+                // then finishes bringing the interface up. Data:
+                // wl_event_data_if (ifidx, opcode 1 = add, reserved,
+                // bssidx, role).
+                self.pending_events.push_back((WLC_E_IF, WLC_E_STATUS_SUCCESS, vec![0, 1, 0, 0, 0]));
             }
             // Odd ioctls above WLC_GET_VERSION set what the one below gets.
             (c, _) if c > WLC_GET_VERSION && c % 2 == 0 && c < WLC_GET_VAR && !input.is_empty() => {

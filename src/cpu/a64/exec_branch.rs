@@ -117,7 +117,7 @@ impl Core {
                             let tid = u64::from_le_bytes(b[0x10..0x18].try_into().unwrap());
                             extra = format!(" \"{}\" program {:016x}", String::from_utf8_lossy(&b[..end]), tid);
                         }
-                    } else if imm == 0x1c && self.x[3] == u64::MAX {
+                    } else if (imm == 0x1c || imm == 0x18 && self.x[2] == 0) && self.x[3] == u64::MAX {
                         // A wait without timeout: who waits (frame chain).
                         extra = format!(" lr {:#x} bt", self.x[30]);
                         let mut fp = self.x[29];
