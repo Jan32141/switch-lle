@@ -91,6 +91,9 @@ impl Uart {
     /// Advance the rail's line timing to `now` (microseconds).
     pub fn tick(&mut self, now: u64) {
         self.now_us = now;
+        if let Some(jc) = self.joycon.as_mut() {
+            jc.now_us = now;
+        }
         while let Some(&(t, b)) = self.rx_sched.front() {
             if t > now {
                 break;

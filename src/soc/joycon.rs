@@ -35,6 +35,60 @@ pub struct JoyCon {
     /// Pairing state (subcommand 0x01): the host's Bluetooth address (big
     /// endian) once paired; kept in the SPI pairing area at 0x2000.
     host_addr: Option<[u8; 6]>,
+    /// Scripted presses (SL_PRESS): (from, until) in emulated
+    /// microseconds, and the buttons held meanwhile.
+    script: Vec<(u64, u64, Buttons)>,
+    /// Emulated time (microseconds), kept by the UART.
+    pub now_us: u64,
+}
+
+/// Bits of a named button: (right byte, shared byte, left byte).
+fn button_bits(name: &str) -> Option<(u8, u8, u8)> {
+    Some(match name.to_ascii_uppercase().as_str() {
+        "Y" => (0x01, 0, 0),
+        "X" => (0x02, 0, 0),
+        "B" => (0x04, 0, 0),
+        "A" => (0x08, 0, 0),
+        "R" => (0x40, 0, 0),
+        "ZR" => (0x80, 0, 0),
+        "MINUS" | "-" => (0, 0x01, 0),
+        "PLUS" | "+" => (0, 0x02, 0),
+        "RSTICK" => (0, 0x04, 0),
+        "LSTICK" => (0, 0x08, 0),
+        "HOME" => (0, 0x10, 0),
+        "CAPTURE" => (0, 0x20, 0),
+        "DOWN" => (0, 0, 0x01),
+        "UP" => (0, 0, 0x02),
+        "RIGHT" => (0, 0, 0x04),
+        "LEFT" => (0, 0, 0x08),
+        "L" => (0, 0, 0x40),
+        "ZL" => (0, 0, 0x80),
+        _ => return None,
+    })
+}
+
+/// Parse SL_PRESS: comma-separated `<emulated ms>:<button>[+<button>...]`
+/// entries, each held for 150 ms.
+fn parse_script(spec: &str) -> Vec<(u64, u64, Buttons)> {
+    let mut v = Vec::new();
+    for item in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((ms, names)) = item.split_once(':') else { continue };
+        let Ok(ms) = ms.trim().parse::<f64>() else { continue };
+        let mut b = Buttons::default();
+        for n in names.split('+') {
+            match button_bits(n.trim()) {
+                Some((r, s, l)) => {
+                    b.right |= r;
+                    b.shared |= s;
+                    b.left |= l;
+                }
+                None => crate::warn!("SL_PRESS: unknown button {:?}", n),
+            }
+        }
+        let from = (ms * 1000.0) as u64;
+        v.push((from, from + 150_000, b));
+    }
+    v
 }
 
 /// The Long Term Key this Joy-Con hands out when paired.
@@ -66,7 +120,8 @@ fn packet(cmd: u8, subcmd: u8, status: u8, payload: &[u8]) -> Vec<u8> {
 
 impl JoyCon {
     pub fn new(right: bool) -> JoyCon {
-        JoyCon { right, inbuf: Vec::new(), timer: 0, buttons: Buttons::default(), stick: (0x800, 0x800), packets: 0, host_addr: None }
+        let script = std::env::var("SL_PRESS").map(|s| parse_script(&s)).unwrap_or_default();
+        JoyCon { right, inbuf: Vec::new(), timer: 0, buttons: Buttons::default(), stick: (0x800, 0x800), packets: 0, host_addr: None, script, now_us: 0 }
     }
 
     fn mac(&self) -> [u8; 6] {
@@ -138,7 +193,25 @@ impl JoyCon {
     /// connection, buttons, sticks, vibrator.
     fn report_head(&mut self, id: u8) -> Vec<u8> {
         self.timer = self.timer.wrapping_add(1);
-        let b = self.buttons;
+        let mut b = self.buttons;
+        for &(from, until, s) in &self.script {
+            if (from..until).contains(&self.now_us) {
+                b.right |= s.right;
+                b.shared |= s.shared;
+                b.left |= s.left;
+            }
+        }
+        // Each Joy-Con reports only its own buttons.
+        if self.right {
+            b.left = 0;
+            b.shared &= 0x16;
+        } else {
+            b.right = 0;
+            b.shared &= 0x29;
+        }
+        if b != Buttons::default() && self.timer % 32 == 0 {
+            crate::info!("joycon {}: buttons {:02x} {:02x} {:02x} at {} ms", if self.right { "R" } else { "L" }, b.right, b.shared, b.left, self.now_us / 1000);
+        }
         let (x, y) = self.stick;
         let st = [(x & 0xff) as u8, ((x >> 8) & 0xf) as u8 | ((y & 0xf) << 4) as u8, (y >> 4) as u8];
         let centre = [0x00, 0x08, 0x80];
