@@ -419,8 +419,16 @@ fn screen_rgb(m: &switch_lle::machine::Machine, raw: bool) -> Option<(u32, u32, 
 fn run_with_profile(m: &mut switch_lle::machine::Machine, o: &Options) -> StopReason {
     use std::collections::HashMap;
     let mut hist: HashMap<(String, u64), u64> = HashMap::new();
+    // SL_PROFILE_FROM=<n>: run the first n instructions unsampled (to
+    // profile a later phase, such as the HOME menu).
+    if let Some(from) = std::env::var("SL_PROFILE_FROM").ok().and_then(|v| v.parse::<f64>().ok()) {
+        let r = m.run(Some(from as u64));
+        if r != StopReason::InstructionLimit {
+            return r;
+        }
+    }
     let r = loop {
-        let limit = m.total_instructions() + 997;
+        let limit = m.total_instructions() + 9973;
         let limit = o.max_instr.map_or(limit, |max| limit.min(max));
         let r = m.run(Some(limit));
         if !m.bpmp.halted {

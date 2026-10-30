@@ -32,6 +32,17 @@ pub enum StopReason {
 /// Display refresh period (60 Hz).
 const VBLANK_PERIOD_US: u64 = 16_667;
 
+/// The display's refresh period: SL_REFRESH_HZ (default 60). Horizon draws
+/// a frame per refresh, so a lower rate leaves more host time per frame
+/// when drawing is the bottleneck.
+fn vblank_period_us() -> u64 {
+    static P: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        let hz: u64 = std::env::var("SL_REFRESH_HZ").ok().and_then(|v| v.parse().ok()).unwrap_or(60).clamp(1, 240);
+        1_000_000 / hz
+    })
+}
+
 pub struct Machine {
     pub bus: Bus,
     pub bpmp: Arm7,
@@ -182,7 +193,7 @@ impl Machine {
         }
         let now = self.bus.clock.us();
         if now >= self.next_vblank_us {
-            self.next_vblank_us = now + VBLANK_PERIOD_US;
+            self.next_vblank_us = now + vblank_period_us();
             self.bus.dev.vblank();
         }
         let count = self.bus.clock.cntpct();
