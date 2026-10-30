@@ -10,7 +10,7 @@ pub struct CodePages {
     pub dirty: Vec<u32>,
     /// Fast check: is any page marked at all?
     pub active: bool,
-    /// Number of `mark` calls so far.
+    /// Number of pages newly marked so far.
     pub marks: u64,
 }
 
@@ -26,10 +26,16 @@ impl CodePages {
         self.bits.as_ptr()
     }
 
+    /// Watch `page`. `marks` counts newly watched pages only: users flush
+    /// fast paths when it changes, which a page already watched does not
+    /// need.
     pub fn mark(&mut self, page: u32) {
-        self.marks += 1;
         if (page as usize) < PAGES {
-            self.bits[page as usize >> 6] |= 1 << (page & 63);
+            let (w, bit) = (page as usize >> 6, 1u64 << (page & 63));
+            if self.bits[w] & bit == 0 {
+                self.marks += 1;
+                self.bits[w] |= bit;
+            }
             self.active = true;
         }
     }

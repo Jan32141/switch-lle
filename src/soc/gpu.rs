@@ -234,6 +234,9 @@ impl Gpu {
     fn run_actions(&mut self, inst: u64, ctx: &mut Ctx) {
         for a in std::mem::take(&mut self.engines.actions) {
             match a {
+                // A pattern as long as the fill is data (constant buffer
+                // uploads): write it as is.
+                super::maxwell3d::Action::Fill { va, size, pattern } if pattern.len() as u64 == size => gpu_write(ctx, inst, va, &pattern),
                 super::maxwell3d::Action::Fill { va, size, pattern } => gpu_fill(ctx, inst, va, size, &pattern),
                 super::maxwell3d::Action::Draw { regs, cbufs, instance } => self.renderer.draw(ctx, inst, &regs, &cbufs, instance),
             }

@@ -60,16 +60,28 @@ pub struct Renderer {
     shaded_draws: u64,
     /// Host copies of render targets by address (see `draw_inner`).
     surfaces: HashMap<u64, Vec<u8>>,
-    /// Decoded shader programs by address, with a hash of their code.
-    programs: HashMap<u64, (u64, Arc<Program>)>,
+    /// Decoded shader programs by address, with a hash of their code, the
+    /// instance block they were read through and their physical pages
+    /// (watched like texture pages: unwritten means unchanged).
+    programs: HashMap<u64, (u64, Arc<Program>, u64, Watched)>,
     /// Decoded textures kept across draws (see `TexStore`).
     textures: TexStore,
+    /// Constant buffers kept across draws (see `CbStore`).
+    cbufs_kept: CbStore,
+    /// Write generations of the pages the stores above watch.
+    page_gens: PageGens,
 }
+
+/// Constant buffers by (instance block, address, size): the words, their
+/// hash and the physical pages they were read from. The pages stay
+/// watched (as for `TexStore`) until written, so an unchanged buffer is
+/// neither read nor hashed again.
+type CbStore = HashMap<(u64, u64, u32), (Arc<Vec<u32>>, u64, Watched)>;
 
 /// Decoded textures by (texture header, sampler words): each with a hash
 /// of the data it was decoded from, so a texture rewritten in memory is
 /// decoded again.
-type TexStore = HashMap<([u32; 8], [u32; 2]), (u64, Arc<Texture>, Vec<u64>)>;
+type TexStore = HashMap<([u32; 8], [u32; 2]), (u64, Arc<Texture>, Watched)>;
 
 /// The physical pages behind `size` bytes at GPU address `va` (empty if
 /// any is unmapped).
@@ -84,6 +96,48 @@ fn phys_pages(ctx: &mut Ctx, inst: u64, va: u64, size: u64) -> Vec<u64> {
         a += 0x1000;
     }
     pages
+}
+
+/// Physical pages a cached item (texture, constant buffer, program) was
+/// read from, each with its write generation at the time.
+type Watched = Vec<(u64, u32)>;
+
+/// Write generations of watched pages. A watched page that is written
+/// stops being watched (`CodePages`) and its generation goes up, so an item
+/// read before is stale even after another item on the same page watches
+/// it again.
+#[derive(Default)]
+struct PageGens(HashMap<u64, u32>);
+
+impl PageGens {
+    /// Count the watched pages written since the last call.
+    fn absorb(&mut self, ctx: &mut Ctx) {
+        for p in ctx.mem.gpu_pages.dirty.drain(..) {
+            *self.0.entry(p as u64).or_default() += 1;
+        }
+    }
+
+    fn gen(&self, page: u64) -> u32 {
+        self.0.get(&page).copied().unwrap_or(0)
+    }
+
+    /// Watch `pages` (just read) for writes.
+    fn watch(&mut self, ctx: &mut Ctx, pages: Vec<u64>) -> Watched {
+        self.absorb(ctx);
+        pages
+            .into_iter()
+            .map(|p| {
+                ctx.mem.gpu_pages.mark(p as u32);
+                (p, self.gen(p))
+            })
+            .collect()
+    }
+
+    /// Whether nothing was written to `w` since it was watched.
+    fn unwritten(&mut self, ctx: &mut Ctx, w: &Watched) -> bool {
+        self.absorb(ctx);
+        !w.is_empty() && w.iter().all(|&(p, g)| ctx.mem.gpu_pages.is_marked(p) && self.gen(p) == g)
+    }
 }
 
 /// A fast (non-cryptographic) hash of texture data.
@@ -159,7 +213,9 @@ struct DrawIo<'a, 'c> {
     regs: &'a [u32],
     /// Constant buffers of the current stage, read lazily: slot -> words.
     cbufs: &'a HashMap<(u32, u32), (u64, u32)>,
-    cb_cache: HashMap<(u32, u32), Vec<u32>>,
+    cb_cache: HashMap<(u32, u32), (Arc<Vec<u32>>, u64)>,
+    cb_store: &'a mut CbStore,
+    gens: &'a mut PageGens,
     stage: u32,
     tex_cache: HashMap<u32, Option<Arc<Texture>>>,
     tex_store: &'a mut TexStore,
@@ -175,20 +231,42 @@ struct DrawIo<'a, 'c> {
 }
 
 impl DrawIo<'_, '_> {
-    fn cbuf_words(&mut self, slot: u32) -> &Vec<u32> {
+    /// The current stage's constant buffer `slot` and a hash of it.
+    fn cbuf_entry(&mut self, slot: u32) -> &(Arc<Vec<u32>>, u64) {
         let key = (self.stage, slot);
         if !self.cb_cache.contains_key(&key) {
-            let words = match self.cbufs.get(&key) {
+            let entry = match self.cbufs.get(&key) {
                 Some(&(va, size)) => {
-                    let mut raw = vec![0u8; size.min(0x10000) as usize];
-                    gpu_read(self.ctx, self.inst, va, &mut raw);
-                    raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+                    let size = size.min(0x10000);
+                    let k = (self.inst, va, size);
+                    let cached = self.cb_store.get(&k).map(|(w, h, watched)| (w.clone(), *h, watched.clone()));
+                    match cached {
+                        Some((w, h, watched)) if self.gens.unwritten(self.ctx, &watched) => (w, h),
+                        _ => {
+                            let mut raw = vec![0u8; size as usize];
+                            gpu_read(self.ctx, self.inst, va, &mut raw);
+                            let hash = data_hash(&raw);
+                            let words: Arc<Vec<u32>> =
+                                Arc::new(raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect());
+                            let pages = phys_pages(self.ctx, self.inst, va, size as u64);
+                            let pages = self.gens.watch(self.ctx, pages);
+                            if self.cb_store.len() >= 4096 {
+                                self.cb_store.clear();
+                            }
+                            self.cb_store.insert(k, (words.clone(), hash, pages));
+                            (words, hash)
+                        }
+                    }
                 }
-                None => Vec::new(),
+                None => (Arc::default(), 0),
             };
-            self.cb_cache.insert(key, words);
+            self.cb_cache.insert(key, entry);
         }
         &self.cb_cache[&key]
+    }
+
+    fn cbuf_words(&mut self, slot: u32) -> &[u32] {
+        &self.cbuf_entry(slot).0
     }
 
     fn texture(&mut self, handle: u32) -> Option<&Texture> {
@@ -236,18 +314,17 @@ impl DrawIo<'_, '_> {
         let key = (w, [s[0], s[1]]);
         // Unwritten since it was decoded (every page still watched): reuse
         // without reading it.
-        if let Some((_, t, pages)) = self.tex_store.get(&key) {
-            if !pages.is_empty() && pages.iter().all(|&p| self.ctx.mem.gpu_pages.is_marked(p)) {
-                return Some(t.clone());
+        if let Some((_, t, watched)) = self.tex_store.get(&key) {
+            let (t, watched) = (t.clone(), watched.clone());
+            if self.gens.unwritten(self.ctx, &watched) {
+                return Some(t);
             }
         }
         let mut data = vec![0u8; size as usize];
         gpu_read(self.ctx, self.inst, va, &mut data);
         let hash = data_hash(&data);
         let pages = phys_pages(self.ctx, self.inst, va, size);
-        for &p in &pages {
-            self.ctx.mem.gpu_pages.mark(p as u32);
-        }
+        let pages = self.gens.watch(self.ctx, pages);
         if let Some((h, t, watched)) = self.tex_store.get_mut(&key) {
             if *h == hash {
                 *watched = pages;
@@ -548,8 +625,9 @@ impl Io for DrawIo<'_, '_> {
 /// What the pixel shader reads, loaded before shading.
 #[derive(Default)]
 struct PixelEnv {
-    /// Indexed by slot (shaders name at most 18).
-    cbufs: Vec<Vec<u32>>,
+    /// Indexed by slot (shaders name at most 18), with their hashes.
+    cbufs: Vec<Arc<Vec<u32>>>,
+    cb_hashes: Vec<u64>,
     /// (handle, texture): usually one or two, so a list beats hashing.
     textures: Vec<(u32, Option<Arc<Texture>>)>,
 }
@@ -707,9 +785,8 @@ impl Renderer {
     fn draw_inner(&mut self, ctx: &mut Ctx, inst: u64, regs: &[u32], cbufs: &HashMap<(u32, u32), (u64, u32)>, instance: u32) {
         let t_draw = std::time::Instant::now();
         self.draws += 1;
-        // Only the watch bits matter here; the list of written pages is
-        // not used.
-        ctx.mem.gpu_pages.dirty.clear();
+        let mut gens = std::mem::take(&mut self.page_gens);
+        gens.absorb(ctx);
         // Programs: VertexB (stage 1) and Pixel (stage 5).
         let base = (regs[PROGRAM_REGION] as u64) << 32 | regs[PROGRAM_REGION + 1] as u64;
         let mut progs: [Option<Arc<Program>>; 2] = Default::default();
@@ -721,10 +798,24 @@ impl Renderer {
             let va = base + p[1] as u64;
             // Decoded programs are kept by address and a hash of their
             // header and code: only those bytes are read to check them.
-            let cached = self.programs.get(&va).and_then(|(h, prog)| {
+            let entry = self.programs.get(&va).map(|(h, prog, pinst, watched)| (*h, prog.clone(), *pinst, watched.clone()));
+            let cached = entry.and_then(|(h, prog, pinst, watched)| {
+                if pinst != inst {
+                    return None;
+                }
+                if gens.unwritten(ctx, &watched) {
+                    return Some(prog);
+                }
                 let mut raw = vec![0u8; SPH_SIZE + prog.code.len() * 8];
                 gpu_read(ctx, inst, va, &mut raw);
-                (data_hash(&raw) == *h).then(|| prog.clone())
+                if data_hash(&raw) != h {
+                    return None;
+                }
+                // Written but unchanged: watch it again.
+                let pages = watched.iter().map(|w| w.0).collect();
+                let watched = gens.watch(ctx, pages);
+                self.programs.insert(va, (h, prog.clone(), inst, watched));
+                Some(prog)
             });
             let prog = match cached {
                 Some(prog) => prog,
@@ -740,7 +831,9 @@ impl Renderer {
                     if self.programs.len() >= 1024 {
                         self.programs.clear();
                     }
-                    self.programs.insert(va, (hash, prog.clone()));
+                    let pages = phys_pages(ctx, inst, va, (SPH_SIZE + prog.code.len() * 8) as u64);
+                    let watched = gens.watch(ctx, pages);
+                    self.programs.insert(va, (hash, prog.clone(), inst, watched));
                     prog
                 }
             };
@@ -796,12 +889,15 @@ impl Renderer {
         };
 
         let mut textures = std::mem::take(&mut self.textures);
+        let mut cbufs_kept = std::mem::take(&mut self.cbufs_kept);
         let mut io = DrawIo {
             ctx,
             inst,
             regs,
             cbufs,
             cb_cache: HashMap::new(),
+            cb_store: &mut cbufs_kept,
+            gens: &mut gens,
             stage: 0,
             tex_cache: HashMap::new(),
             tex_store: &mut textures,
@@ -884,11 +980,12 @@ impl Renderer {
             let slot = slot as usize;
             if slot < 32 {
                 if env.cbufs.len() <= slot {
-                    env.cbufs.resize(slot + 1, Vec::new());
+                    env.cbufs.resize(slot + 1, Arc::default());
+                    env.cb_hashes.resize(slot + 1, 0);
                 }
-                // Read (if not yet), then hand over: vertex shading is done.
-                io.cbuf_words(slot as u32);
-                env.cbufs[slot] = io.cb_cache.remove(&(4, slot as u32)).unwrap_or_default();
+                let (words, hash) = io.cbuf_entry(slot as u32).clone();
+                env.cbufs[slot] = words;
+                env.cb_hashes[slot] = hash;
             }
         }
         for (i, name) in ps.insns() {
@@ -1002,9 +1099,9 @@ impl Renderer {
             mix(data_hash(as_bytes(&state)));
             mix(data_hash(as_bytes(&outs)));
             mix(data_hash(as_bytes(&ps.code)));
-            for (slot, words) in env.cbufs.iter().enumerate() {
+            for (slot, &hash) in env.cb_hashes.iter().enumerate() {
                 mix(slot as u64);
-                mix(data_hash(as_bytes(words)));
+                mix(hash);
             }
             for (handle, t) in &env.textures {
                 mix(*handle as u64);
@@ -1026,6 +1123,8 @@ impl Renderer {
                 self.stage_ns[3] += t_key.elapsed().as_nanos() as u64;
                 drop(io);
                 self.textures = textures;
+                self.cbufs_kept = cbufs_kept;
+                self.page_gens = gens;
                 return;
             }
         }
@@ -1237,6 +1336,8 @@ impl Renderer {
         }
         drop(io);
         self.textures = textures;
+        self.cbufs_kept = cbufs_kept;
+        self.page_gens = gens;
         self.surfaces.insert(rt.va, surf);
     }
 }

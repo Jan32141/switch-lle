@@ -349,7 +349,16 @@ impl Engines {
                 let va = (regs[CB_ADDRESS] as u64) << 32 | regs[CB_ADDRESS + 1] as u64;
                 let pos = regs[CB_POS];
                 regs[CB_POS] = pos.wrapping_add(4);
-                self.actions.push(Action::Fill { va: va + pos as u64, size: 4, pattern: v.to_le_bytes().to_vec() });
+                // Consecutive words extend one upload (a fill whose pattern
+                // is the data itself) instead of one fill per word.
+                let at = va + pos as u64;
+                match self.actions.last_mut() {
+                    Some(Action::Fill { va, size, pattern }) if *va + *size == at && pattern.len() as u64 == *size => {
+                        pattern.extend_from_slice(&v.to_le_bytes());
+                        *size += 4;
+                    }
+                    _ => self.actions.push(Action::Fill { va: at, size: 4, pattern: v.to_le_bytes().to_vec() }),
+                }
             }
             BIND_GROUPS..=BIND_GROUPS_END if (m - BIND_GROUPS) % 8 == 4 => {
                 let stage = ((m - BIND_GROUPS) / 8) as u32;
