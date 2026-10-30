@@ -850,6 +850,7 @@ fn main() -> ExitCode {
 
     let total = m.total_instructions();
     eprintln!("---- stopped: {:?}", reason);
+    report_ams_fatal(&m);
     eprintln!(
         "     {} instructions in {:.2}s ({:.1} MIPS), emulated time {:.3} ms",
         total,
@@ -1012,5 +1013,40 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => ExitCode::from(3),
+    }
+}
+
+/// Atmosphère leaves a fatal error report ("AFE2"/"AFE1") in IRAM or TZRAM
+/// before it reboots to show it: print the first one found.
+fn report_ams_fatal(m: &switch_lle::machine::Machine) {
+    for (base, ram) in [(0x4000_0000u64, &m.bus.mem.iram.data), (0x7c01_0000, &m.bus.mem.tzram.data)] {
+        let w32 = |o: usize| ram.get(o..o + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+        let w64 = |o: usize| ram.get(o..o + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
+        let Some(o) = (0..ram.len().saturating_sub(0x200)).step_by(4).find(|&o| matches!(&ram[o..o + 4], b"AFE2" | b"AFE1")) else {
+            continue;
+        };
+        eprintln!(
+            "     Atmosphère fatal report at {:#x}: error {:#x}, program {:016x}",
+            base + o as u64,
+            w32(o + 4),
+            w64(o + 8)
+        );
+        let gpr = |i: usize| w64(o + 0x10 + 8 * i);
+        for r in (0..32).step_by(4) {
+            eprintln!("       x{:<2} {:016x} {:016x} {:016x} {:016x}", r, gpr(r), gpr(r + 1), gpr(r + 2), gpr(r + 3));
+        }
+        let t = o + 0x10 + 8 * 32;
+        eprintln!(
+            "       pc {:016x} module base {:016x} pstate {:#x} esr {:#x} far {:#x}",
+            w64(t),
+            w64(t + 8),
+            w32(t + 16),
+            w32(t + 28),
+            w64(t + 32)
+        );
+        let frames = w64(t + 48).min(0x20) as usize;
+        let trace: Vec<String> = (0..frames).map(|i| format!("{:x}", w64(t + 64 + 8 * i))).collect();
+        eprintln!("       stack trace: {}", trace.join(" "));
+        return;
     }
 }

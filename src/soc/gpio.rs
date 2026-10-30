@@ -52,11 +52,17 @@ impl Gpio {
 
     /// Latch interrupt status for pins whose level went from `old` to
     /// `new`. INT_LVL per pin: bit n = high / rising, bit n+8 = edge,
-    /// bit n+16 = both edges.
+    /// bit n+16 = both edges. Only enabled interrupts latch: a pin that
+    /// sat at its trigger level while disabled (the SD card detect line,
+    /// low from power-on) must not look like a fresh event once enabled.
     fn latch(&mut self, port: usize, old: u32, new: u32) {
         let lvl = self.regs[6][port];
+        let enabled = self.regs[5][port];
         for pin in 0..8 {
             let bit = 1 << pin;
+            if enabled & bit == 0 {
+                continue;
+            }
             let (o, n) = (old & bit != 0, new & bit != 0);
             let hit = if lvl & bit << 16 != 0 {
                 o != n
@@ -94,6 +100,31 @@ impl Gpio {
     }
 }
 
+/// SL_GPIO_LOG=<ports>: log accesses to those ports ("Z,E" or "all").
+fn log_access(what: &str, off: u32, v: u32, ctx: &Ctx) {
+    static PORTS: std::sync::OnceLock<Option<Vec<usize>>> = std::sync::OnceLock::new();
+    let Some(ports) = PORTS.get_or_init(|| {
+        let v = std::env::var("SL_GPIO_LOG").ok()?;
+        Some(if v == "all" { (0..NUM_PORTS).collect() } else { v.split(',').map(|p| port_index(p.trim())).collect() })
+    }) else {
+        return;
+    };
+    let (field, port, masked) = Gpio::decode(off);
+    if ports.contains(&port) {
+        const FIELDS: [&str; 8] = ["CNF", "OE", "OUT", "IN", "INT_STA", "INT_ENB", "INT_LVL", "INT_CLR"];
+        crate::info!(
+            "GPIO {} port {} {}{} {:#x} (cpu {}, t {} ms)",
+            what,
+            port,
+            FIELDS[field],
+            if masked { " (masked)" } else { "" },
+            v,
+            ctx.cpu,
+            ctx.clock.us() / 1000
+        );
+    }
+}
+
 impl Default for Gpio {
     fn default() -> Self {
         Self::new()
@@ -101,11 +132,14 @@ impl Default for Gpio {
 }
 
 impl Mmio for Gpio {
-    fn read(&mut self, off: u32, _ctx: &mut Ctx) -> u32 {
-        self.peek(off)
+    fn read(&mut self, off: u32, ctx: &mut Ctx) -> u32 {
+        let v = self.peek(off);
+        log_access("r", off, v, ctx);
+        v
     }
 
-    fn write(&mut self, off: u32, val: u32, _ctx: &mut Ctx) {
+    fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
+        log_access("w", off, val, ctx);
         let (field, port, masked) = Self::decode(off);
         if field == 3 {
             return; // IN is read only
@@ -148,6 +182,23 @@ impl Mmio for Gpio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_interrupts_do_not_latch() {
+        let mut g = Gpio::new();
+        let z = port_index("Z");
+        // The card detect line goes low while its interrupt is disabled
+        // (INT_LVL 0 = low level).
+        g.set_input(z, 1, false);
+        assert_eq!(g.regs[4][z], 0);
+        // Enabled for both edges: nothing pending until the pin moves.
+        g.regs[6][z] = 1 << (1 + 16);
+        g.regs[5][z] = 1 << 1;
+        g.latch(z, g.level(z), g.level(z));
+        assert_eq!(g.regs[4][z], 0);
+        g.set_input(z, 1, true);
+        assert_eq!(g.regs[4][z], 1 << 1);
+    }
 
     #[test]
     fn detect_pin_change_raises_the_bank_interrupt() {
