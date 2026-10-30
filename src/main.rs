@@ -419,6 +419,9 @@ fn screen_rgb(m: &switch_lle::machine::Machine, raw: bool) -> Option<(u32, u32, 
 fn run_with_profile(m: &mut switch_lle::machine::Machine, o: &Options) -> StopReason {
     use std::collections::HashMap;
     let mut hist: HashMap<(String, u64), u64> = HashMap::new();
+    // SL_PROFILE_DUMP=<dir>: save each hot region's code there.
+    let dump_dir = std::env::var("SL_PROFILE_DUMP").ok();
+    let mut code: HashMap<(String, u64), Vec<u8>> = HashMap::new();
     // SL_PROFILE_FROM=<n>: run the first n instructions unsampled (to
     // profile a later phase, such as the HOME menu).
     if let Some(from) = std::env::var("SL_PROFILE_FROM").ok().and_then(|v| v.parse::<f64>().ok()) {
@@ -437,10 +440,22 @@ fn run_with_profile(m: &mut switch_lle::machine::Machine, o: &Options) -> StopRe
         if m.adsp_running && !m.adsp.halted && !m.adsp.waiting {
             *hist.entry(("ADSP".into(), m.adsp.r[15] as u64 & !0x3f)).or_default() += 1;
         }
-        for (i, c) in m.cores.iter().enumerate() {
+        for i in 0..m.cores.len() {
+            let c = &mut m.cores[i];
             if !c.halted && !c.waiting {
                 let who = if c.el == 0 { format!("{}/EL0 {:#x}", i, c.ttbr0[1] >> 48) } else { format!("{}/EL{}", i, c.el) };
-                *hist.entry((who, c.pc & !0xff)).or_default() += 1;
+                let key = (who, c.pc & !0xff);
+                // The region's code, read while the core is in its address
+                // space (written out at the end with SL_PROFILE_DUMP).
+                if dump_dir.is_some() && !code.contains_key(&key) {
+                    let (el, va) = (c.el, key.1);
+                    if let Ok(pa) = c.translate_raw(&mut m.bus, va, switch_lle::cpu::a64::mmu::Access::Exec, el) {
+                        let mut b = vec![0u8; 0x100];
+                        m.bus.read_bytes(pa, &mut b);
+                        code.insert(key.clone(), b);
+                    }
+                }
+                *hist.entry(key).or_default() += 1;
             }
         }
         if r != StopReason::InstructionLimit || o.max_instr.is_some_and(|max| m.total_instructions() >= max) {
@@ -453,6 +468,15 @@ fn run_with_profile(m: &mut switch_lle::machine::Machine, o: &Options) -> StopRe
     eprintln!("---- profile ({} samples, B = BPMP, n/ELx = CCPLEX core n)", total);
     for ((cpu, pc), n) in v.iter().take(30) {
         eprintln!("     {:6} {:#018x}  {:5.1}%", cpu, pc, *n as f64 * 100.0 / total.max(1) as f64);
+    }
+    if let Some(dir) = &dump_dir {
+        let _ = std::fs::create_dir_all(dir);
+        for (key, _) in v.iter().take(30) {
+            if let Some(b) = code.get(key) {
+                let name: String = key.0.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                let _ = std::fs::write(format!("{}/{}_{:x}.bin", dir, name, key.1), b);
+            }
+        }
     }
     r
 }
