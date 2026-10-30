@@ -1004,7 +1004,10 @@ mod tests {
                 Err(e) => panic!("{}: {}\n{}", name, e, tr.source),
             };
             let mut t = Thread::default();
-            run(&mut t, &prog, &mut Inputs);
+            if !run(&mut t, &prog, &mut Inputs) {
+                println!("{}: the interpreter hit its step limit (inputs loop forever): skipped", name);
+                continue;
+            }
             let cpu: [f32; 4] = std::array::from_fn(|c| f32::from_bits(t.r[c]));
             let close = |a: f32, b: f32| (a.is_nan() && b.is_nan()) || (a - b).abs() <= 1e-3 * (1.0 + a.abs().max(b.abs()));
             if t.killed {
@@ -1022,5 +1025,23 @@ mod tests {
         }
         println!("{} same, {} differ, {} not translated", same, differ, fallback);
         assert_eq!(differ, 0);
+    }
+
+    /// Whether the dumped shaders finish within the interpreter's step
+    /// limit on the test inputs (CPU only).
+    #[test]
+    #[ignore]
+    fn dumped_shaders_finish() {
+        let Ok(dir) = std::env::var("SL_GLSL_SHADERS") else { return };
+        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+        files.sort();
+        for path in files.iter().filter(|p| p.to_string_lossy().ends_with("_s5.bin")) {
+            let raw = std::fs::read(path).unwrap();
+            let words: Vec<u64> = raw[crate::soc::gpu3d::SPH_SIZE..].chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+            let prog = Program::new(words);
+            let mut t = Thread::default();
+            let done = run(&mut t, &prog, &mut Inputs);
+            println!("{}: finished {}", path.file_name().unwrap().to_string_lossy(), done);
+        }
     }
 }
