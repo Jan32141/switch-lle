@@ -30,6 +30,8 @@ pub trait Io {
     }
 }
 
+// repr(C): compiled shaders address the fields directly.
+#[repr(C)]
 pub struct Thread {
     pub r: [u32; 256],
     pub p: [bool; 8],
@@ -206,6 +208,23 @@ pub struct Program {
     kinds: Vec<Op>,
     /// Each word's guard predicate (index | negate << 3), or ALWAYS.
     guards: Vec<u8>,
+    /// Native code for it, compiled on first use (None: not compilable).
+    #[cfg(all(target_arch = "x86_64", unix))]
+    jit: std::sync::OnceLock<Option<jit::Code>>,
+}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+mod jit;
+
+/// Run `prog` as native code where possible, else interpret it.
+pub fn run_fast<I: Io>(t: &mut Thread, prog: &Program, io: &mut I) -> bool {
+    #[cfg(all(target_arch = "x86_64", unix))]
+    if !t.trace {
+        if let Some(r) = jit::run(t, prog, io) {
+            return r;
+        }
+    }
+    run(t, prog, io)
 }
 
 /// A guard that always passes (PT, not negated), and SSY / PBK, which are
@@ -224,7 +243,14 @@ impl Program {
                 if matches!(op, Op::SSY | Op::PBK) || g == PT as u8 { ALWAYS } else { g }
             })
             .collect();
-        Program { code, ops, kinds, guards }
+        Program {
+            code,
+            ops,
+            kinds,
+            guards,
+            #[cfg(all(target_arch = "x86_64", unix))]
+            jit: std::sync::OnceLock::new(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -940,6 +966,7 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_pixel_shaders() {
+        std::env::set_var("SL_SHADER_JIT", "1");
         struct PixIo(f32);
         impl Io for PixIo {
             fn attr(&mut self, a: u32) -> f32 {
@@ -977,11 +1004,26 @@ mod tests {
             }
             let ns = start.elapsed().as_nanos() as f64 / n as f64;
             println!("{:>8.1} ns/px  {} insns  {}  ({:x})", ns, prog.code.len(), path.file_name().unwrap().to_string_lossy(), acc);
+            // Compiled: bit-identical registers, predicates and kill flag.
+            for k in (0..n).step_by(97) {
+                let (mut a, mut b) = (Thread::default(), Thread::default());
+                let ra = run(&mut a, &prog, &mut PixIo(k as f32 * 0.37));
+                let rb = run_fast(&mut b, &prog, &mut PixIo(k as f32 * 0.37));
+                assert!(ra == rb && a.r == b.r && a.p == b.p && a.killed == b.killed, "compiled results differ at pixel {}", k);
+            }
+            let start = std::time::Instant::now();
+            for k in 0..n {
+                t.p = fresh;
+                t.killed = false;
+                run_fast(&mut t, &prog, &mut PixIo(k as f32 * 0.37));
+            }
+            println!("{:>8.1} ns/px  compiled", start.elapsed().as_nanos() as f64 / n as f64);
         }
     }
 
     #[test]
     fn mov32i_and_fmul32i() {
+        std::env::set_var("SL_SHADER_JIT", "1");
         // [ctrl, MOV32I R0 = 2.0, FMUL32I R1 = R0 * 3.0, EXIT]
         let code = [
             0,
@@ -991,6 +1033,9 @@ mod tests {
         ];
         let mut t = Thread::default();
         assert!(run(&mut t, &Program::new(code.to_vec()), &mut NoIo));
+        assert_eq!(f32::from_bits(t.r[1]), 6.0);
+        let mut t = Thread::default();
+        assert!(run_fast(&mut t, &Program::new(code.to_vec()), &mut NoIo));
         assert_eq!(f32::from_bits(t.r[1]), 6.0);
     }
 }

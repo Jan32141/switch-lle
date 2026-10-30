@@ -1120,7 +1120,7 @@ impl Renderer {
                         t.p = fresh_p;
                         t.killed = false;
                         t.trace = debug_px == Some((x, y)) && std::env::var_os("SL_TRACE_SHADER").is_some();
-                        shader::run(&mut t, &ps, &mut pio);
+                        shader::run_fast(&mut t, &ps, &mut pio);
                         if debug_px == Some((x, y)) {
                             crate::info!("pxdbg:   -> killed {} r0-3 {:?}", t.killed, [f(t.r[0]), f(t.r[1]), f(t.r[2]), f(t.r[3])]);
                         }
