@@ -1124,7 +1124,11 @@ impl Renderer {
                         let v = if blend_on {
                             std::array::from_fn(|c| {
                                 let (op, sf, df) = if c < 3 || b[0] == 0 { (b[1], b[2], b[3]) } else { (b[4], b[5], b[6]) };
-                                equation(op, src[c] * factor(sf, src, dst, c), dst[c] * factor(df, src, dst, c))
+                                // A zero factor contributes zero even for
+                                // NaN/inf inputs, as the hardware blender
+                                // does (shaders divide by alpha 0 there).
+                                let term = |v: f32, k: f32| if k == 0.0 { 0.0 } else { v * k };
+                                equation(op, term(src[c], factor(sf, src, dst, c)), term(dst[c], factor(df, src, dst, c)))
                             })
                         } else {
                             src
