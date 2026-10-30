@@ -146,6 +146,12 @@ impl PhysMem {
             true
         } else {
             crate::warn!("DMA read from non-RAM address {:#x} (+{:#x})", addr, len);
+            // A read near address 0 is a device following a null pointer:
+            // show once who asked.
+            static TRACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if addr < 0x10000 && !TRACED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::warn!("first DMA read near 0 from:\n{}", std::backtrace::Backtrace::force_capture());
+            }
             out.fill(0);
             false
         }
