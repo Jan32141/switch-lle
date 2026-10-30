@@ -650,13 +650,13 @@ impl Renderer {
 
     /// A draw with the 3D registers `regs` of the channel (instance block
     /// `inst`) and its bound constant buffers.
-    pub fn draw(&mut self, ctx: &mut Ctx, inst: u64, regs: &[u32], cbufs: &HashMap<(u32, u32), (u64, u32)>) {
+    pub fn draw(&mut self, ctx: &mut Ctx, inst: u64, regs: &[u32], cbufs: &HashMap<(u32, u32), (u64, u32)>, instance: u32) {
         let started = std::time::Instant::now();
-        self.draw_inner(ctx, inst, regs, cbufs);
+        self.draw_inner(ctx, inst, regs, cbufs, instance);
         self.draw_ns += started.elapsed().as_nanos() as u64;
     }
 
-    fn draw_inner(&mut self, ctx: &mut Ctx, inst: u64, regs: &[u32], cbufs: &HashMap<(u32, u32), (u64, u32)>) {
+    fn draw_inner(&mut self, ctx: &mut Ctx, inst: u64, regs: &[u32], cbufs: &HashMap<(u32, u32), (u64, u32)>, instance: u32) {
         self.draws += 1;
         // Only the watch bits matter here; the list of written pages is
         // not used.
@@ -796,7 +796,7 @@ impl Renderer {
             }
             // System values: instance ID (0x2f8) and vertex ID (0x2fc), as
             // integers.
-            io.vin[0x2f8 / 4] = f32::from_bits(0);
+            io.vin[0x2f8 / 4] = f32::from_bits(instance);
             io.vin[0x2fc / 4] = f32::from_bits(idx);
             io.vout = [0.0; ATTRS];
             io.vout[0x7c / 4] = 1.0;

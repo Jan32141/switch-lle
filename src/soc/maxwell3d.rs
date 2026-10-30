@@ -186,7 +186,8 @@ pub enum Action {
     Fill { va: u64, size: u64, pattern: Vec<u8> },
     /// Run a draw with this snapshot of the 3D registers and the bound
     /// constant buffers ((stage, slot) -> (GPU VA, size)).
-    Draw { regs: Vec<u32>, cbufs: HashMap<(u32, u32), (u64, u32)> },
+    /// `instance`: the instance ID (instanced draws repeat begin/end).
+    Draw { regs: Vec<u32>, cbufs: HashMap<(u32, u32), (u64, u32)>, instance: u32 },
 }
 
 /// Engine state of all channels' subchannels.
@@ -202,6 +203,9 @@ pub struct Engines {
     pub last_draw_rt: Option<(RenderTarget, u64)>,
     /// Last fill per surface address (pattern), to skip repeated clears.
     filled: HashMap<u64, Vec<u8>>,
+    /// Current instance ID per channel (VERTEX_BEGIN [27:26]: 0 first,
+    /// 1 next, 2 unchanged).
+    instance: HashMap<u32, u32>,
     /// Per channel: macro code, macro entry points, upload cursors.
     mme: HashMap<u32, Mme>,
     /// A macro call being collected: (channel, subchannel, macro, params).
@@ -314,7 +318,8 @@ impl Engines {
                     self.last_rt = Some((rt, inst));
                     self.last_draw_rt = Some((rt, inst));
                 }
-                self.actions.push(Action::Draw { regs, cbufs });
+                let instance = self.instance.get(&ch).copied().unwrap_or(0);
+                self.actions.push(Action::Draw { regs, cbufs, instance });
             }
             CB_DATA..=CB_DATA_END => {
                 let regs = self.regs.get_mut(&(ch, sub)).unwrap();
@@ -335,6 +340,12 @@ impl Engines {
                 }
             }
             VERTEX_BEGIN => {
+                let id = self.instance.entry(ch).or_insert(0);
+                match (v >> 26) & 3 {
+                    0 => *id = 0,
+                    1 => *id += 1,
+                    _ => {}
+                }
                 static DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 let k = DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if k < 40 || k.is_power_of_two() {

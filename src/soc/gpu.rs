@@ -235,7 +235,7 @@ impl Gpu {
         for a in std::mem::take(&mut self.engines.actions) {
             match a {
                 super::maxwell3d::Action::Fill { va, size, pattern } => gpu_fill(ctx, inst, va, size, &pattern),
-                super::maxwell3d::Action::Draw { regs, cbufs } => self.renderer.draw(ctx, inst, &regs, &cbufs),
+                super::maxwell3d::Action::Draw { regs, cbufs, instance } => self.renderer.draw(ctx, inst, &regs, &cbufs, instance),
             }
         }
     }
