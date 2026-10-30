@@ -215,6 +215,7 @@ pub struct Program {
 
 #[cfg(all(target_arch = "x86_64", unix))]
 mod jit;
+pub mod glsl;
 
 /// SL_SHADER_HIST=1: count the instructions the JIT hands to the
 /// interpreter, by opcode (see `hist_report`).
@@ -308,12 +309,17 @@ impl Stack {
 
 /// Run `prog` until EXIT. Returns false if the step limit was hit.
 pub fn run<I: Io + ?Sized>(t: &mut Thread, prog: &Program, io: &mut I) -> bool {
+    run_steps(t, prog, io, 100_000)
+}
+
+/// `run` for at most `steps` instructions.
+fn run_steps<I: Io + ?Sized>(t: &mut Thread, prog: &Program, io: &mut I, steps: usize) -> bool {
     let code = &prog.code[..];
     let mut pc = 0usize; // index into code (64-bit words)
     // Branch targets saved by SSY / PBK.
     let mut ssy = Stack::default();
     let mut pbk = Stack::default();
-    for _ in 0..100_000 {
+    for _ in 0..steps {
         if pc % 4 == 0 {
             pc += 1; // scheduling word
         }
