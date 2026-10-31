@@ -564,6 +564,7 @@ fn reboot(m: &mut switch_lle::machine::Machine, o: &Options) -> Result<(), Strin
     let mut n = loader::build(&o.mode, &o.cfg)?;
     n.slice = o.slice;
     configure(&mut n, o);
+    let cards = if std::env::var_os("SL_REBOOT_FRESH").is_some() { vec![] } else { cards };
     for (s, card) in n.bus.dev.sdmmc.iter_mut().zip(cards) {
         if let Some(c) = card {
             s.attach(c.power_cycled());
