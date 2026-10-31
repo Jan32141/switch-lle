@@ -1,0 +1,125 @@
+//! A sampling profiler for the emulator itself (SL_HOST_PROFILE=1): a
+//! CPU-time timer signal records the interrupted instruction address; at
+//! exit the samples are written as offsets into the executable (for
+//! `llvm-symbolizer`), with everything outside it (generated code, other
+//! libraries) counted separately.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const MAX_SAMPLES: usize = 1 << 20;
+static SAMPLES: [AtomicUsize; MAX_SAMPLES] = [const { AtomicUsize::new(0) }; MAX_SAMPLES];
+static COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[repr(C)]
+struct SigAction {
+    handler: usize,
+    mask: [u64; 16],
+    flags: i32,
+    restorer: usize,
+}
+
+#[repr(C)]
+struct ItimerVal {
+    interval: [i64; 2],
+    value: [i64; 2],
+}
+
+extern "C" {
+    fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
+    fn setitimer(which: i32, new: *const ItimerVal, old: *mut ItimerVal) -> i32;
+}
+
+const SIGPROF: i32 = 27;
+const ITIMER_PROF: i32 = 2;
+const SA_SIGINFO: i32 = 4;
+const SA_RESTART: i32 = 0x1000_0000;
+/// Offset of the saved RIP in ucontext_t (x86-64 Linux): after uc_flags,
+/// uc_link and uc_stack (40 bytes), gregs[REG_RIP = 16].
+const UC_RIP: usize = 40 + 16 * 8;
+
+extern "C" fn on_sample(_sig: i32, _info: *mut u8, ctx: *mut u8) {
+    // SAFETY: the kernel passes a valid ucontext_t.
+    let rip = unsafe { *(ctx.add(UC_RIP) as *const usize) };
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    if n < MAX_SAMPLES {
+        SAMPLES[n].store(rip, Ordering::Relaxed);
+    }
+}
+
+/// Start sampling (about every millisecond of CPU time) if SL_HOST_PROFILE=1.
+pub fn start() {
+    if !cfg!(all(target_arch = "x86_64", target_os = "linux")) || std::env::var("SL_HOST_PROFILE").map_or(true, |v| v != "1") {
+        return;
+    }
+    let act = SigAction { handler: on_sample as *const () as usize, mask: [0; 16], flags: SA_SIGINFO | SA_RESTART, restorer: 0 };
+    let t = ItimerVal { interval: [0, 1000], value: [0, 1000] };
+    // SAFETY: valid structures; the handler only touches atomics.
+    unsafe {
+        sigaction(SIGPROF, &act, std::ptr::null_mut());
+        setitimer(ITIMER_PROF, &t, std::ptr::null_mut());
+    }
+    crate::info!("host profile: sampling (written to hostprof.txt at exit)");
+}
+
+/// Stop sampling and write hostprof.txt: "<offset in executable> <count>"
+/// per address, most frequent first, plus a line for samples elsewhere.
+pub fn finish() {
+    let n = COUNT.load(Ordering::Relaxed).min(MAX_SAMPLES);
+    if n == 0 {
+        return;
+    }
+    let off = ItimerVal { interval: [0, 0], value: [0, 0] };
+    // SAFETY: disarms the timer.
+    unsafe { setitimer(ITIMER_PROF, &off, std::ptr::null_mut()) };
+    // The executable's mappings: (start, end, file offset).
+    let exe = std::fs::read_link("/proc/self/exe").ok();
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let ranges: Vec<(usize, usize, usize)> = maps
+        .lines()
+        .filter(|l| exe.as_ref().is_some_and(|e| l.ends_with(&*e.to_string_lossy())))
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (a, b) = f.next()?.split_once('-')?;
+            let _perms = f.next()?;
+            let off = usize::from_str_radix(f.next()?, 16).ok()?;
+            Some((usize::from_str_radix(a, 16).ok()?, usize::from_str_radix(b, 16).ok()?, off))
+        })
+        .collect();
+    // Every mapping, named by its file ("generated code" when anonymous).
+    let all: Vec<(usize, usize, String)> = maps
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (a, b) = f.next()?.split_once('-')?;
+            let name = f.nth(4).unwrap_or("generated code (anonymous)").to_string();
+            Some((usize::from_str_radix(a, 16).ok()?, usize::from_str_radix(b, 16).ok()?, name))
+        })
+        .collect();
+    let mut hist: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut others: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut elsewhere = 0;
+    for s in SAMPLES.iter().take(n) {
+        let rip = s.load(Ordering::Relaxed);
+        match ranges.iter().find(|r| (r.0..r.1).contains(&rip)) {
+            Some(r) => *hist.entry(rip - r.0 + r.2).or_default() += 1,
+            None => {
+                elsewhere += 1;
+                let name = all.iter().find(|m| (m.0..m.1).contains(&rip)).map_or("unmapped".to_string(), |m| m.2.clone());
+                *others.entry(name).or_default() += 1;
+            }
+        }
+    }
+    let mut v: Vec<_> = hist.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut out = format!("# {} samples; {} outside the executable\n", n, elsewhere);
+    let mut o: Vec<_> = others.into_iter().collect();
+    o.sort_by(|a, b| b.1.cmp(&a.1));
+    for (name, c) in o {
+        out += &format!("# {} {}\n", c, name);
+    }
+    for (o, c) in v {
+        out += &format!("{:#x} {}\n", o, c);
+    }
+    let _ = std::fs::write("hostprof.txt", out);
+    crate::info!("host profile: {} samples written to hostprof.txt ({} outside the executable)", n, elsewhere);
+}

@@ -813,6 +813,7 @@ fn install_sigint_handler() {
 
 fn main() -> ExitCode {
     install_sigint_handler();
+    switch_lle::hostprof::start();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         switch_lle::log::flush();
@@ -903,6 +904,7 @@ fn main() -> ExitCode {
         None => m.run(o.max_instr),
     };
     save_storage(&mut m);
+    switch_lle::hostprof::finish();
     let elapsed = t0.elapsed();
     m.flush_uarts();
     switch_lle::log::flush();
