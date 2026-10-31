@@ -786,6 +786,16 @@ fn equation(op: u32, s: f32, d: f32) -> f32 {
     }
 }
 
+/// Log, once per distinct reason, why a draw produced nothing.
+fn note_skip(reason: String) {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let set = g.get_or_insert_with(Default::default);
+    if set.len() < 64 && set.insert(reason.clone()) {
+        crate::info!("GPU: draw skipped: {}", reason);
+    }
+}
+
 impl Renderer {
     /// Shade on the host's GPU (SL_HOST_GPU=1). False: draw in software.
     #[allow(clippy::too_many_arguments)]
@@ -932,10 +942,14 @@ impl Renderer {
                 _ => {}
             }
         }
-        let [Some(vs), Some(ps)] = progs else { return };
+        let [Some(vs), Some(ps)] = progs else {
+            note_skip(format!("no vertex or pixel program (program region {:#x})", base));
+            return;
+        };
         let t_progs = std::time::Instant::now();
         self.setup_ns[0] += t_progs.duration_since(t_draw).as_nanos() as u64;
         if vs.is_empty() || ps.is_empty() {
+            note_skip(format!("empty program (vertex {} / pixel {} instructions)", vs.code.len(), ps.code.len()));
             return;
         }
 
@@ -943,6 +957,10 @@ impl Renderer {
         let r = &regs[RT..RT + 6];
         let rt = RenderTarget { va: (r[0] as u64 & 0xff) << 32 | r[1] as u64, width: r[2], height: r[3], format: r[4], tile_mode: r[5] };
         if rt.va == 0 || rt.width == 0 || rt.height == 0 || rt.bytes_per_pixel() != 4 {
+            note_skip(format!(
+                "render target {:#x} {}x{} format {:#x} ({} bytes per pixel) not supported",
+                rt.va, rt.width, rt.height, rt.format, rt.bytes_per_pixel()
+            ));
             return;
         }
 
@@ -1127,6 +1145,13 @@ impl Renderer {
                     }
                 }
             }
+        }
+        if !(xlo < xhi && ylo < yhi) {
+            let first: Vec<[f32; 2]> = tris.first().map(|t| t.iter().filter_map(|&v| screen.get(v).map(|q| [q[0], q[1]])).collect()).unwrap_or_default();
+            note_skip(format!(
+                "{} triangles all outside the {}x{} target {:#x} (first at {:?})",
+                tris.len(), rw, rh, rt.va, first
+            ));
         }
         let dump = std::env::var_os("SL_DRAW_DUMP").is_some();
         if dump {
