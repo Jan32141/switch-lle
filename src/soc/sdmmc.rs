@@ -499,6 +499,10 @@ impl Card {
 
     /// A guest write to partition `part` at byte `addr`.
     fn write(&mut self, part: usize, addr: u64, buf: &[u8]) {
+        if part != 0 && self.kind == CardKind::Emmc {
+            // The boot partitions hold the BCT and package1: worth seeing.
+            crate::info!("eMMC: write to {} at {:#x} ({} bytes)", ["USER", "BOOT0", "BOOT1"][part.min(2)], addr, buf.len());
+        }
         if let Some(p) = self.parts.get_mut(part) {
             p.write_at(addr, buf);
         }
