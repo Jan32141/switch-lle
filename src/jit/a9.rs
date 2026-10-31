@@ -10,19 +10,54 @@
 //! interrupts and mode changes are seen at block bounds.
 
 use super::x86::{cc, Alu, Emitter, Label, Shift, R10, R11, R12, R13, R14, R15, R8, R9, RAX, RBP, RBX, RCX, RDI, RDX, RSI};
-use crate::bus::{AdspMem, Bus};
-use crate::cpu::a9::A9;
+use crate::cpu::a9::{A9Mem, A9};
+use crate::jit::code_pages::CodePages;
+use std::ffi::c_void;
 
 pub const MAX_BLOCK: usize = 64;
+
+/// What translated ADSP code needs of the system besides the memory
+/// interface: the tracker of pages holding its translated code, the SMMU
+/// generation (translations depend on it), and the flag telling whether
+/// any other processor has an exclusive monitor armed.
+pub trait AdspSys: A9Mem {
+    fn code_pages(&self) -> &CodePages;
+    fn smmu_gen(&self) -> u64;
+    fn exclusive_free(&self) -> *const bool;
+}
 
 #[repr(C)]
 pub struct A9Ctx {
     pub cpu: *mut A9,
-    pub bus: *mut Bus,
+    /// The `AdspSys` the helpers below were instantiated for.
+    pub mem: *mut c_void,
     /// The core's read cache (`A9::jit_hcache`).
     pub hcache: *const [usize; 2],
     /// The core's write cache (`A9::jit_wcache`).
     pub wcache: *const [usize; 2],
+    /// `AdspSys::exclusive_free`.
+    pub excl_free: *const bool,
+    interp: unsafe extern "C" fn(*mut A9Ctx, u32, u32, u32) -> u32,
+    load: unsafe extern "C" fn(*mut A9Ctx, u32, u32, u32) -> u64,
+    store: unsafe extern "C" fn(*mut A9Ctx, u32, u32, u32, u32) -> u32,
+}
+
+impl A9Ctx {
+    pub fn new<M: AdspSys>(cpu: &mut A9, mem: &mut M) -> A9Ctx {
+        let hcache = cpu.jit_hcache(mem);
+        let wcache = cpu.jit_wcache(mem);
+        let excl_free = mem.exclusive_free();
+        A9Ctx {
+            cpu,
+            mem: mem as *mut M as *mut c_void,
+            hcache,
+            wcache,
+            excl_free,
+            interp: h_interp::<M>,
+            load: h_load::<M>,
+            store: h_store::<M>,
+        }
+    }
 }
 
 /// Generated block: ctx -> guest instructions executed. The block leaves
@@ -30,17 +65,17 @@ pub struct A9Ctx {
 pub type A9BlockFn = unsafe extern "C" fn(*mut A9Ctx) -> u32;
 
 /// Run one instruction in the interpreter; non-zero ends the block.
-extern "C" fn h_interp(ctx: *mut A9Ctx, op: u32, pc: u32, kind: u32) -> u32 {
+unsafe extern "C" fn h_interp<M: AdspSys>(ctx: *mut A9Ctx, op: u32, pc: u32, kind: u32) -> u32 {
     // SAFETY: the dispatcher passes valid, exclusively owned pointers.
-    let (cpu, bus) = unsafe { (&mut *(*ctx).cpu, &mut *(*ctx).bus) };
-    cpu.jit_exec(&mut AdspMem(bus), op, pc, kind) as u32
+    let (cpu, mem) = unsafe { (&mut *(*ctx).cpu, &mut *((*ctx).mem as *mut M)) };
+    cpu.jit_exec(mem, op, pc, kind) as u32
 }
 
 /// Load slow path: value, or bit 32 set if the access aborted.
-extern "C" fn h_load(ctx: *mut A9Ctx, addr: u32, kind: u32, pc: u32) -> u64 {
+unsafe extern "C" fn h_load<M: AdspSys>(ctx: *mut A9Ctx, addr: u32, kind: u32, pc: u32) -> u64 {
     // SAFETY: the dispatcher passes valid, exclusively owned pointers.
-    let (cpu, bus) = unsafe { (&mut *(*ctx).cpu, &mut *(*ctx).bus) };
-    match cpu.jit_load(&mut AdspMem(bus), addr, kind & 0xff, kind & 0x100 != 0, pc, 2) {
+    let (cpu, mem) = unsafe { (&mut *(*ctx).cpu, &mut *((*ctx).mem as *mut M)) };
+    match cpu.jit_load(mem, addr, kind & 0xff, kind & 0x100 != 0, pc, 2) {
         Some(v) => v as u64,
         None => 1 << 32,
     }
@@ -48,17 +83,19 @@ extern "C" fn h_load(ctx: *mut A9Ctx, addr: u32, kind: u32, pc: u32) -> u64 {
 
 /// Store: 0 = done, non-zero = leave the block (aborted, or code was
 /// written).
-extern "C" fn h_store(ctx: *mut A9Ctx, addr: u32, size: u32, val: u32, pc: u32) -> u32 {
+unsafe extern "C" fn h_store<M: AdspSys>(ctx: *mut A9Ctx, addr: u32, size: u32, val: u32, pc: u32) -> u32 {
     // SAFETY: the dispatcher passes valid, exclusively owned pointers.
-    let (cpu, bus) = unsafe { (&mut *(*ctx).cpu, &mut *(*ctx).bus) };
-    let ok = cpu.jit_store(&mut AdspMem(bus), addr, size, val, pc, 2);
-    (!ok || bus.mem.code_pages_a9.has_dirty()) as u32
+    let (cpu, mem) = unsafe { (&mut *(*ctx).cpu, &mut *((*ctx).mem as *mut M)) };
+    let ok = cpu.jit_store(mem, addr, size, val, pc, 2);
+    (!ok || mem.code_pages().has_dirty()) as u32
 }
 
 const OFF_CTX_HCACHE: i32 = std::mem::offset_of!(A9Ctx, hcache) as i32;
 const OFF_CTX_WCACHE: i32 = std::mem::offset_of!(A9Ctx, wcache) as i32;
-const OFF_CTX_BUS: i32 = std::mem::offset_of!(A9Ctx, bus) as i32;
-const OFF_EXCL_FREE: i32 = std::mem::offset_of!(Bus, exclusive_all_free) as i32;
+const OFF_CTX_EXCL_FREE: i32 = std::mem::offset_of!(A9Ctx, excl_free) as i32;
+const OFF_CTX_INTERP: i32 = std::mem::offset_of!(A9Ctx, interp) as i32;
+const OFF_CTX_LOAD: i32 = std::mem::offset_of!(A9Ctx, load) as i32;
+const OFF_CTX_STORE: i32 = std::mem::offset_of!(A9Ctx, store) as i32;
 const OFF_EXCL_TAG: i32 = std::mem::offset_of!(A9, excl_tag) as i32;
 const OFF_R: i32 = std::mem::offset_of!(A9, r) as i32;
 const OFF_PC: i32 = OFF_R + 15 * 4;
@@ -115,7 +152,8 @@ impl Translator {
         e.mov_ri(RSI, op);
         e.mov_ri(RDX, pc);
         e.mov_ri(RCX, kind);
-        e.call_abs(h_interp as *const () as u64);
+        e.load64(RAX, R12, OFF_CTX_INTERP);
+        e.code.extend_from_slice(&[0xff, 0xd0]); // call rax
         e.test_rr(RAX, RAX);
         let cont = e.jcc_fwd(super::x86::cc::E);
         self.exit(idx + 1);
@@ -272,7 +310,8 @@ impl Translator {
         e.mov_rr64(RDI, R12);
         e.mov_ri(RDX, size | (signed as u32) << 8);
         e.mov_ri(RCX, pc);
-        e.call_abs(h_load as *const () as u64);
+        e.load64(RAX, R12, OFF_CTX_LOAD);
+        e.code.extend_from_slice(&[0xff, 0xd0]); // call rax
         e.mov_rr64(RCX, RAX);
         e.shift_ri64(Shift::Shr, RCX, 32);
         e.test_rr(RCX, RCX);
@@ -290,8 +329,8 @@ impl Translator {
         let e = &mut self.e;
         let mut slow = Vec::new();
         // Another processor's monitor armed: the bus must see the store.
-        e.load64(RAX, R12, OFF_CTX_BUS);
-        e.load_sized(RAX, RAX, OFF_EXCL_FREE, 1, 0);
+        e.load64(RAX, R12, OFF_CTX_EXCL_FREE);
+        e.load_sized(RAX, RAX, 0, 1, 0);
         e.test_rr(RAX, RAX);
         slow.push(e.jcc_fwd(cc::E));
         // This core's own monitor on the address.
@@ -328,7 +367,8 @@ impl Translator {
         e.mov_ri(RDX, size);
         e.load32(RCX, RBX, OFF_R + 4 * rt as i32);
         e.mov_ri(R8, pc);
-        e.call_abs(h_store as *const () as u64);
+        e.load64(RAX, R12, OFF_CTX_STORE);
+        e.code.extend_from_slice(&[0xff, 0xd0]); // call rax
         e.test_rr(RAX, RAX);
         let ok = e.jcc_fwd(cc::E);
         self.exit(idx + 1);

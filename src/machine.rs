@@ -261,7 +261,7 @@ impl Machine {
             let t_adsp = std::time::Instant::now();
             #[cfg(all(target_arch = "x86_64", unix))]
             let n = match &mut self.a9_jit {
-                Some(jit) => jit.run(&mut self.adsp, &mut self.bus, self.slice),
+                Some(jit) => jit.run(&mut self.adsp, &mut AdspMem(&mut self.bus), self.slice),
                 None => self.adsp.run(&mut AdspMem(&mut self.bus), self.slice),
             };
             self.adsp_ns += t_adsp.elapsed().as_nanos() as u64;
