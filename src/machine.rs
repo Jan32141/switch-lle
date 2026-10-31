@@ -70,6 +70,8 @@ pub struct Machine {
     pub a9_jit: Option<crate::jit::A9Jit>,
     /// The DSP's own host thread (SL_ADSP_THREAD=1), made on first use.
     adsp_worker: Option<crate::adsp_worker::AdspWorker>,
+    /// Slices left in the DSP worker's current quantum (0 = not running).
+    adsp_left: u64,
 }
 
 impl Machine {
@@ -97,6 +99,7 @@ impl Machine {
             #[cfg(all(target_arch = "x86_64", unix))]
             a9_jit: None,
             adsp_worker: None,
+            adsp_left: 0,
         }
     }
 
@@ -225,8 +228,26 @@ impl Machine {
         !c.halted && !c.stopped && (!c.waiting || c.wakeup_pending() || c.event_register)
     }
 
+    /// Wait for the DSP worker's quantum, if one is running; the
+    /// instructions it ran. Afterwards the DSP's state may be used again.
+    pub fn adsp_join(&mut self) -> u64 {
+        self.adsp_left = 0;
+        let t = std::time::Instant::now();
+        let Some(n) = self.adsp_worker.as_mut().and_then(|w| w.join()) else {
+            return 0;
+        };
+        // Only the time the CPUs wait for the DSP counts here.
+        self.adsp_ns += t.elapsed().as_nanos() as u64;
+        let line = self.bus.dev.ape.lock().host_irq_line();
+        self.bus.dev.gic.set_spi(crate::soc::ape::HOST_IRQ, line);
+        n
+    }
+
     /// Run one scheduling slice. Returns false if nothing could run.
     pub fn run_slice(&mut self) -> bool {
+        if self.bus.sig.adsp_reset_released {
+            self.adsp_join();
+        }
         self.handle_signals();
         self.update_interrupts();
         let start = self.bus.clock.ticks;
@@ -237,24 +258,29 @@ impl Machine {
         static ADSP_DIV: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let div = *ADSP_DIV.get_or_init(|| std::env::var("SL_ADSP_DIV").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1));
         self.adsp_slices += 1;
-        let adsp_turn = self.adsp_running && !self.adsp.halted && self.adsp_slices % div == 0;
-        // On its own thread the DSP runs this slice alongside the CPUs.
+        // On its own thread the DSP runs several slices at a time alongside
+        // the CPUs (SL_ADSP_QUANTUM slices, default 8), joined afterwards.
         static ADSP_THREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let threaded = adsp_turn && *ADSP_THREAD.get_or_init(crate::adsp_worker::enabled);
-        if threaded {
+        static ADSP_QUANTUM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let threaded = *ADSP_THREAD.get_or_init(crate::adsp_worker::enabled);
+        let quantum = *ADSP_QUANTUM.get_or_init(|| std::env::var("SL_ADSP_QUANTUM").ok().and_then(|v| v.parse().ok()).unwrap_or(8).max(1));
+        let adsp_turn = self.adsp_left == 0 && self.adsp_running && !self.adsp.halted && (threaded || self.adsp_slices % div == 0);
+        if threaded && adsp_turn {
             if self.adsp_worker.is_none() {
                 self.adsp_worker = Some(crate::adsp_worker::AdspWorker::new(&mut self.bus.mem, self.bus.dev.ape.clone()));
             }
             self.bus.dev.ape.lock().update_timers(&self.bus.clock);
             self.adsp.irq_line = self.bus.dev.ape.lock().adsp_irq_line();
+            let budget = self.slice * quantum;
             let w = self.adsp_worker.as_mut().unwrap();
-            w.view.clock = crate::soc::Clock { ticks: start + self.slice, ..self.bus.clock.clone() };
+            w.view.clock = crate::soc::Clock { ticks: start + budget, ..self.bus.clock.clone() };
             w.view.pd = self.bus.dev.mc.smmu_client_pd(crate::soc::mc::MC_SMMU_APE_ASID).map(|p| p[0]);
             w.view.gen = self.bus.dev.mc.smmu_gen;
             #[cfg(all(target_arch = "x86_64", unix))]
-            w.start(&mut self.adsp, &mut self.a9_jit, self.slice);
+            w.start(&mut self.adsp, &mut self.a9_jit, budget);
             #[cfg(not(all(target_arch = "x86_64", unix)))]
-            w.start(&mut self.adsp, self.slice);
+            w.start(&mut self.adsp, budget);
+            self.adsp_left = quantum;
         }
 
         if !self.bpmp.halted {
@@ -278,15 +304,18 @@ impl Machine {
         // APE timers also interrupt the host (the AMISC timer).
         self.bus.dev.ape.lock().update_timers(&self.bus.clock);
         self.bus.dev.gic.set_spi(crate::soc::ape::HOST_IRQ, self.bus.dev.ape.lock().host_irq_line());
-        if adsp_turn {
-            let t_adsp = std::time::Instant::now();
-            let n = if threaded {
-                // Only the time the CPUs wait for the DSP counts here.
-                let n = self.adsp_worker.as_mut().and_then(|w| w.join()).unwrap_or(0);
-                let line = self.bus.dev.ape.lock().host_irq_line();
-                self.bus.dev.gic.set_spi(crate::soc::ape::HOST_IRQ, line);
-                n
+        if self.adsp_left > 0 {
+            self.adsp_left -= 1;
+            if self.adsp_left > 0 {
+                // The DSP is still on its quantum: count it as running.
+                ran_any = true;
             } else {
+                let n = self.adsp_join();
+                ran_any |= n > 0;
+            }
+        } else if adsp_turn {
+            let t_adsp = std::time::Instant::now();
+            let n = {
                 self.adsp.irq_line = self.bus.dev.ape.lock().adsp_irq_line();
                 #[cfg(all(target_arch = "x86_64", unix))]
                 let n = match &mut self.a9_jit {
@@ -416,6 +445,13 @@ impl Machine {
     }
 
     pub fn run(&mut self, max_instructions: Option<u64>) -> StopReason {
+        let r = self.run_inner(max_instructions);
+        // The caller may look at the DSP: finish its quantum.
+        self.adsp_join();
+        r
+    }
+
+    fn run_inner(&mut self, max_instructions: Option<u64>) -> StopReason {
         loop {
             if STOP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
                 return StopReason::Interrupted;
