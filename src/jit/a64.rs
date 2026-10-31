@@ -76,6 +76,8 @@ impl LinkCells {
 /// Host TLB: guest page -> host address of a RAM page, per access kind.
 /// Filled by the slow path, consulted inline by translated loads/stores.
 pub const HTLB_ENTRIES: usize = 512;
+/// Host TLBs kept per core (one per recent address space).
+pub const HTLB_SETS: usize = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

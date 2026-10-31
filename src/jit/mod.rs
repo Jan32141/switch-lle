@@ -25,7 +25,7 @@ pub use imp::{A64Jit, A9Jit, Jit};
 
 #[cfg(all(target_arch = "x86_64", unix))]
 mod imp {
-    use super::a64::{self, A64BlockFn, A64Ctx, HEntry, HostTlb, LinkCell, LinkCells, HTLB_ENTRIES};
+    use super::a64::{self, A64BlockFn, A64Ctx, HEntry, HostTlb, LinkCell, LinkCells, HTLB_ENTRIES, HTLB_SETS};
     use super::arm7::{cache_index, compile, BlockFn, CacheEntry, JitCtx, CACHE_BITS, CACHE_EMPTY};
     use crate::cpu::a64::mmu::Access;
     use crate::cpu::a64::Core;
@@ -205,7 +205,12 @@ mod imp {
         /// Block keys per physical page (blocks never cross pages).
         page_blocks: crate::soc::FxMap<u64, Vec<(u64, u64, u8)>>,
         /// Host TLB per core.
-        htlb: Vec<Box<HostTlb>>,
+        /// Host TLBs per core, one per recently run address space (ASID):
+        /// switching processes picks the matching one instead of emptying
+        /// the only one.
+        htlb: Vec<Vec<Box<HostTlb>>>,
+        /// Per core: the next host TLB to reuse.
+        htlb_next: [usize; 4],
         /// Direct-mapped block cache per core in front of the translation
         /// and the map: valid while the core's TLB generation and `epoch`
         /// (bumped whenever blocks are dropped) are unchanged.
@@ -231,7 +236,8 @@ mod imp {
                 mem: ExecMem::new(CODE_SIZE)?,
                 blocks: Default::default(),
                 page_blocks: Default::default(),
-                htlb: (0..4).map(|_| HostTlb::new()).collect(),
+                htlb: (0..4).map(|_| (0..HTLB_SETS).map(|_| HostTlb::new()).collect()).collect(),
+                htlb_next: [0; 4],
                 fast: (0..4).map(|_| vec![FastEntry::default(); FAST_ENTRIES]).collect(),
                 asid_epoch: (0..4).map(|_| vec![0; 1 << 16]).collect(),
                 epoch: 1,
@@ -244,7 +250,7 @@ mod imp {
 
         fn flush(&mut self, bus: &mut Bus) {
             self.epoch += 1;
-            for t in self.htlb.iter_mut() {
+            for t in self.htlb.iter_mut().flatten() {
                 t.clear();
             }
             self.blocks.clear();
@@ -276,9 +282,10 @@ mod imp {
             let id = core.id & 3;
             for page in std::mem::take(&mut core.tlbi_pages) {
                 let idx = (page as usize) & (HTLB_ENTRIES - 1);
-                let t = &mut self.htlb[id];
-                t.r[idx] = HEntry::default();
-                t.w[idx] = HEntry::default();
+                for t in self.htlb[id].iter_mut() {
+                    t.r[idx] = HEntry::default();
+                    t.w[idx] = HEntry::default();
+                }
                 // The fast-table slots of every pc in the page.
                 for k in 0..1024u64 {
                     let low = (page << 12 | k << 2) & ((1 << 56) - 1);
@@ -390,8 +397,8 @@ mod imp {
                     let id = core.id & 3;
                     for a in std::mem::take(&mut core.tlbi_asids) {
                         self.asid_epoch[id][a as usize] = self.asid_epoch[id][a as usize].wrapping_add(1);
-                        if a == core.cur_asid() {
-                            self.htlb[id].clear();
+                        for t in self.htlb[id].iter_mut().filter(|t| t.asid == a) {
+                            t.clear();
                         }
                     }
                 }
@@ -408,16 +415,31 @@ mod imp {
                         let marks = bus.mem.code_pages.marks() + bus.mem.code_pages_a64.marks() + bus.mem.gpu_pages.marks();
                         if marks != self.marks_seen {
                             self.marks_seen = marks;
-                            for t in self.htlb.iter_mut() {
+                            for t in self.htlb.iter_mut().flatten() {
                                 t.w = [HEntry::default(); HTLB_ENTRIES];
                             }
                         }
-                        let t = &mut self.htlb[core.id & 3];
+                        let id = core.id & 3;
                         let asid = core.cur_asid();
-                        if t.gen != core.tlb.gen || t.asid != asid {
+                        // This address space's host TLB, or the next one to
+                        // reuse; entries from before a TLB invalidate are
+                        // dropped.
+                        let k = match self.htlb[id].iter().position(|t| t.asid == asid) {
+                            Some(k) => k,
+                            None => {
+                                let k = self.htlb_next[id];
+                                self.htlb_next[id] = (k + 1) % HTLB_SETS;
+                                let t = &mut self.htlb[id][k];
+                                t.clear();
+                                t.asid = asid;
+                                t.gen = core.tlb.gen;
+                                k
+                            }
+                        };
+                        let t = &mut self.htlb[id][k];
+                        if t.gen != core.tlb.gen {
                             t.clear();
                             t.gen = core.tlb.gen;
-                            t.asid = asid;
                         }
                         let htlb: *mut HostTlb = &mut **t;
                         let budget = CHAIN_BUDGET.min(n - done);
