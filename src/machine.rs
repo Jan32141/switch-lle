@@ -51,6 +51,8 @@ pub struct Machine {
     /// The audio DSP (Cortex-A9), running once the host releases it.
     pub adsp: A9,
     adsp_slices: u64,
+    /// Host time spent running the audio DSP (ns).
+    pub adsp_ns: u64,
     pub adsp_running: bool,
     /// Emulated time (µs) of the next ADSP PC sample (debug log).
     adsp_sample_us: u64,
@@ -80,6 +82,7 @@ impl Machine {
             cores: (0..4).map(Core::new).collect(),
             adsp: A9::new(),
             adsp_slices: 0,
+            adsp_ns: 0,
             adsp_running: false,
             adsp_sample_us: 0,
             slice: 256,
@@ -255,11 +258,13 @@ impl Machine {
         self.adsp_slices += 1;
         if self.adsp_running && !self.adsp.halted && self.adsp_slices % div == 0 {
             self.adsp.irq_line = self.bus.dev.ape.adsp_irq_line();
+            let t_adsp = std::time::Instant::now();
             #[cfg(all(target_arch = "x86_64", unix))]
             let n = match &mut self.a9_jit {
                 Some(jit) => jit.run(&mut self.adsp, &mut self.bus, self.slice),
                 None => self.adsp.run(&mut AdspMem(&mut self.bus), self.slice),
             };
+            self.adsp_ns += t_adsp.elapsed().as_nanos() as u64;
             #[cfg(not(all(target_arch = "x86_64", unix)))]
             let n = self.adsp.run(&mut AdspMem(&mut self.bus), self.slice);
             ran_any |= n > 0;

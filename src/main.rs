@@ -552,7 +552,7 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
     let mut n = 0;
     // Progress every 5 s of host time: instructions, speed, emulated time.
     let t0 = std::time::Instant::now();
-    let mut last = (std::time::Instant::now(), m.total_instructions(), m.adsp.instructions);
+    let mut last = (std::time::Instant::now(), m.total_instructions(), m.adsp.instructions, m.adsp_ns);
     let gpu_stats = |m: &switch_lle::machine::Machine| {
         let b = m.bus.dev.gpu.back();
         let r = &b.renderer;
@@ -592,15 +592,16 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
             // Buffered [info] lines would otherwise lag behind this line.
             switch_lle::log::flush();
             eprintln!(
-                "[prog ] {:.0}s: {:.2}e9 instr{}, {:.1} MIPS (adsp {:.1}), emulated {} ms",
+                "[prog ] {:.0}s: {:.2}e9 instr{}, {:.1} MIPS (adsp {:.1}, {:.0}% of host time), emulated {} ms",
                 t0.elapsed().as_secs_f64(),
                 total as f64 / 1e9,
                 o.max_instr.map_or(String::new(), |m| format!(" of {:.1}e9", m as f64 / 1e9)),
                 (total - last.1) as f64 / dt / 1e6,
                 (adsp - last.2) as f64 / dt / 1e6,
+                (m.adsp_ns - last.3) as f64 / 1e9 / dt * 100.0,
                 m.bus.clock.us() / 1000
             );
-            last = (now, total, adsp);
+            last = (now, total, adsp, m.adsp_ns);
         }
         let limit = m.total_instructions() + 1_000_000;
         let limit = o.max_instr.map_or(limit, |max| limit.min(max));
