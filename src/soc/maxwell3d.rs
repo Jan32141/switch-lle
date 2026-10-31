@@ -213,6 +213,8 @@ const I2M_PITCH_OUT: usize = 0x190 / 4;
 const I2M_DST_BLOCK_SIZE: usize = 0x194 / 4;
 const I2M_DST_WIDTH: usize = 0x198 / 4;
 const I2M_DST_HEIGHT: usize = 0x19c / 4;
+const I2M_DST_ORIGIN_X: usize = 0x1a8 / 4;
+const I2M_DST_ORIGIN_Y: usize = 0x1ac / 4;
 const I2M_LAUNCH_DMA: usize = 0x1b0 / 4;
 const I2M_LOAD_INLINE_DATA: usize = 0x1b4 / 4;
 
@@ -386,6 +388,7 @@ impl Engines {
             height: regs[I2M_DST_HEIGHT],
             block_height: 1 << ((regs[I2M_DST_BLOCK_SIZE] >> 4) & 7).min(5),
         };
+        let origin = (regs[I2M_DST_ORIGIN_X], regs[I2M_DST_ORIGIN_Y]);
         let pos = self.i2m_pos.entry((ch, sub)).or_insert(0);
         let bytes = v.to_le_bytes();
         for b in bytes {
@@ -394,8 +397,14 @@ impl Engines {
             if y >= lines {
                 continue;
             }
-            // One line, or pitch layout: consecutive bytes extend one fill.
-            let at = base + if lines == 1 { x as u64 } else { dst.offset(x, y) };
+            // Pitch layout from OFFSET_OUT; block linear at the origin
+            // (bytes, lines) inside the surface.
+            let at = base
+                + match dst.pitch {
+                    Some(p) => y as u64 * p as u64 + x as u64,
+                    None => dst.offset(x + origin.0, y + origin.1),
+                };
+            // Consecutive bytes extend one fill.
             match self.actions.last_mut() {
                 Some(Action::Fill { va, size, pattern }) if *va + *size == at && pattern.len() as u64 == *size => {
                     pattern.push(b);
