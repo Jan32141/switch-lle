@@ -904,9 +904,10 @@ impl A9 {
     /// access needs the full path.
     #[inline]
     fn fast_write(&mut self, mem: &mut impl A9Mem, va: u32, size: u32, val: u32) -> bool {
-        // Opt-in until verified against a full boot: SL_ADSP_WCACHE=1.
+        // On by default (a HOME-menu run gives the same instructions, time
+        // and frames as without it); SL_ADSP_WCACHE=0 turns it off.
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("SL_ADSP_WCACHE").is_ok_and(|v| v == "1")) {
+        if !*ON.get_or_init(|| std::env::var("SL_ADSP_WCACHE").map_or(true, |v| v != "0")) {
             return false;
         }
         if (va & 0xfff) + size > 0x1000 || mem.exclusive_armed() {
