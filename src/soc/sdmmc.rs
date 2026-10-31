@@ -489,6 +489,14 @@ impl Card {
         c
     }
 
+    /// The same card after a power cycle: its contents (and journal) with
+    /// the protocol state reset.
+    pub fn power_cycled(self) -> Card {
+        let mut c = Card::new(self.kind, self.parts);
+        c.journal = self.journal;
+        c
+    }
+
     /// A guest write to partition `part` at byte `addr`.
     fn write(&mut self, part: usize, addr: u64, buf: &[u8]) {
         if let Some(p) = self.parts.get_mut(part) {

@@ -515,6 +515,65 @@ fn key_button(keycode: u8) -> Option<(u8, u8, u8)> {
     })
 }
 
+/// Apply the command-line settings to a freshly built machine.
+fn configure(m: &mut switch_lle::machine::Machine, o: &Options) {
+    let tracing_deferred = o.trace_from > 0;
+    m.bpmp.trace = o.trace_bpmp && !tracing_deferred;
+    m.adsp.trace = o.trace_adsp && !tracing_deferred;
+    // SL_ADSP_WATCH=addr,addr,...: log when the ADSP executes these.
+    if let Ok(v) = std::env::var("SL_ADSP_WATCH") {
+        m.adsp.watch = v
+            .split(',')
+            .filter_map(|a| u32::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok())
+            .map(|a| (a & !1, 0))
+            .collect();
+    }
+    m.bpmp.breakpoints = o.break_bpmp.clone();
+    m.bus.trace_mmio = o.trace_mmio && !tracing_deferred;
+    m.bus.trace_range = o.trace_range;
+    m.bus.skip_timer_polls = !o.no_timer_skip;
+    m.bus.mmio_latency = o.mmio_latency;
+    if !o.no_jit {
+        m.enable_jit();
+    }
+    for c in m.cores.iter_mut() {
+        c.trace = o.trace_a64 && !tracing_deferred;
+        c.breakpoints = o.break_a64.clone();
+        c.watch = o.watch_a64.clone();
+        c.tracepoints = o.log_a64.clone();
+        c.dumps = o.dump_a64.clone();
+        c.stop_on_undef = o.stop_on_undef;
+        c.trace_svc = o.trace_svc && !tracing_deferred;
+        c.trace_svc_asid = o.trace_svc_asid;
+        c.stop_on_fatal = o.stop_on_fatal;
+        c.trace_el0 = if tracing_deferred || o.trace_el0_at.is_some() { None } else { o.trace_el0 };
+        c.trace_el0_at = o.trace_el0_at.zip(o.trace_el0);
+    }
+    for u in m.bus.dev.uart.iter_mut() {
+        u.echo = !o.quiet_uart;
+    }
+
+}
+
+/// The console rebooted: start again from the RCM payload with a fresh
+/// machine, keeping the SD card and eMMC contents (as with a modchip or an
+/// auto-injector re-sending the payload).
+fn reboot(m: &mut switch_lle::machine::Machine, o: &Options) -> Result<(), String> {
+    save_storage(m);
+    let cards: Vec<_> = m.bus.dev.sdmmc.iter_mut().map(|s| s.card.take()).collect();
+    let mut n = loader::build(&o.mode, &o.cfg)?;
+    n.slice = o.slice;
+    configure(&mut n, o);
+    for (s, card) in n.bus.dev.sdmmc.iter_mut().zip(cards) {
+        if let Some(c) = card {
+            s.attach(c.power_cycled());
+        }
+    }
+    *m = n;
+    eprintln!("[info ] reboot: starting the RCM payload again");
+    Ok(())
+}
+
 /// Run, saving a numbered framebuffer snapshot every `fb_every_ms` of
 /// emulated time (`<fb-dump stem>-NNNN.ppm`).
 fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> StopReason {
@@ -607,6 +666,18 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
         let limit = m.total_instructions() + 1_000_000;
         let limit = o.max_instr.map_or(limit, |max| limit.min(max));
         let r = m.run(Some(limit));
+        // SL_REBOOT_AT=<ms>: request a reboot at that emulated time (once).
+        static REBOOT_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static REBOOT_INIT: std::sync::Once = std::sync::Once::new();
+        REBOOT_INIT.call_once(|| {
+            let at = std::env::var("SL_REBOOT_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            REBOOT_AT.store(at, std::sync::atomic::Ordering::Relaxed);
+        });
+        let at = REBOOT_AT.load(std::sync::atomic::Ordering::Relaxed);
+        if at > 0 && m.bus.clock.us() / 1000 >= at {
+            REBOOT_AT.store(0, std::sync::atomic::Ordering::Relaxed);
+            m.bus.sig.reboot_requested = true;
+        }
         // Scripted taps
         let now_ms = m.bus.clock.us() / 1000;
         for &(x, y, at, dur) in &o.taps {
@@ -739,6 +810,18 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
             }
             next_us += o.fb_every_ms * 1000;
         }
+        if r == StopReason::Reboot {
+            if let Err(e) = reboot(m, o) {
+                eprintln!("[warn ] reboot failed: {}", e);
+                return r;
+            }
+            next_us = o.fb_every_ms * 1000;
+            menu_dirty = true;
+            // The new machine's counters start from zero.
+            last = (std::time::Instant::now(), m.total_instructions(), m.adsp.instructions, m.adsp_ns);
+            last_gpu = gpu_stats(m);
+            continue;
+        }
         if r != StopReason::InstructionLimit || o.max_instr.is_some_and(|max| m.total_instructions() >= max) {
             return r;
         }
@@ -847,40 +930,7 @@ fn main() -> ExitCode {
         return jit_verify(m, &o);
     }
     let tracing_deferred = o.trace_from > 0;
-    m.bpmp.trace = o.trace_bpmp && !tracing_deferred;
-    m.adsp.trace = o.trace_adsp && !tracing_deferred;
-    // SL_ADSP_WATCH=addr,addr,...: log when the ADSP executes these.
-    if let Ok(v) = std::env::var("SL_ADSP_WATCH") {
-        m.adsp.watch = v
-            .split(',')
-            .filter_map(|a| u32::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok())
-            .map(|a| (a & !1, 0))
-            .collect();
-    }
-    m.bpmp.breakpoints = o.break_bpmp.clone();
-    m.bus.trace_mmio = o.trace_mmio && !tracing_deferred;
-    m.bus.trace_range = o.trace_range;
-    m.bus.skip_timer_polls = !o.no_timer_skip;
-    m.bus.mmio_latency = o.mmio_latency;
-    if !o.no_jit {
-        m.enable_jit();
-    }
-    for c in m.cores.iter_mut() {
-        c.trace = o.trace_a64 && !tracing_deferred;
-        c.breakpoints = o.break_a64.clone();
-        c.watch = o.watch_a64.clone();
-        c.tracepoints = o.log_a64.clone();
-        c.dumps = o.dump_a64.clone();
-        c.stop_on_undef = o.stop_on_undef;
-        c.trace_svc = o.trace_svc && !tracing_deferred;
-        c.trace_svc_asid = o.trace_svc_asid;
-        c.stop_on_fatal = o.stop_on_fatal;
-        c.trace_el0 = if tracing_deferred || o.trace_el0_at.is_some() { None } else { o.trace_el0 };
-        c.trace_el0_at = o.trace_el0_at.zip(o.trace_el0);
-    }
-    for u in m.bus.dev.uart.iter_mut() {
-        u.echo = !o.quiet_uart;
-    }
+    configure(&mut m, &o);
 
     let t0 = std::time::Instant::now();
     let mut reason = None;
