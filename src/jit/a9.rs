@@ -21,6 +21,8 @@ pub struct A9Ctx {
     pub bus: *mut Bus,
     /// The core's read cache (`A9::jit_hcache`).
     pub hcache: *const [usize; 2],
+    /// The core's write cache (`A9::jit_wcache`).
+    pub wcache: *const [usize; 2],
 }
 
 /// Generated block: ctx -> guest instructions executed. The block leaves
@@ -54,6 +56,10 @@ extern "C" fn h_store(ctx: *mut A9Ctx, addr: u32, size: u32, val: u32, pc: u32) 
 }
 
 const OFF_CTX_HCACHE: i32 = std::mem::offset_of!(A9Ctx, hcache) as i32;
+const OFF_CTX_WCACHE: i32 = std::mem::offset_of!(A9Ctx, wcache) as i32;
+const OFF_CTX_BUS: i32 = std::mem::offset_of!(A9Ctx, bus) as i32;
+const OFF_EXCL_FREE: i32 = std::mem::offset_of!(Bus, exclusive_all_free) as i32;
+const OFF_EXCL_TAG: i32 = std::mem::offset_of!(A9, excl_tag) as i32;
 const OFF_R: i32 = std::mem::offset_of!(A9, r) as i32;
 const OFF_PC: i32 = OFF_R + 15 * 4;
 const OFF_CPSR: i32 = std::mem::offset_of!(A9, cpsr) as i32;
@@ -277,9 +283,47 @@ impl Translator {
         self.st(rt, RAX);
     }
 
-    /// Store the low `size` bytes of Rt at the address in esi.
+    /// Store the low `size` bytes of Rt at the address in esi: straight to
+    /// host memory through the write cache when no exclusive monitor is in
+    /// the way, else through the helper.
     fn store(&mut self, rt: u32, size: u32, pc: u32, idx: u32) {
         let e = &mut self.e;
+        let mut slow = Vec::new();
+        // Another processor's monitor armed: the bus must see the store.
+        e.load64(RAX, R12, OFF_CTX_BUS);
+        e.load_sized(RAX, RAX, OFF_EXCL_FREE, 1, 0);
+        e.test_rr(RAX, RAX);
+        slow.push(e.jcc_fwd(cc::E));
+        // This core's own monitor on the address.
+        e.mov_rr(RAX, RSI);
+        e.alu_ri(Alu::And, RAX, !7);
+        e.load32(RCX, RBX, OFF_EXCL_TAG);
+        e.alu_rr(Alu::Cmp, RAX, RCX);
+        slow.push(e.jcc_fwd(cc::E));
+        // Crossing the page.
+        e.mov_rr(RAX, RSI);
+        e.alu_ri(Alu::And, RAX, 0xfff);
+        e.alu_ri(Alu::Cmp, RAX, 0x1000 - size);
+        slow.push(e.jcc_fwd(cc::A));
+        // Write cache entry for the page: [page + 1, host].
+        e.mov_rr(RCX, RSI);
+        e.shift_ri(Shift::Shr, RCX, 12);
+        e.mov_rr(RDX, RCX);
+        e.alu_ri(Alu::And, RDX, 255);
+        e.shift_ri(Shift::Shl, RDX, 4);
+        e.load64(R8, R12, OFF_CTX_WCACHE);
+        e.alu_rr64(Alu::Add, RDX, R8);
+        e.alu_ri(Alu::Add, RCX, 1);
+        e.cmp_rm64(RCX, RDX, 0);
+        slow.push(e.jcc_fwd(cc::NE));
+        e.load64(RCX, RDX, 8);
+        e.alu_rr64(Alu::Add, RAX, RCX);
+        e.load32(RCX, RBX, OFF_R + 4 * rt as i32);
+        e.store_sized(RAX, 0, RCX, size as u8);
+        let done = e.jmp_fwd();
+        for l in slow {
+            e.bind(l);
+        }
         e.mov_rr64(RDI, R12);
         e.mov_ri(RDX, size);
         e.load32(RCX, RBX, OFF_R + 4 * rt as i32);
@@ -289,6 +333,7 @@ impl Translator {
         let ok = e.jcc_fwd(cc::E);
         self.exit(idx + 1);
         self.e.bind(ok);
+        self.e.bind(done);
     }
 
     /// Native Thumb 16-bit loads and stores.

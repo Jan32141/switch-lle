@@ -155,10 +155,13 @@ pub struct A9 {
     /// is looked up by virtual address under this generation).
     pub xlat_gen: u64,
     /// The same for writes (`A9Mem::host_page_w`).
-    wcache: Box<[(u32, usize); HCACHE]>,
+    wcache: Box<[[usize; 2]; HCACHE]>,
     wgen: u64,
     /// Exclusive monitor: the address of the last LDREX, if still open.
     exclusive: Option<u32>,
+    /// `exclusive` for translated code: the address with bits 2:0 clear,
+    /// or 1 (never an aligned address) when none is held.
+    pub excl_tag: u32,
     pub vfp: vfp::Vfp,
     /// Unimplemented encodings already reported (encoding -> count).
     reported: std::collections::HashMap<u32, u32>,
@@ -219,10 +222,11 @@ impl A9 {
             tlb: Default::default(),
             hcache: Box::new([[0, 0]; HCACHE]),
             hgen: u64::MAX,
-            wcache: Box::new([(0, 0); HCACHE]),
+            wcache: Box::new([[0, 0]; HCACHE]),
             xlat_gen: 0,
             wgen: u64::MAX,
             exclusive: None,
+            excl_tag: 1,
             vfp: Default::default(),
             reported: Default::default(),
             trace: false,
@@ -351,7 +355,7 @@ impl A9 {
         }
         let base = if self.sctlr & SCTLR_V != 0 { 0xffff_0000 } else { self.vbar };
         self.r[15] = base.wrapping_add(vector);
-        self.exclusive = None;
+        self.set_exclusive(None);
     }
 
     // ---- support for the translator (jit/a9.rs) ----
@@ -379,6 +383,25 @@ impl A9 {
             }
         }
         self.r[15] != next || self.cpsr & mask != before || self.waiting || self.halted || self.xlat_gen != xlat
+    }
+
+    /// The write cache for translated code ([virtual page + 1, host page]
+    /// as `jit_hcache`), synchronised with `A9Mem::host_gen_w`. Translated
+    /// stores use it only while no other processor has a monitor armed
+    /// and not on the page of this core's own monitor (`excl_tag`).
+    pub fn jit_wcache(&mut self, mem: &impl A9Mem) -> *const [usize; 2] {
+        let gen = mem.host_gen_w();
+        if gen != self.wgen {
+            self.wcache.fill([0, 0]);
+            self.wgen = gen;
+        }
+        self.wcache.as_ptr()
+    }
+
+    /// Arm or clear the exclusive monitor (keeping `excl_tag` in step).
+    fn set_exclusive(&mut self, e: Option<u32>) {
+        self.exclusive = e;
+        self.excl_tag = e.map_or(1, |a| a & !7);
     }
 
     /// The read cache for translated code: [virtual page + 1, host page]
@@ -915,20 +938,20 @@ impl A9 {
         }
         let gen = mem.host_gen_w();
         if gen != self.wgen {
-            self.wcache.fill((0, 0));
+            self.wcache.fill([0, 0]);
             self.wgen = gen;
         }
         let vpn = va >> 12;
         let slot = vpn as usize % HCACHE;
-        let (tag, mut host) = self.wcache[slot];
-        if tag != vpn.wrapping_add(1) {
+        let [tag, mut host] = self.wcache[slot];
+        if tag != vpn as usize + 1 {
             let Ok(pa) = self.translate(mem, va) else { return false };
             let Some(h) = mem.host_page_w(pa & !0xfff) else { return false };
             host = h as usize;
-            self.wcache[slot] = (vpn.wrapping_add(1), host);
+            self.wcache[slot] = [vpn as usize + 1, host];
         }
         if self.exclusive.is_some_and(|e| e & !7 == va & !7) {
-            self.exclusive = None;
+            self.set_exclusive(None);
         }
         // SAFETY: host_page_w returned a live 4 KiB RAM page and the access
         // stays inside it.
@@ -956,7 +979,7 @@ impl A9 {
         match self.translate(mem, va) {
             Ok(pa) => {
                 if self.exclusive.is_some_and(|e| e & !7 == va & !7) {
-                    self.exclusive = None;
+                    self.set_exclusive(None);
                 }
                 if pa & (size - 1) != 0 && size > 1 {
                     for i in 0..size {
@@ -980,7 +1003,7 @@ impl A9 {
     fn cp15(&mut self, read: bool, opc1: u32, crn: u32, crm: u32, opc2: u32, val: &mut u32) -> bool {
         if !read && matches!(crn, 1 | 2 | 3 | 8) {
             self.hcache.fill([0, 0]);
-            self.wcache.fill((0, 0));
+            self.wcache.fill([0, 0]);
             self.xlat_gen += 1;
         }
         let reg: Option<&mut u32> = match (crn, opc1, crm, opc2) {

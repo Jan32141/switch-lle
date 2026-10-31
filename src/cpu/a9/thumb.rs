@@ -505,7 +505,7 @@ impl A9 {
                 0x3b => {
                     // CLREX, DSB, DMB, ISB
                     if op >> 4 & 0xf == 2 {
-                        self.exclusive = None;
+                        self.set_exclusive(None);
                     }
                 }
                 0x3c => {

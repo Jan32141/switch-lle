@@ -691,7 +691,8 @@ mod imp {
                 let k = match f {
                     Some(f) => {
                         let hcache = cpu.jit_hcache(&crate::bus::AdspMem(bus));
-                        let mut ctx = super::a9::A9Ctx { cpu, bus, hcache };
+                        let wcache = cpu.jit_wcache(&crate::bus::AdspMem(bus));
+                        let mut ctx = super::a9::A9Ctx { cpu, bus, hcache, wcache };
                         // SAFETY: ctx points at live, exclusively borrowed state.
                         let k = unsafe { f(&mut ctx) } as u64;
                         cpu.instructions += k;

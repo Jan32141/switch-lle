@@ -369,7 +369,7 @@ impl A9 {
             let Ok(v) = self.read_mem(mem, addr, size) else { return };
             self.r[rt] = v;
         }
-        self.exclusive = Some(addr);
+        self.set_exclusive(Some(addr));
     }
 
     pub(super) fn store_exclusive(
@@ -395,7 +395,7 @@ impl A9 {
         } else {
             self.r[rd] = 1;
         }
-        self.exclusive = None;
+        self.set_exclusive(None);
     }
 
     fn arm_extra_ldst(&mut self, mem: &mut impl A9Mem, op: u32) {
@@ -859,7 +859,7 @@ impl A9 {
         } else if op & 0xffff_fff0 == 0xf57f_f010 || op & 0xffff_ff00 == 0xf57f_f000 {
             // CLREX / barriers
             if op & 0xf0 == 0x10 {
-                self.exclusive = None;
+                self.set_exclusive(None);
             }
         } else if op & 0x0c00_0000 == 0x0400_0000 && op & (1 << 20) != 0 {
             // PLD / PLDW / PLI
