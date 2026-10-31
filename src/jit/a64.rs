@@ -38,6 +38,34 @@ pub struct A64Ctx {
     /// Set by a linkable exit that could not chain: the cell to fill
     /// with the block at `core.pc`.
     pub last_cell: *mut LinkCell,
+    /// The core's jump table for indirect branches (JTABLE_ENTRIES).
+    pub jtable: *const JEntry,
+}
+
+/// Indirect branches (BR, BLR, RET) look their target up here: entries
+/// are filled by the dispatcher for every block it enters, and hold while
+/// the stamp matches (see `LinkCell`).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct JEntry {
+    pub pc: u64,
+    pub stamp: u64,
+    /// The block's chain entry.
+    pub code: u64,
+    _pad: u64,
+}
+
+pub const JTABLE_ENTRIES: usize = 1 << 12;
+
+impl JEntry {
+    pub fn new(pc: u64, stamp: u64, code: u64) -> JEntry {
+        JEntry { pc, stamp, code, _pad: 0 }
+    }
+}
+
+/// The jump table slot of `pc`.
+pub fn jtable_slot(pc: u64) -> usize {
+    ((pc >> 2) as usize) & (JTABLE_ENTRIES - 1)
 }
 
 /// Where a block's direct exit continues: the target block's chain entry,
@@ -198,6 +226,7 @@ const OFF_CTX_EPOCH: i32 = std::mem::offset_of!(A64Ctx, epoch) as i32;
 const OFF_CTX_BUDGET: i32 = std::mem::offset_of!(A64Ctx, budget) as i32;
 const OFF_CTX_LAST: i32 = std::mem::offset_of!(A64Ctx, last_cell) as i32;
 const OFF_CTX_BUS: i32 = std::mem::offset_of!(A64Ctx, bus) as i32;
+const OFF_CTX_JTABLE: i32 = std::mem::offset_of!(A64Ctx, jtable) as i32;
 /// Host registers that hold guest registers inside a block (callee-saved,
 /// so they survive helper calls; written back before them). R15 counts
 /// the chain's instructions.
@@ -209,6 +238,7 @@ const OFF_SP: i32 = std::mem::offset_of!(Core, sp_el) as i32;
 const OFF_PC: i32 = std::mem::offset_of!(Core, pc) as i32;
 const OFF_VREG: i32 = std::mem::offset_of!(Core, vreg) as i32;
 const OFF_TPIDR0: i32 = std::mem::offset_of!(Core, tpidr) as i32;
+const OFF_SCTLR: i32 = std::mem::offset_of!(Core, sctlr) as i32;
 const OFF_TPIDRRO: i32 = std::mem::offset_of!(Core, tpidrro_el0) as i32;
 const OFF_CPACR: i32 = std::mem::offset_of!(Core, cpacr_el1) as i32;
 const OFF_CPTR2: i32 = std::mem::offset_of!(Core, cptr_el2) as i32;
@@ -252,6 +282,7 @@ struct Translator<'a> {
     e: Emitter,
     cells: &'a mut LinkCells,
     /// First guest pc of the block (direct exits within its page chain).
+    #[allow(dead_code)]
     start: u64,
     /// Exits: (jump to patch, instruction count to return).
     exits: Vec<(Label, u32)>,
@@ -329,11 +360,12 @@ impl Translator<'_> {
     }
 
     /// Continue at `target` after `n` instructions: jump straight into
-    /// the target block when it is in this page (same translation and
-    /// mode) and linked, else return to the dispatcher.
+    /// the target block when linked under the current stamp (see the
+    /// dispatcher's `stamp`), else return to the dispatcher.
     fn exit_to(&mut self, target: u64, n: u32) {
         self.set_pc_imm(target);
-        let cell = if (target ^ self.start) >> 12 == 0 { self.cells.alloc() } else { None };
+        // Any target: the cell's stamp says whether its block still holds.
+        let cell = self.cells.alloc();
         let Some(cell) = cell else {
             self.exit(n);
             return;
@@ -486,7 +518,10 @@ impl Translator<'_> {
             None => {
                 // System instructions (MSR/MRS, barriers, TLBI, hints...)
                 // and exception generation end the block.
-                let ends = i & 0xffc0_0000 == 0xd500_0000 || i & 0xff00_0000 == 0xd400_0000;
+                // MRS only reads (the interpreter still ends the block itself
+                // when it raises an exception).
+                let mrs = i & 0xfff0_0000 == 0xd530_0000;
+                let ends = (i & 0xffc0_0000 == 0xd500_0000 && !mrs) || i & 0xff00_0000 == 0xd400_0000;
                 self.interp(i, pc, idx, ends)
             }
         }
@@ -638,6 +673,34 @@ impl Translator<'_> {
         self.interp(i, pc, idx, false);
         self.e.bind(done);
         Some(Flow::Continue)
+    }
+
+    fn dc_zva(&mut self, i: u32, pc: u64, idx: u32) -> Flow {
+        self.ld(RSI, bits(i, 4, 0), false);
+        self.e.alu_ri64(Alu::And, RSI, !63);
+        let mut slow = Vec::new();
+        if self.el == 0 {
+            self.e.load64(RCX, RBX, OFF_SCTLR + 8);
+            self.e.test_ri(RCX, 1 << 14);
+            slow.push(self.e.jcc_fwd(cc::E));
+        }
+        slow.extend(self.fast_access(64, true));
+        let e = &mut self.e;
+        e.sse_rr(0x66, 0xef, XMM0, XMM0); // pxor xmm0, xmm0
+        for o in [0, 16, 32, 48] {
+            e.movdqu_store(RAX, o, XMM0);
+        }
+        let done = e.jmp_fwd();
+        for l in slow {
+            self.e.bind(l);
+        }
+        let e = &mut self.e;
+        e.mov_rr64(RDI, R12);
+        e.mov_ri(RDX, 1);
+        e.call_abs(h_fill as *const () as u64);
+        self.interp(i, pc, idx, false);
+        self.e.bind(done);
+        Flow::Continue
     }
 
     fn ldst(&mut self, i: u32, pc: u64, idx: u32) -> Option<Flow> {
@@ -1021,6 +1084,12 @@ impl Translator<'_> {
         // interpreter. Not DC ZVA (C4, writes memory) or AT (C8, C9).
         if i & 0xffff_f000 == 0xd50b_7000 && !matches!(bits(i, 11, 8), 4 | 8 | 9) {
             return Some(Flow::Continue);
+        }
+        // DC ZVA: zero the 64-byte block (DCZID_EL0 = 4) through the
+        // store fast path; at EL0 only when SCTLR_EL1.DZE allows it (else
+        // the interpreter raises the exception).
+        if i & 0xffff_ffe0 == 0xd50b_7420 {
+            return Some(self.dc_zva(i, pc, idx));
         }
         // MRS TPIDR_EL0 / TPIDRRO_EL0, MSR TPIDR_EL0
         if i & 0xffff_ffe0 == 0xd53b_d040 || i & 0xffff_ffe0 == 0xd53b_d060 {
@@ -1483,10 +1552,38 @@ impl Translator<'_> {
                 self.st(30, RCX, false, true);
             }
             self.e.store64(RBX, OFF_PC, RAX);
-            self.exit(idx + 1);
+            self.jump_indirect(idx + 1);
             return Some(Flow::End);
         }
         None
+    }
+
+    /// Continue at the pc in rax (already stored) after `n` instructions:
+    /// through the jump table when the target block is there under the
+    /// current stamp and budget remains, else back to the dispatcher.
+    fn jump_indirect(&mut self, n: u32) {
+        self.writeback();
+        let e = &mut self.e;
+        e.alu_ri(Alu::Add, R15, n);
+        e.mov_rr64(RCX, RAX);
+        e.shift_ri64(Shift::Shr, RCX, 2);
+        e.alu_ri(Alu::And, RCX, (JTABLE_ENTRIES - 1) as u32);
+        e.shift_ri64(Shift::Shl, RCX, 5);
+        e.load64(RDX, R12, OFF_CTX_JTABLE);
+        e.alu_rr64(Alu::Add, RCX, RDX);
+        e.cmp_rm64(RAX, RCX, 0);
+        let miss = e.jcc_fwd(cc::NE);
+        e.load64(RDX, RCX, 8);
+        e.cmp_rm64(RDX, R12, OFF_CTX_EPOCH);
+        let stale = e.jcc_fwd(cc::NE);
+        e.cmp_rm64(R15, R12, OFF_CTX_BUDGET);
+        let spent = e.jcc_fwd(cc::AE);
+        e.load64(RAX, RCX, 16);
+        e.jmp_reg(RAX);
+        e.bind(miss);
+        e.bind(stale);
+        e.bind(spent);
+        self.exit(0);
     }
 
     fn finish(mut self) -> Vec<u8> {

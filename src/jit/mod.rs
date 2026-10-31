@@ -211,6 +211,8 @@ mod imp {
         htlb: Vec<Vec<Box<HostTlb>>>,
         /// Per core: the next host TLB to reuse.
         htlb_next: [usize; 4],
+        /// Per core: indirect branch targets (see `a64::JEntry`).
+        jtable: Vec<Box<[a64::JEntry]>>,
         /// Direct-mapped block cache per core in front of the translation
         /// and the map: valid while the core's TLB generation and `epoch`
         /// (bumped whenever blocks are dropped) are unchanged.
@@ -238,6 +240,7 @@ mod imp {
                 page_blocks: Default::default(),
                 htlb: (0..4).map(|_| (0..HTLB_SETS).map(|_| HostTlb::new()).collect()).collect(),
                 htlb_next: [0; 4],
+                jtable: (0..4).map(|_| vec![a64::JEntry::default(); a64::JTABLE_ENTRIES].into_boxed_slice()).collect(),
                 fast: (0..4).map(|_| vec![FastEntry::default(); FAST_ENTRIES]).collect(),
                 asid_epoch: (0..4).map(|_| vec![0; 1 << 16]).collect(),
                 epoch: 1,
@@ -298,6 +301,18 @@ mod imp {
                     }
                 }
             }
+        }
+
+        /// What decides which block a pc runs: JIT epoch, mode (EL, SP
+        /// selection), address space and its invalidation epoch, TLB
+        /// generation.
+        fn stamp(&self, core: &Core) -> u64 {
+            let asid = core.cur_asid();
+            let mut h = self.epoch;
+            for v in [(core.el | (core.spsel as u8) << 2) as u64, asid as u64, self.asid_epoch[core.id & 3][asid as usize] as u64, core.tlb.gen] {
+                h = (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+            }
+            h | 1
         }
 
         fn lookup(&mut self, core: &mut Core, bus: &mut Bus) -> Option<A64BlockFn> {
@@ -443,7 +458,16 @@ mod imp {
                         }
                         let htlb: *mut HostTlb = &mut **t;
                         let budget = CHAIN_BUDGET.min(n - done);
-                        let mut ctx = A64Ctx { core, bus, htlb, epoch: self.epoch, budget, last_cell: std::ptr::null_mut() };
+                        // Chained jumps check this stamp: blocks linked under
+                        // another JIT epoch, mode, address space or TLB
+                        // generation are not entered (so jumps to other
+                        // pages can be chained too).
+                        let stamp = self.stamp(core);
+                        // Indirect branches find this block from now on.
+                        let jt = &mut self.jtable[core.id & 3];
+                        jt[a64::jtable_slot(core.pc)] = a64::JEntry::new(core.pc, stamp, f as usize as u64 + self.chain_offset as u64);
+                        let jtable = jt.as_ptr();
+                        let mut ctx = A64Ctx { core, bus, htlb, epoch: stamp, budget, last_cell: std::ptr::null_mut(), jtable };
                         // SAFETY: ctx points at live, exclusively borrowed state.
                         let k = (unsafe { f(&mut ctx) }) as u64;
                         let cell = ctx.last_cell;
@@ -454,7 +478,8 @@ mod imp {
                             if let Some(next) = self.lookup(core, bus) {
                                 // SAFETY: cells live as long as the JIT; the
                                 // lookup may have flushed, which the epoch shows.
-                                unsafe { *cell = LinkCell { code: next as u64 + self.chain_offset as u64, epoch: self.epoch } };
+                                let stamp = self.stamp(core);
+                                unsafe { *cell = LinkCell { code: next as u64 + self.chain_offset as u64, epoch: stamp } };
                             }
                         }
                         k

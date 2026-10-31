@@ -436,3 +436,23 @@ fn a64_load_acquire_store_release() {
         eprint!("{}", super::a64::hist_report());
     }
 }
+
+#[test]
+fn a64_dc_zva_and_mrs_in_block() {
+    // dc zva, x1; dc zva, x2; ldr x5, [x1]; mrs x9, nzcv;
+    // adds x10, x5, x6; mrs x11, nzcv; hlt #0
+    let code = [0xd50b_7421, 0xd50b_7422, 0xf940_0025, 0xd53b_4209, 0xab06_00aa, 0xd53b_420b, 0xd440_0000];
+    for seed in 0..16 {
+        a64_compare(&code, seed, true);
+    }
+}
+
+#[test]
+fn a64_calls_and_returns_through_the_jump_table() {
+    // mov x9, #50; loop: bl f; subs x9, x9, #1; b.ne loop; hlt #0
+    // f: add x10, x10, #3; ret
+    let code = [0xd280_0649, 0x9400_0004, 0xf100_0529, 0x54ff_ffc1, 0xd440_0000, 0x9100_114a, 0xd65f_03c0];
+    for seed in 0..8 {
+        a64_compare(&code, seed, false);
+    }
+}
