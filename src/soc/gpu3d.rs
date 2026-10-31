@@ -64,6 +64,9 @@ pub struct Renderer {
     /// Host time per draw stage: setup, render target read, memo key,
     /// memo reuse, shading.
     pub stage_ns: [u64; 5],
+    /// Setup split up: programs, vertices (fetch and vertex shader), pixel
+    /// shader inputs (constant buffers, textures) and the rest.
+    pub setup_ns: [u64; 4],
     /// Results of recent draws by a hash of everything they read (see
     /// `draw_inner`): the band of the render target they produced.
     memo: HashMap<u64, Vec<u8>>,
@@ -927,6 +930,8 @@ impl Renderer {
             }
         }
         let [Some(vs), Some(ps)] = progs else { return };
+        let t_progs = std::time::Instant::now();
+        self.setup_ns[0] += t_progs.duration_since(t_draw).as_nanos() as u64;
         if vs.is_empty() || ps.is_empty() {
             return;
         }
@@ -1035,6 +1040,8 @@ impl Renderer {
             outs.push(io.vout);
         }
 
+        let t_verts = std::time::Instant::now();
+        self.setup_ns[1] += t_verts.duration_since(t_progs).as_nanos() as u64;
         // Viewport 0.
         let vp: [f32; 6] = std::array::from_fn(|i| f(regs[VIEWPORT + i]));
         let screen: Vec<[f32; 3]> = outs
@@ -1082,6 +1089,8 @@ impl Renderer {
             }
         }
 
+        let t_env = std::time::Instant::now();
+        self.setup_ns[2] += t_env.duration_since(t_verts).as_nanos() as u64;
         // Only the parts of the render target the triangles cover are read
         // and written back: whole GOBs (64 bytes x 8 rows) for block-linear
         // targets, row pieces for pitch-linear ones. `surf` is a host copy
@@ -1134,6 +1143,7 @@ impl Renderer {
         }
         let t_setup = std::time::Instant::now();
         self.stage_ns[0] += t_setup.duration_since(t_draw).as_nanos() as u64;
+        self.setup_ns[3] += t_setup.duration_since(t_env).as_nanos() as u64;
         let mut surf = self.surfaces.remove(&rt.va).unwrap_or_default();
         surf.resize(size, 0);
         for &(o, n) in &spans {
