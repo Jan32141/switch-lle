@@ -19,7 +19,7 @@
 use super::x86::{
     cc, Alu, Emitter, Label, Shift, R10, R11, R12, R13, R14, R15, R8, R9, RAX, RBP, RBX, RCX, RDI, RDX, RSI,
 };
-use crate::bus::{Bus, NO_EXCLUSIVE};
+use crate::bus::Bus;
 use crate::cpu::a64::mmu::Access;
 use crate::cpu::a64::{decode_bit_masks, Core};
 use crate::soc::map::DRAM_BASE;
@@ -201,7 +201,7 @@ const OFF_CTX_BUS: i32 = std::mem::offset_of!(A64Ctx, bus) as i32;
 /// the chain's instructions.
 const CACHE_REGS: [u8; 2] = [RBP, R13];
 const OFF_HTLB_W: i32 = std::mem::offset_of!(HostTlb, w) as i32;
-const OFF_EXCL: i32 = std::mem::offset_of!(Bus, exclusive) as i32;
+const OFF_EXCL_FREE: i32 = std::mem::offset_of!(Bus, exclusive_all_free) as i32;
 const OFF_X: i32 = std::mem::offset_of!(Core, x) as i32;
 const OFF_SP: i32 = std::mem::offset_of!(Core, sp_el) as i32;
 const OFF_PC: i32 = std::mem::offset_of!(Core, pc) as i32;
@@ -516,15 +516,12 @@ impl Translator<'_> {
         slow.push(e.jcc_fwd(cc::A));
         if write {
             // A store must clear other cores' exclusive reservations; leave
-            // that to the bus whenever any monitor is armed.
-            // (Testing Bus::exclusive_all_free instead of the six slots
-            // changed the boot's timing slightly for a reason not yet
-            // understood, so the slots are compared one by one.)
+            // that to the bus whenever any monitor is armed
+            // (Bus::exclusive_all_free, kept by every change to the slots).
             e.load64(RAX, R12, OFF_CTX_BUS);
-            for k in 0..6 {
-                e.cmp_m64_imm(RAX, OFF_EXCL + 8 * k, NO_EXCLUSIVE as i64 as i32);
-                slow.push(e.jcc_fwd(cc::NE));
-            }
+            e.load_sized(RAX, RAX, OFF_EXCL_FREE, 1, 0);
+            e.test_rr(RAX, RAX);
+            slow.push(e.jcc_fwd(cc::E));
         }
         e.load64(RAX, RCX, table + 8);
         e.alu_rr64(Alu::Add, RAX, RDX);
