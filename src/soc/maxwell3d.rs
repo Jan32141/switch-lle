@@ -353,6 +353,9 @@ pub struct Engines {
     /// (channel, subchannel) -> bytes written so far by the running
     /// inline-to-memory transfer.
     i2m_pos: HashMap<(u32, u32), u32>,
+    /// (channel, subchannel) -> whether the next draw is indexed: the
+    /// later of a VB_COUNT (no) or IB_COUNT (yes) write decides.
+    indexed: HashMap<(u32, u32), bool>,
     /// (channel, subchannel) -> engine registers.
     regs: HashMap<(u32, u32), Vec<u32>>,
     /// The render target last drawn to, with its channel's instance block.
@@ -516,6 +519,12 @@ impl Engines {
             return;
         }
         match m {
+            VB_COUNT => {
+                self.indexed.insert((ch, sub), false);
+            }
+            IB_COUNT => {
+                self.indexed.insert((ch, sub), true);
+            }
             MACRO_UPLOAD_ADDRESS => self.mme.entry(ch).or_default().upload = v as usize,
             MACRO_UPLOAD_DATA => {
                 let mme = self.mme.entry(ch).or_default();
@@ -536,7 +545,12 @@ impl Engines {
             }
             CLEAR_BUFFERS => self.clear(ch, inst, sub, v),
             VERTEX_END => {
-                let regs = self.regs[&(ch, sub)].clone();
+                let mut regs = self.regs[&(ch, sub)].clone();
+                // A plain draw after an indexed one: the stale index count
+                // must not make it indexed.
+                if !self.indexed.get(&(ch, sub)).copied().unwrap_or(true) {
+                    regs[IB_COUNT] = 0;
+                }
                 let cbufs = self.cbufs.iter().filter(|(k, _)| k.0 == ch).map(|(k, v)| ((k.1, k.2), *v)).collect();
                 // The draw changes surfaces: later clears must not be skipped.
                 self.filled.clear();
