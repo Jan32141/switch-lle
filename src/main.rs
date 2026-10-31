@@ -69,8 +69,8 @@ DISPLAY:
     --window                       show the emulated screen in a window (X11/XWayland);
                                    the left mouse button is your finger on the
                                    touchscreen; closing the window stops the emulator.
-                                   The menu bar on top attaches / detaches the left and
-                                   right Joy-Con (click, or F1 / F2). Keys press Joy-Con
+                                   The SETTINGS menu on top attaches / detaches the left
+                                   and right Joy-Con. Keys press Joy-Con
                                    buttons: arrows = D-pad, Enter/A = A, Backspace/B = B,
                                    X, Y, Q/E = L/R, Z/C = ZL/ZR, =/- = +/-, H = HOME
     --tap <x>,<y>@<ms>[+<dur>]     touch the screen at (x, y) (1280x720 landscape) at
@@ -528,6 +528,7 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
     let mut last_present = std::time::Instant::now() - std::time::Duration::from_secs(1);
     // A menu bar change to show at once.
     let mut menu_dirty = false;
+    let mut menu_open = false;
     // Joy-Con buttons held on the keyboard.
     let mut keys = switch_lle::soc::joycon::Buttons::default();
     let mut last_save = std::time::Instant::now();
@@ -627,29 +628,31 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
         }
         if let Some(win) = window.as_mut() {
             use switch_lle::loader::{attach_joycon, joycon_attached};
-            use switch_lle::menubar::{self, Toggle};
+            use switch_lle::menubar::{self, Hit, Toggle};
             use switch_lle::window::Event;
-            // Menu bar toggles: left and right Joy-Con (F1 / F2).
-            let labels = ["LEFT JOY-CON (F1)", "RIGHT JOY-CON (F2)"];
+            // The settings menu: switches for the left and right Joy-Con.
+            let labels = ["LEFT JOY-CON", "RIGHT JOY-CON"];
             let toggles = |m: &switch_lle::machine::Machine| {
                 [Toggle { label: labels[0], on: joycon_attached(m, false) }, Toggle { label: labels[1], on: joycon_attached(m, true) }]
             };
             let bar = menubar::HEIGHT as i32;
             for ev in win.poll_events() {
-                let mut flip = |m: &mut switch_lle::machine::Machine, i: usize| {
-                    let right = i == 1;
-                    attach_joycon(m, right, !joycon_attached(m, right));
-                    menu_dirty = true;
-                };
                 match ev {
                     Event::Close => return StopReason::Interrupted,
-                    Event::Button { x, y, button: 1, pressed: true } if y < bar => {
-                        if let Some(i) = menubar::hit(&toggles(m), x, y) {
-                            flip(m, i);
+                    // While the menu is open, clicks go to it (any click
+                    // outside closes it).
+                    Event::Button { x, y, button: 1, pressed: true } if y < bar || menu_open => {
+                        match menubar::hit(&toggles(m), menu_open, x, y) {
+                            Hit::Settings => menu_open = !menu_open,
+                            Hit::Item(i) => {
+                                let right = i == 1;
+                                attach_joycon(m, right, !joycon_attached(m, right));
+                            }
+                            Hit::Outside => menu_open = false,
                         }
+                        menu_dirty = true;
                     }
-                    // F1 / F2 (X11 keycodes 67 / 68).
-                    Event::Key { keycode: k @ (67 | 68), pressed: true } => flip(m, (k - 67) as usize),
+                    Event::Button { button: 1, pressed: false, .. } | Event::Motion { .. } if menu_open => {}
                     // Keyboard keys held as Joy-Con buttons (see `key_button`).
                     Event::Key { keycode, pressed } => {
                         if let Some((r, s, l)) = key_button(keycode) {
@@ -689,7 +692,7 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                 if let Some((1280, 720, rgb)) = shown_frame(m) {
                     frame[1280 * menubar::HEIGHT * 3..].copy_from_slice(&rgb);
                 }
-                menubar::draw(&mut frame, 1280, &toggles(m));
+                menubar::draw(&mut frame, 1280, menu_open, &toggles(m));
                 if let Err(e) = win.present(&frame) {
                     eprintln!("[warn ] window: {}; closing it", e);
                     window = None;
