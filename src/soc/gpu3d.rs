@@ -1152,6 +1152,21 @@ impl Renderer {
                 "{} triangles all outside the {}x{} target {:#x} (first at {:?})",
                 tris.len(), rw, rh, rt.va, first
             ));
+            // The first time: what went into those positions.
+            static DETAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !DETAIL.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let pos: Vec<[f32; 4]> = outs.iter().take(3).map(|o| [o[0x70 / 4], o[0x74 / 4], o[0x78 / 4], o[0x7c / 4]]).collect();
+                crate::info!(
+                    "GPU: off-target draw details: viewport scale/offset {:?}, vertex positions (x y z w) {:?}, indices {:?}, vertex attributes {:x?}, stream 0 {:x?}, vertex program {} instructions",
+                    vp, pos, &indices[..indices.len().min(6)],
+                    &regs[VERTEX_ATTRIB..VERTEX_ATTRIB + 8], &regs[VERTEX_STREAMS..VERTEX_STREAMS + 4], vs.code.len()
+                );
+                for (k, (i, n)) in vs.insns().enumerate() {
+                    if k % 4 != 0 {
+                        crate::info!("GPU:   vs {:3} {:016x} {}", k, i, n.unwrap_or("?"));
+                    }
+                }
+            }
         }
         let dump = std::env::var_os("SL_DRAW_DUMP").is_some();
         if dump {
