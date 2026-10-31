@@ -17,9 +17,17 @@ path = "src/main.rs"
 name = "a9run"
 path = "src/bin/a9run.rs"
 
+# Everyday builds: the crate compiles on all cores (codegen-units = 16).
 [profile.release]
 opt-level = 3
 debug = 1
+lto = false
+codegen-units = 16
+
+# Slowest to build, whole-program optimised: `cargo build --profile dist`
+# (binary in target/dist/).
+[profile.dist]
+inherits = "release"
 lto = "thin"
 codegen-units = 1
 
