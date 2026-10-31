@@ -27,6 +27,9 @@ const TEX_SAMPLER: usize = 0x557;
 const TEX_HEADER: usize = 0x55d;
 const PROGRAM_REGION: usize = 0x582;
 const VERTEX_BEGIN: usize = 0x586;
+/// PRIMITIVE_TOPOLOGY override: 0 none, 1 points, 2 lines, 3 line strip,
+/// 4 triangles, 5 triangle strip, 0xa..0xd adjacency, 0xe patches.
+const TOPOLOGY_OVERRIDE: usize = 0x65c;
 const INDEX_BUFFER: usize = 0x5f2;
 const VERTEX_STREAMS: usize = 0x700;
 const BLEND_PER_TARGET: usize = 0x780;
@@ -961,7 +964,22 @@ impl Renderer {
         } else {
             (regs[VB_FIRST]..regs[VB_FIRST] + regs[VB_COUNT].min(1 << 16)).collect()
         };
-        let topology = regs[VERTEX_BEGIN] & 0xffff;
+        // The topology override (as yuzu's register map has it): when set it
+        // replaces the one in VERTEX_BEGIN (deko3d homebrew draws this way).
+        let topology = match regs[TOPOLOGY_OVERRIDE] {
+            0 => regs[VERTEX_BEGIN] & 0xffff,
+            o => {
+                static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    crate::info!("GPU: topology override {:#x} in use", o);
+                }
+                match o {
+                    1 => 0,         // points
+                    2 => 1,         // lines
+                    v => v & 0xf,   // line strip, triangles, triangle strip, adjacency, patches
+                }
+            }
+        };
         let tris: Vec<[usize; 3]> = match topology {
             4 => (0..indices.len() / 3).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect(),
             5 => (0..indices.len().saturating_sub(2)).map(|t| if t % 2 == 0 { [t, t + 1, t + 2] } else { [t + 1, t, t + 2] }).collect(),
