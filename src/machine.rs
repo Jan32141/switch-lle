@@ -264,6 +264,9 @@ impl Machine {
         static ADSP_QUANTUM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let threaded = *ADSP_THREAD.get_or_init(crate::adsp_worker::enabled);
         let quantum = *ADSP_QUANTUM.get_or_init(|| std::env::var("SL_ADSP_QUANTUM").ok().and_then(|v| v.parse().ok()).unwrap_or(8).max(1));
+        if let Some(w) = &self.adsp_worker {
+            w.now.store(start, std::sync::atomic::Ordering::Relaxed);
+        }
         let adsp_turn = self.adsp_left == 0 && self.adsp_running && !self.adsp.halted && (threaded || self.adsp_slices % div == 0);
         if threaded && adsp_turn {
             if self.adsp_worker.is_none() {
@@ -273,7 +276,7 @@ impl Machine {
             self.adsp.irq_line = self.bus.dev.ape.lock().adsp_irq_line();
             let budget = self.slice * quantum;
             let w = self.adsp_worker.as_mut().unwrap();
-            w.view.clock = crate::soc::Clock { ticks: start + budget, ..self.bus.clock.clone() };
+            w.view.clock = self.bus.clock.clone();
             w.view.pd = self.bus.dev.mc.smmu_client_pd(crate::soc::mc::MC_SMMU_APE_ASID).map(|p| p[0]);
             w.view.gen = self.bus.dev.mc.smmu_gen;
             #[cfg(all(target_arch = "x86_64", unix))]

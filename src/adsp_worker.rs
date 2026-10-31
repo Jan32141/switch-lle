@@ -5,7 +5,7 @@
 //! next slice (fork/join per slice, as the real DSP runs alongside the
 //! CPUs). The DSP sees memory through `WorkerMem`: DRAM/IRAM directly, the
 //! APE through its lock, the SMMU through a page directory captured at the
-//! start of the slice, and a clock frozen at the end of the slice. Its
+//! start of the quantum, and the machine's clock as it advances. Its
 //! stores do not break CCPLEX exclusive reservations (different coherency
 //! domain; nothing relies on it).
 
@@ -29,6 +29,8 @@ pub struct WorkerMem {
     mem: *mut PhysMem,
     ape: ape::Shared,
     pub clock: Clock,
+    /// The machine's clock (ticks), updated every slice.
+    now: Arc<AtomicU64>,
     sig: Signals,
     /// APE SMMU page directory and generation for this slice.
     pub pd: Option<u64>,
@@ -75,7 +77,14 @@ impl WorkerMem {
         }
     }
 
+    /// Catch up with the machine's clock (it runs ahead meanwhile).
+    #[inline]
+    fn sync_clock(&mut self) {
+        self.clock.ticks = self.clock.ticks.max(self.now.load(Ordering::Relaxed));
+    }
+
     fn ctx(&mut self) -> (std::sync::MutexGuard<'_, ape::Ape>, Ctx<'_>) {
+        self.sync_clock();
         // SAFETY: as `mem`.
         let mem = unsafe { &mut *self.mem };
         (self.ape.lock(), Ctx { mem, clock: &self.clock, sig: &mut self.sig, cpu: REQ_ADSP, iommu: None })
@@ -110,6 +119,7 @@ impl crate::jit::a9::AdspSys for WorkerMem {
 impl A9Mem for WorkerMem {
     fn read(&mut self, ipa: u32, size: u32) -> u32 {
         if (ape::ADSP_PERIPH_BASE..ape::ADSP_PERIPH_END).contains(&ipa) {
+            self.sync_clock();
             let clock = self.clock.clone();
             return self.ape.lock().dsp_priv_read(ipa - ape::ADSP_PERIPH_BASE, &clock);
         }
@@ -134,6 +144,7 @@ impl A9Mem for WorkerMem {
 
     fn write(&mut self, ipa: u32, size: u32, val: u32) {
         if (ape::ADSP_PERIPH_BASE..ape::ADSP_PERIPH_END).contains(&ipa) {
+            self.sync_clock();
             let clock = self.clock.clone();
             return self.ape.lock().dsp_priv_write(ipa - ape::ADSP_PERIPH_BASE, val, &clock);
         }
@@ -233,6 +244,8 @@ unsafe impl Send for Handoff {}
 pub struct AdspWorker {
     pub view: Box<WorkerMem>,
     h: Arc<Handoff>,
+    /// The machine's clock as the DSP sees it while it runs.
+    pub now: Arc<AtomicU64>,
     thread: std::thread::Thread,
     pending: bool,
 }
@@ -283,6 +296,7 @@ impl AdspWorker {
             result: AtomicU64::new(0),
             job: std::cell::UnsafeCell::new(None),
         });
+        let now = Arc::new(AtomicU64::new(0));
         let h2 = h.clone();
         let t = std::thread::Builder::new().name("adsp".into()).spawn(move || worker(h2)).expect("spawn the ADSP thread");
         crate::info!("ADSP: running on its own thread");
@@ -291,6 +305,7 @@ impl AdspWorker {
                 mem,
                 ape,
                 clock: Clock { ticks: 0, ticks_per_us: 1 },
+                now: now.clone(),
                 sig: Signals::default(),
                 pd: None,
                 gen: 0,
@@ -301,6 +316,7 @@ impl AdspWorker {
                 unmapped: Default::default(),
             }),
             h,
+            now,
             thread: t.thread().clone(),
             pending: false,
         }
