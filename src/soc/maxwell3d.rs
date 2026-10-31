@@ -224,6 +224,7 @@ pub const DMA_COPY: u32 = 0xb0b5;
 const COPY_LAUNCH_DMA: usize = 0x300 / 4;
 const COPY_SEMAPHORE_A: usize = 0x240 / 4;
 const COPY_OFFSET_IN_UPPER: usize = 0x400 / 4;
+const COPY_REMAP_CONST_A: usize = 0x700 / 4;
 const COPY_DST_BLOCK_SIZE: usize = 0x70c / 4;
 const COPY_SRC_BLOCK_SIZE: usize = 0x728 / 4;
 
@@ -270,6 +271,34 @@ pub struct Copy {
     pub len: u32,
     pub lines: u32,
     pub semaphore: Option<(u64, u32, bool)>,
+    /// Component remapping (LAUNCH_DMA REMAP_ENABLE): `len` is then in
+    /// elements, not bytes.
+    pub remap: Option<Remap>,
+}
+
+/// The copy engine's component remapping: each destination component takes
+/// a source component (0..=3), constant A (4) or B (5), or is left
+/// unwritten (6); components are `size` bytes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Remap {
+    pub dst: [u8; 4],
+    pub size: u32,
+    pub src_comps: u32,
+    pub dst_comps: u32,
+    pub consts: [u32; 2],
+}
+
+impl Remap {
+    pub fn src_bpp(&self) -> u32 {
+        self.size * self.src_comps
+    }
+    pub fn dst_bpp(&self) -> u32 {
+        self.size * self.dst_comps
+    }
+    /// A plain copy of whole elements (each component from its own place).
+    pub fn is_identity(&self) -> bool {
+        self.src_comps == self.dst_comps && (0..self.dst_comps as usize).all(|i| self.dst[i] as usize == i)
+    }
 }
 
 impl Copy {
@@ -287,14 +316,32 @@ impl Copy {
             height: r[bs + 2],
             block_height: 1 << ((r[bs] >> 4) & 7).min(5),
         };
-        let src = surface(addr(COPY_OFFSET_IN_UPPER), launch & (1 << 7) != 0, r[COPY_OFFSET_IN_UPPER + 4], COPY_SRC_BLOCK_SIZE);
-        let dst = surface(addr(COPY_OFFSET_IN_UPPER + 2), launch & (1 << 8) != 0, r[COPY_OFFSET_IN_UPPER + 5], COPY_DST_BLOCK_SIZE);
+        let mut src = surface(addr(COPY_OFFSET_IN_UPPER), launch & (1 << 7) != 0, r[COPY_OFFSET_IN_UPPER + 4], COPY_SRC_BLOCK_SIZE);
+        let mut dst = surface(addr(COPY_OFFSET_IN_UPPER + 2), launch & (1 << 8) != 0, r[COPY_OFFSET_IN_UPPER + 5], COPY_DST_BLOCK_SIZE);
+        // REMAP_ENABLE [10]: SET_REMAP_CONST_A/B, SET_REMAP_COMPONENTS
+        // (DST_X..W [14:0] in nibbles, COMPONENT_SIZE [17:16] = bytes - 1,
+        // NUM_SRC/DST_COMPONENTS [21:20]/[25:24] = count - 1). Lengths and
+        // block-linear widths are then in elements.
+        let remap = (launch & (1 << 10) != 0).then(|| {
+            let c = r[COPY_REMAP_CONST_A + 2];
+            Remap {
+                dst: std::array::from_fn(|i| ((c >> (4 * i)) & 7) as u8),
+                size: ((c >> 16) & 3) + 1,
+                src_comps: ((c >> 20) & 3) + 1,
+                dst_comps: ((c >> 24) & 3) + 1,
+                consts: [r[COPY_REMAP_CONST_A], r[COPY_REMAP_CONST_A + 1]],
+            }
+        });
+        if let Some(m) = &remap {
+            src.width *= m.src_bpp();
+            dst.width *= m.dst_bpp();
+        }
         // SEMAPHORE_TYPE [4:3]: 1 = release one word, 2 = four words.
         let semaphore = match (launch >> 3) & 3 {
             1 | 2 => Some((addr(COPY_SEMAPHORE_A), r[COPY_SEMAPHORE_A + 2], (launch >> 3) & 3 == 2)),
             _ => None,
         };
-        Copy { src, dst, len, lines, semaphore }
+        Copy { src, dst, len, lines, semaphore, remap }
     }
 }
 

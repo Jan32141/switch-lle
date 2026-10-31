@@ -259,13 +259,48 @@ pub fn gpu_read(ctx: &mut Ctx, inst: u64, va: u64, out: &mut [u8]) {
 /// Run a copy engine transfer: line by line in pitch layout, through the
 /// GOB layout in block-linear, read and written back whole.
 fn copy(ctx: &mut Ctx, inst: u64, c: &super::maxwell3d::Copy) {
-    let (len, lines) = (c.len, c.lines.max(1));
-    let mut src = vec![0u8; c.src.span(len, lines) as usize];
-    gpu_read(ctx, inst, c.src.va, &mut src);
+    let lines = c.lines.max(1);
+    // With remapping the line length counts elements.
+    let (src_len, len) = match &c.remap {
+        Some(m) => (c.len * m.src_bpp(), c.len * m.dst_bpp()),
+        None => (c.len, c.len),
+    };
+    let mut src = vec![0u8; c.src.span(src_len, lines) as usize];
+    let reads_src = c.remap.is_none_or(|m| m.dst[..m.dst_comps as usize].iter().any(|&d| d < 4));
+    if reads_src {
+        gpu_read(ctx, inst, c.src.va, &mut src);
+    }
     let mut dst = vec![0u8; c.dst.span(len, lines) as usize];
-    if c.dst.pitch.is_none() || c.dst.pitch.is_some_and(|p| p != len) {
+    if c.dst.pitch.is_none() || c.dst.pitch.is_some_and(|p| p != len) || c.remap.is_some_and(|m| m.dst.contains(&6)) {
         // Bytes between the lines (or GOB) stay as they are.
         gpu_read(ctx, inst, c.dst.va, &mut dst);
+    }
+    if let Some(m) = c.remap.filter(|m| !m.is_identity()) {
+        // Element by element, component by component.
+        let (cs, sb, db) = (m.size, m.src_bpp(), m.dst_bpp());
+        let consts = [m.consts[0].to_le_bytes(), m.consts[1].to_le_bytes()];
+        for y in 0..lines {
+            for e in 0..c.len {
+                for i in 0..m.dst_comps {
+                    let sel = m.dst[i as usize];
+                    let d = c.dst.offset(e * db + i * cs, y) as usize;
+                    let Some(out) = dst.get_mut(d..d + cs as usize) else { continue };
+                    match sel {
+                        0..=3 => {
+                            let so = c.src.offset(e * sb + sel as u32 * cs, y) as usize;
+                            if let Some(v) = src.get(so..so + cs as usize) {
+                                out.copy_from_slice(v);
+                            }
+                        }
+                        4 | 5 => out.copy_from_slice(&consts[sel as usize - 4][..cs as usize]),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        gpu_write(ctx, inst, c.dst.va, &dst);
+        release_copy_semaphore(ctx, inst, c);
+        return;
     }
     for y in 0..lines {
         // 16-byte runs are contiguous in both layouts.
@@ -280,6 +315,10 @@ fn copy(ctx: &mut Ctx, inst: u64, c: &super::maxwell3d::Copy) {
         }
     }
     gpu_write(ctx, inst, c.dst.va, &dst);
+    release_copy_semaphore(ctx, inst, c);
+}
+
+fn release_copy_semaphore(ctx: &mut Ctx, inst: u64, c: &super::maxwell3d::Copy) {
     if let Some((va, payload, four)) = c.semaphore {
         let mut data = payload.to_le_bytes().to_vec();
         if four {
