@@ -176,6 +176,27 @@ extern "C" fn h_fill(ctx: *mut A64Ctx, va: u64, write: u32) {
     }
 }
 
+/// LDXR's reservation: core `ctx.core` now holds `granule`.
+extern "C" fn h_reserve(ctx: *mut A64Ctx, granule: u64) {
+    // SAFETY: the dispatcher passes valid, exclusively owned pointers.
+    let (core, bus) = unsafe { (&*(*ctx).core, &mut *(*ctx).bus) };
+    bus.set_exclusive(core.id, granule);
+}
+
+/// STXR's reservation bookkeeping after it stored (`stored` = 1) or not:
+/// a store clears the other cores' reservations on the granule, as the
+/// bus does; the core's own reservation is cleared either way. Returns
+/// `stored`.
+extern "C" fn h_excl_done(ctx: *mut A64Ctx, granule: u64, stored: u32) -> u32 {
+    // SAFETY: as above.
+    let (core, bus) = unsafe { (&*(*ctx).core, &mut *(*ctx).bus) };
+    if stored != 0 {
+        bus.clear_exclusive_others(granule, core.id);
+    }
+    bus.set_exclusive(core.id, crate::bus::NO_EXCLUSIVE);
+    stored
+}
+
 /// Generated block: ctx -> guest instructions executed. The block leaves
 /// `core.pc` pointing at the next instruction to run.
 pub type A64BlockFn = unsafe extern "C" fn(*mut A64Ctx) -> u32;
@@ -255,6 +276,7 @@ const OFF_PC: i32 = std::mem::offset_of!(Core, pc) as i32;
 const OFF_VREG: i32 = std::mem::offset_of!(Core, vreg) as i32;
 const OFF_TPIDR0: i32 = std::mem::offset_of!(Core, tpidr) as i32;
 const OFF_SCTLR: i32 = std::mem::offset_of!(Core, sctlr) as i32;
+const OFF_CORE_ID: i32 = std::mem::offset_of!(Core, id) as i32;
 const OFF_TPIDRRO: i32 = std::mem::offset_of!(Core, tpidrro_el0) as i32;
 const OFF_CPACR: i32 = std::mem::offset_of!(Core, cpacr_el1) as i32;
 const OFF_CPTR2: i32 = std::mem::offset_of!(Core, cptr_el2) as i32;
@@ -547,6 +569,12 @@ impl Translator<'_> {
     /// rsi. Falls through with the host address in rax; jumps to the
     /// returned labels when the slow path must be taken. Clobbers rcx, rdx.
     fn fast_access(&mut self, span: u32, write: bool) -> Vec<Label> {
+        self.fast_access_with(span, write, true)
+    }
+
+    /// `fast_access`; `check_resv` = false skips the exclusive reservation
+    /// check of stores (STXR does its own).
+    fn fast_access_with(&mut self, span: u32, write: bool, check_resv: bool) -> Vec<Label> {
         let e = &mut self.e;
         let mut slow = Vec::new();
         e.mov_rr64(RAX, RSI);
@@ -567,7 +595,7 @@ impl Translator<'_> {
         e.alu_ri(Alu::And, RDX, 0xfff);
         e.alu_ri(Alu::Cmp, RDX, 0x1000 - span);
         slow.push(e.jcc_fwd(cc::A));
-        if write {
+        if write && check_resv {
             // A store to a granule some core has reserved (exclusive
             // monitor) must clear the reservation: leave those to the bus.
             // Nothing armed (Bus::exclusive_all_free) is the common case;
@@ -698,6 +726,90 @@ impl Translator<'_> {
         self.interp(i, pc, idx, false);
         self.e.bind(done);
         Some(Flow::Continue)
+    }
+
+    /// rsi = Xn (SP allowed); slow-path labels for a misaligned address.
+    fn excl_address(&mut self, i: u32, size: u32) -> Vec<Label> {
+        self.ld(RSI, bits(i, 9, 5), true);
+        self.e.test_ri(RSI, size - 1);
+        vec![self.e.jcc_fwd(cc::NE)]
+    }
+
+    /// r8 = the physical granule (64 bytes) of the access just looked up
+    /// (rcx = host TLB entry in `table`, rdx = offset in the page).
+    fn excl_granule(&mut self, table: i32) {
+        let e = &mut self.e;
+        e.load64(R8, RCX, table + 16);
+        e.alu_rr64(Alu::Add, R8, RDX);
+        e.alu_ri64(Alu::And, R8, !63);
+    }
+
+    /// The slow path shared by the exclusives: fill the host TLB, then
+    /// interpret the instruction.
+    fn excl_slow(&mut self, slow: Vec<Label>, write: bool, i: u32, pc: u64, idx: u32) {
+        let done = self.e.jmp_fwd();
+        for l in slow {
+            self.e.bind(l);
+        }
+        let e = &mut self.e;
+        e.mov_rr64(RDI, R12);
+        e.mov_ri(RDX, write as u32);
+        e.call_abs(h_fill as *const () as u64);
+        self.interp(i, pc, idx, false);
+        self.e.bind(done);
+    }
+
+    fn load_exclusive(&mut self, i: u32, pc: u64, idx: u32) -> Flow {
+        let size = if bit(i, 30) { 8 } else { 4 };
+        let mut slow = self.excl_address(i, size);
+        slow.extend(self.fast_access(size, false));
+        self.excl_granule(0);
+        self.e.load_sized(RCX, RAX, 0, size as u8, 0);
+        self.st(bits(i, 4, 0), RCX, false, true);
+        // Arm this core's reservation.
+        self.writeback();
+        let e = &mut self.e;
+        e.mov_rr64(RDI, R12);
+        e.mov_rr64(RSI, R8);
+        e.call_abs(h_reserve as *const () as u64);
+        self.reload();
+        self.excl_slow(slow, false, i, pc, idx);
+        Flow::Continue
+    }
+
+    fn store_exclusive(&mut self, i: u32, pc: u64, idx: u32) -> Flow {
+        let size = if bit(i, 30) { 8 } else { 4 };
+        let mut slow = self.excl_address(i, size);
+        slow.extend(self.fast_access_with(size, true, false));
+        self.excl_granule(OFF_HTLB_W);
+        // Does this core still hold the granule? (Bus::exclusive[core.id])
+        let e = &mut self.e;
+        e.load64(R9, R12, OFF_CTX_BUS);
+        e.load64(R10, RBX, OFF_CORE_ID);
+        e.shift_ri64(Shift::Shl, R10, 3);
+        e.alu_rr64(Alu::Add, R9, R10);
+        e.cmp_rm64(R8, R9, OFF_EXCL);
+        let lost = e.jcc_fwd(cc::NE);
+        // Held: store, then clear the reservations on the granule.
+        self.ld(RCX, bits(i, 4, 0), false);
+        let e = &mut self.e;
+        e.store_sized(RAX, 0, RCX, size as u8);
+        e.mov_ri(RDX, 1);
+        let after = e.jmp_fwd();
+        e.bind(lost);
+        e.mov_ri(RDX, 0);
+        e.bind(after);
+        self.writeback();
+        let e = &mut self.e;
+        e.mov_rr64(RDI, R12);
+        e.mov_rr64(RSI, R8);
+        e.call_abs(h_excl_done as *const () as u64);
+        // Status: 0 stored, 1 not.
+        e.alu_ri(Alu::Xor, RAX, 1);
+        self.reload();
+        self.st(bits(i, 20, 16), RAX, false, true);
+        self.excl_slow(slow, true, i, pc, idx);
+        Flow::Continue
     }
 
     fn dc_zva(&mut self, i: u32, pc: u64, idx: u32) -> Flow {
@@ -1090,6 +1202,16 @@ impl Translator<'_> {
         if i & 0x3fbf_fc00 == 0x089f_fc00 {
             let ldr = (i & 0xc000_0000) | 0x3900_0000 | (i & 0x0040_0000) | (i & 0x3ff);
             return self.ldst(ldr, pc, idx);
+        }
+        // LDXR / LDAXR, STXR / STLXR (32 and 64 bits, one register).
+        if i & 0x3fff_7c00 == 0x085f_7c00 && bit(i, 31) {
+            return Some(self.load_exclusive(i, pc, idx));
+        }
+        if i & 0x3fe0_7c00 == 0x0800_7c00 && bit(i, 31) {
+            let (rs, rn, rt) = (bits(i, 20, 16), bits(i, 9, 5), bits(i, 4, 0));
+            if rs != rt && (rs != rn || rn == 31) {
+                return Some(self.store_exclusive(i, pc, idx));
+            }
         }
         if i & 0x0a00_0000 == 0x0800_0000 {
             return self.ldst(i, pc, idx);

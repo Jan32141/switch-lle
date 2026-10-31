@@ -467,3 +467,14 @@ fn a64_stores_with_a_reservation_armed() {
         a64_compare(&code, seed, true);
     }
 }
+
+#[test]
+fn a64_exclusive_pairs_compiled() {
+    // ldaxr w5, [x1]; add w5, w5, #1; stlxr w7, w5, [x1];
+    // ldxr x9, [x2]; stxr w11, x9, [x3] (other granule: fails);
+    // add x4, x1, #2; ldxr w6, [x4] (misaligned: interpreter); hlt #0
+    let code = [0x885f_fc25, 0x1100_04a5, 0x8807_fc25, 0xc85f_7c49, 0xc80b_7c69, 0x9100_0824, 0x885f_7c86, 0xd440_0000];
+    for seed in 0..16 {
+        a64_compare(&code, seed, true);
+    }
+}

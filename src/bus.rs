@@ -574,7 +574,7 @@ impl Bus {
     }
 
     #[inline]
-    fn clear_exclusive_others(&mut self, addr: u64, cpu: usize) {
+    pub fn clear_exclusive_others(&mut self, addr: u64, cpu: usize) {
         if self.exclusive_all_free {
             return;
         }
