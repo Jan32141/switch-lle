@@ -156,6 +156,11 @@ fn htlb_tag(va: u64, el: u8) -> u64 {
 extern "C" fn h_fill(ctx: *mut A64Ctx, va: u64, write: u32) {
     // SAFETY: the dispatcher passes valid, exclusively owned pointers.
     let (core, bus, t) = unsafe { (&mut *(*ctx).core, &mut *(*ctx).bus, &mut *(*ctx).htlb) };
+    // SL_HTLB=0: no host TLB (every access takes the full path; debugging).
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("SL_HTLB").is_ok_and(|v| v == "0")) {
+        return;
+    }
     let acc = if write != 0 { Access::Write } else { Access::Read };
     let Ok(pa) = core.translate_raw(bus, va, acc, core.el) else {
         fill_stat(0, 0);
