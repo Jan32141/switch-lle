@@ -42,7 +42,7 @@ pub struct Devices {
     pub sdmmc: [sdmmc::Sdmmc; 4],
     pub spi: [spi::Spi; 4],
     pub pcie: pcie::Pcie,
-    pub ape: ape::Ape,
+    pub ape: ape::Shared,
     pub hda: hda::Hda,
     pub xusb_padctl: xusb_padctl::XusbPadctl,
     pub cl_dvfs: cl_dvfs::ClDvfs,
@@ -696,22 +696,22 @@ impl Bus {
             }
             // CAR RST_DEV_Y_CLR bit 7 releases the audio DSP.
             if addr == CAR_BASE + 0x2ac && val & 0x80 != 0 {
-                if self.dev.ape.lle {
+                if self.dev.ape.lock().lle {
                     // Boot the real ADSP firmware: the machine resets the
                     // Cortex-A9 at the handler the host wrote to AMC_EVP.
-                    if !self.dev.ape.booted {
-                        self.dev.ape.booted = true;
+                    if !self.dev.ape.lock().booted {
+                        self.dev.ape.lock().booted = true;
                         self.sig.adsp_reset_released = true;
-                        self.sig.adsp_reset_pc = self.dev.ape.reset_addr();
+                        self.sig.adsp_reset_pc = self.dev.ape.lock().reset_addr();
                     }
                 } else {
                     let iommu = self.dev.mc.smmu_client_pd(mc::MC_SMMU_APE_ASID);
                     let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu, iommu };
-                    self.dev.ape.adsp_released(&mut ctx);
+                    self.dev.ape.lock().adsp_released(&mut ctx);
                 }
             }
             if (ape::AMISC_BASE..ape::AGIC_END).contains(&addr) || addr == CAR_BASE + 0x2ac {
-                self.dev.gic.set_spi(ape::HOST_IRQ, self.dev.ape.host_irq_line());
+                self.dev.gic.set_spi(ape::HOST_IRQ, self.dev.ape.lock().host_irq_line());
             }
             if (hda::BASE..hda::END).contains(&addr) {
                 self.dev.gic.set_spi(hda::HDA_IRQ, self.dev.hda.irq_line());
@@ -805,13 +805,13 @@ impl Bus {
             self.note_adsp_mmio(ipa, None);
         }
         if (ape::ADSP_PERIPH_BASE..ape::ADSP_PERIPH_END).contains(&ipa) {
-            return self.dev.ape.dsp_priv_read(ipa - ape::ADSP_PERIPH_BASE, &self.clock);
+            return self.dev.ape.lock().dsp_priv_read(ipa - ape::ADSP_PERIPH_BASE, &self.clock);
         }
         if (ape::AMISC_BASE as u32..ape::AGIC_END as u32).contains(&ipa) {
             let off = ipa - ape::AMISC_BASE as u32;
             let iommu = None;
             let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu: REQ_ADSP, iommu };
-            return self.dev.ape.read(off, &mut ctx);
+            return self.dev.ape.lock().read(off, &mut ctx);
         }
         match self.adsp_translate(ipa) {
             Some(pa) => self.read(pa, size as usize, REQ_ADSP) as u32,
@@ -836,13 +836,13 @@ impl Bus {
             self.note_adsp_mmio(ipa, Some(val));
         }
         if (ape::ADSP_PERIPH_BASE..ape::ADSP_PERIPH_END).contains(&ipa) {
-            return self.dev.ape.dsp_priv_write(ipa - ape::ADSP_PERIPH_BASE, val, &self.clock);
+            return self.dev.ape.lock().dsp_priv_write(ipa - ape::ADSP_PERIPH_BASE, val, &self.clock);
         }
         if (ape::AMISC_BASE as u32..ape::AGIC_END as u32).contains(&ipa) {
             let off = ipa - ape::AMISC_BASE as u32;
             let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu: REQ_ADSP, iommu: None };
-            self.dev.ape.write(off, val, &mut ctx);
-            self.dev.gic.set_spi(ape::HOST_IRQ, self.dev.ape.host_irq_line());
+            self.dev.ape.lock().write(off, val, &mut ctx);
+            self.dev.gic.set_spi(ape::HOST_IRQ, self.dev.ape.lock().host_irq_line());
             return;
         }
         if size == 1 && (ADSP_LOG_RING..ADSP_LOG_RING + 0x4000).contains(&ipa) {

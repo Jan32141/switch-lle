@@ -1141,3 +1141,27 @@ mod tests {
         assert_eq!(a.next_timer_tick(&clock), Some(200));
     }
 }
+
+/// The APE shared between the machine and a DSP worker thread
+/// (SL_ADSP_THREAD): every access takes the lock.
+#[derive(Default, Clone)]
+pub struct Shared(pub std::sync::Arc<std::sync::Mutex<Ape>>);
+
+impl Shared {
+    #[inline]
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, Ape> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Mmio for Shared {
+    fn read(&mut self, off: u32, ctx: &mut Ctx) -> u32 {
+        self.lock().read(off, ctx)
+    }
+    fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
+        self.lock().write(off, val, ctx)
+    }
+    fn peek(&self, off: u32) -> u32 {
+        self.lock().peek(off)
+    }
+}

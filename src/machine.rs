@@ -68,6 +68,8 @@ pub struct Machine {
     /// ADSP translator (SL_ADSP_JIT=1 while being verified).
     #[cfg(all(target_arch = "x86_64", unix))]
     pub a9_jit: Option<crate::jit::A9Jit>,
+    /// The DSP's own host thread (SL_ADSP_THREAD=1), made on first use.
+    adsp_worker: Option<crate::adsp_worker::AdspWorker>,
 }
 
 impl Machine {
@@ -94,6 +96,7 @@ impl Machine {
             a64_jit: None,
             #[cfg(all(target_arch = "x86_64", unix))]
             a9_jit: None,
+            adsp_worker: None,
         }
     }
 
@@ -229,6 +232,30 @@ impl Machine {
         let start = self.bus.clock.ticks;
         let mut ran_any = false;
         let mut master_ticks = None;
+        // SL_ADSP_DIV=n: give the ADSP only every n-th slice (it busy-polls
+        // once booted, and nothing on screen depends on its speed).
+        static ADSP_DIV: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let div = *ADSP_DIV.get_or_init(|| std::env::var("SL_ADSP_DIV").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1));
+        self.adsp_slices += 1;
+        let adsp_turn = self.adsp_running && !self.adsp.halted && self.adsp_slices % div == 0;
+        // On its own thread the DSP runs this slice alongside the CPUs.
+        static ADSP_THREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let threaded = adsp_turn && *ADSP_THREAD.get_or_init(crate::adsp_worker::enabled);
+        if threaded {
+            if self.adsp_worker.is_none() {
+                self.adsp_worker = Some(crate::adsp_worker::AdspWorker::new(&mut self.bus.mem, self.bus.dev.ape.clone()));
+            }
+            self.bus.dev.ape.lock().update_timers(&self.bus.clock);
+            self.adsp.irq_line = self.bus.dev.ape.lock().adsp_irq_line();
+            let w = self.adsp_worker.as_mut().unwrap();
+            w.view.clock = crate::soc::Clock { ticks: start + self.slice, ..self.bus.clock.clone() };
+            w.view.pd = self.bus.dev.mc.smmu_client_pd(crate::soc::mc::MC_SMMU_APE_ASID).map(|p| p[0]);
+            w.view.gen = self.bus.dev.mc.smmu_gen;
+            #[cfg(all(target_arch = "x86_64", unix))]
+            w.start(&mut self.adsp, &mut self.a9_jit, self.slice);
+            #[cfg(not(all(target_arch = "x86_64", unix)))]
+            w.start(&mut self.adsp, self.slice);
+        }
 
         if !self.bpmp.halted {
             let n = self.run_bpmp_master();
@@ -249,24 +276,28 @@ impl Machine {
             ran_any |= n > 0;
         }
         // APE timers also interrupt the host (the AMISC timer).
-        self.bus.dev.ape.update_timers(&self.bus.clock);
-        self.bus.dev.gic.set_spi(crate::soc::ape::HOST_IRQ, self.bus.dev.ape.host_irq_line());
-        // SL_ADSP_DIV=n: give the ADSP only every n-th slice (it busy-polls
-        // once booted, and nothing on screen depends on its speed).
-        static ADSP_DIV: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let div = *ADSP_DIV.get_or_init(|| std::env::var("SL_ADSP_DIV").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1));
-        self.adsp_slices += 1;
-        if self.adsp_running && !self.adsp.halted && self.adsp_slices % div == 0 {
-            self.adsp.irq_line = self.bus.dev.ape.adsp_irq_line();
+        self.bus.dev.ape.lock().update_timers(&self.bus.clock);
+        self.bus.dev.gic.set_spi(crate::soc::ape::HOST_IRQ, self.bus.dev.ape.lock().host_irq_line());
+        if adsp_turn {
             let t_adsp = std::time::Instant::now();
-            #[cfg(all(target_arch = "x86_64", unix))]
-            let n = match &mut self.a9_jit {
-                Some(jit) => jit.run(&mut self.adsp, &mut AdspMem(&mut self.bus), self.slice),
-                None => self.adsp.run(&mut AdspMem(&mut self.bus), self.slice),
+            let n = if threaded {
+                // Only the time the CPUs wait for the DSP counts here.
+                let n = self.adsp_worker.as_mut().and_then(|w| w.join()).unwrap_or(0);
+                let line = self.bus.dev.ape.lock().host_irq_line();
+                self.bus.dev.gic.set_spi(crate::soc::ape::HOST_IRQ, line);
+                n
+            } else {
+                self.adsp.irq_line = self.bus.dev.ape.lock().adsp_irq_line();
+                #[cfg(all(target_arch = "x86_64", unix))]
+                let n = match &mut self.a9_jit {
+                    Some(jit) => jit.run(&mut self.adsp, &mut AdspMem(&mut self.bus), self.slice),
+                    None => self.adsp.run(&mut AdspMem(&mut self.bus), self.slice),
+                };
+                #[cfg(not(all(target_arch = "x86_64", unix)))]
+                let n = self.adsp.run(&mut AdspMem(&mut self.bus), self.slice);
+                n
             };
             self.adsp_ns += t_adsp.elapsed().as_nanos() as u64;
-            #[cfg(not(all(target_arch = "x86_64", unix)))]
-            let n = self.adsp.run(&mut AdspMem(&mut self.bus), self.slice);
             ran_any |= n > 0;
             let now = self.bus.clock.us();
             if now >= self.adsp_sample_us {
@@ -355,7 +386,7 @@ impl Machine {
             .map(|d| now + self.bus.clock.ticks_until_cnt(d))
             .min();
         let storage = self.bus.dev.sdmmc.iter().filter_map(|s| s.next_event()).min();
-        let adsp = self.bus.dev.ape.next_timer_tick(&self.bus.clock);
+        let adsp = self.bus.dev.ape.lock().next_timer_tick(&self.bus.clock);
         let next = [Some(vblank), timer, storage, adsp].into_iter().flatten().min().unwrap_or(now);
         if next > now {
             self.bus.clock.ticks = next;
@@ -373,7 +404,7 @@ impl Machine {
         // A storage transfer finishing also wakes things up.
         let storage = self.bus.dev.sdmmc.iter().filter_map(|s| s.next_event()).min();
         let storage = storage.map(|t| t.saturating_sub(self.bus.clock.ticks));
-        let adsp = self.bus.dev.ape.next_timer_tick(&self.bus.clock);
+        let adsp = self.bus.dev.ape.lock().next_timer_tick(&self.bus.clock);
         let adsp = adsp.map(|t| t.saturating_sub(self.bus.clock.ticks));
         match [timer, storage, adsp].into_iter().flatten().min() {
             Some(wait) => {
@@ -418,9 +449,9 @@ impl Machine {
             if !ran {
                 self.handle_signals();
                 self.update_interrupts();
-                self.bus.dev.ape.update_timers(&self.bus.clock);
-                self.bus.dev.gic.set_spi(crate::soc::ape::HOST_IRQ, self.bus.dev.ape.host_irq_line());
-                self.adsp.irq_line = self.bus.dev.ape.adsp_irq_line();
+                self.bus.dev.ape.lock().update_timers(&self.bus.clock);
+                self.bus.dev.gic.set_spi(crate::soc::ape::HOST_IRQ, self.bus.dev.ape.lock().host_irq_line());
+                self.adsp.irq_line = self.bus.dev.ape.lock().adsp_irq_line();
                 let adsp_runnable = self.adsp_running && !self.adsp.halted && (!self.adsp.waiting || self.adsp.irq_line);
                 let any_runnable = !self.bpmp.halted || self.cores.iter().any(Self::core_runnable) || adsp_runnable;
                 if any_runnable {
