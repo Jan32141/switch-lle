@@ -1620,6 +1620,48 @@ impl Core {
                 }
                 self.vreg[rd as usize] = v;
             }
+            (_, 0b11111) => {
+                // FCVTZS/FCVTZU fixed-point (vector and scalar): scale by
+                // 2^fbits, round toward zero, saturate (NaN gives 0).
+                let fb = shr;
+                let sz = esize_log == 3;
+                if esize_log < 2 {
+                    return Err(self.undefined());
+                }
+                let to = move |v: u64| -> u64 {
+                    let x = if sz { f64::from_bits(v) } else { f32::from_bits(v as u32) as f64 } * (2f64).powi(fb as i32);
+                    match (u, sz) {
+                        (false, true) => x as i64 as u64,
+                        (true, true) => x as u64,
+                        (false, false) => x as i32 as u32 as u64,
+                        (true, false) => x as u32 as u64,
+                    }
+                };
+                if scalar {
+                    let a = self.velem(rn, 0, eb);
+                    self.set_vscalar(rd, eb, (to(a) & m) as u128);
+                } else {
+                    self.vmap1(rd, rn, lanes_q, eb, to);
+                    self.vfinish(rd, lanes_q);
+                }
+            }
+            (_, 0b11100) if scalar => {
+                // SCVTF/UCVTF fixed-point (scalar)
+                let fb = shr;
+                let sz = esize_log == 3;
+                if esize_log < 2 {
+                    return Err(self.undefined());
+                }
+                let a = self.velem(rn, 0, eb);
+                let x = match (u, sz) {
+                    (false, true) => a as i64 as f64,
+                    (true, true) => a as f64,
+                    (false, false) => a as u32 as i32 as f64,
+                    (true, false) => a as u32 as f64,
+                } / (2f64).powi(fb as i32);
+                let r = if sz { x.to_bits() } else { (x as f32).to_bits() as u64 };
+                self.set_vscalar(rd, eb, r as u128);
+            }
             (_, 0b11100) if !scalar => {
                 // SCVTF/UCVTF fixed-point (vector)
                 let fb = shr;
@@ -2275,6 +2317,19 @@ mod tests {
         assert_eq!(c.vreg[0], 0);
         c.exec_simd_fp(0x7e24eca0).unwrap();
         assert_eq!(c.vreg[0], 0xffff_ffff);
+    }
+
+    #[test]
+    fn fixed_point_convert_vector() {
+        let mut c = Core::new(0);
+        let lanes = |v: [u32; 4]| v.iter().enumerate().fold(0u128, |a, (i, &x)| a | (x as u128) << (32 * i));
+        c.vreg[29] = lanes([0.5f32.to_bits(), (-0.25f32).to_bits(), 1.5f32.to_bits(), f32::NAN.to_bits()]);
+        // fcvtzs v29.4s, v29.4s, #31 (seen in sLaunch): Q31, saturating.
+        c.exec_simd_fp(0x4f21ffbd).unwrap();
+        assert_eq!(c.vreg[29], lanes([0x4000_0000, 0xe000_0000, 0x7fff_ffff, 0]));
+        // scvtf v29.4s, v29.4s, #31 back.
+        c.exec_simd_fp(0x4f21e7bd).unwrap();
+        assert_eq!(c.vreg[29] as u32, 0.5f32.to_bits());
     }
 }
 
