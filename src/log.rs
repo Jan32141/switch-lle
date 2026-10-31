@@ -17,13 +17,23 @@ pub enum Level {
 
 static LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
 
+/// An on/off switch from the environment: "1" on, "0" off, unset (or
+/// anything else) `default`.
+pub fn flag(name: &str, default: bool) -> bool {
+    match std::env::var(name).as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => default,
+    }
+}
+
 pub fn set_level(l: Level) {
     LEVEL.store(l as u8, Ordering::Relaxed);
 }
 
 #[inline]
 pub fn enabled(l: Level) -> bool {
-    l as u8 <= LEVEL.load(Ordering::Relaxed)
+    !cfg!(feature = "nolog") && l as u8 <= LEVEL.load(Ordering::Relaxed)
 }
 
 impl Level {
@@ -66,7 +76,9 @@ pub fn flush() {
 #[macro_export]
 macro_rules! log_at {
     ($lvl:expr, $($arg:tt)*) => {
-        if $crate::log::enabled($lvl) {
+        // `--features nolog`: the condition is false at compile time and
+        // the whole call disappears (arguments are still type-checked).
+        if !cfg!(feature = "nolog") && $crate::log::enabled($lvl) {
             $crate::log::write($lvl, format_args!($($arg)*));
         }
     };

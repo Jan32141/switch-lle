@@ -832,7 +832,7 @@ impl Gpu {
             bar1_block: self.regs.get(BUS_BAR1_BLOCK),
         };
         static THREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if self.worker.is_none() && *THREAD.get_or_init(|| std::env::var("SL_GPU_THREAD").is_ok_and(|v| v == "1")) {
+        if self.worker.is_none() && *THREAD.get_or_init(|| crate::log::flag("SL_GPU_THREAD", !cfg!(test))) {
             self.worker = Some(Worker::start(self.back.clone()));
         }
         match &self.worker {

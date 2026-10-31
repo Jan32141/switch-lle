@@ -34,6 +34,10 @@ codegen-units = 1
 [profile.test]
 opt-level = 2
 
+[features]
+# No log output at all (cargo build --profile dist --features nolog).
+nolog = []
+
 [dependencies]
 # ASTC texture decoding (Apache-2.0, no dependencies of its own).
 astc-decode = "0.3.1"

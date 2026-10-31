@@ -76,6 +76,15 @@ DISPLAY:
     --tap <x>,<y>@<ms>[+<dur>]     touch the screen at (x, y) (1280x720 landscape) at
                                    <ms> of emulated time for <dur> ms (default 100)
 
+ENVIRONMENT (on by default; set to 0 to turn off):
+    SL_HOST_GPU                    draw on the host graphics card (falls back to software)
+    SL_GPU_THREAD                  GPU command processing on its own thread
+    SL_ADSP_THREAD                 the audio DSP on its own thread
+    SL_ADSP_JIT                    translate the audio DSP's code
+    SL_SHADER_JIT                  compile shaders to host code
+    SL_JOYCON                      Joy-Con attached at boot (also L or R: only that one)
+    Build with `--features nolog` for no log output at all.
+
 DEBUG OUTPUT:
     --log <error|warn|info|debug|trace>
     --trace-bpmp  --trace-a64  --trace-mmio
@@ -626,7 +635,8 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
             last_save = std::time::Instant::now();
             save_storage(m);
         }
-        if last.0.elapsed() >= std::time::Duration::from_secs(5) {
+        // Progress every 5 s (none in a `nolog` build).
+        if !cfg!(feature = "nolog") && last.0.elapsed() >= std::time::Duration::from_secs(5) {
             let (now, total, adsp) = (std::time::Instant::now(), m.total_instructions(), m.adsp.instructions);
             let dt = now.duration_since(last.0).as_secs_f64();
             let g = gpu_stats(&m);

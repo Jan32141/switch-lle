@@ -178,7 +178,8 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
     }
     // SL_JOYCON=1: Joy-Con attached on both rails at boot; L or R: only
     // that one. The window's menu bar attaches and detaches them live.
-    if let Ok(v) = std::env::var("SL_JOYCON") {
+    // Default: both attached (as if docked in the console's rails).
+    if let Ok(v) = std::env::var("SL_JOYCON").or_else(|_| Ok::<_, ()>("1".to_string())) {
         attach_joycon(&mut m, false, v == "1" || v.eq_ignore_ascii_case("l"));
         attach_joycon(&mut m, true, v == "1" || v.eq_ignore_ascii_case("r"));
     }

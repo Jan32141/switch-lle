@@ -21,7 +21,7 @@ const LOG_RING: u32 = 0x8030_2004;
 
 /// Should the DSP get its own thread?
 pub fn enabled() -> bool {
-    std::env::var("SL_ADSP_THREAD").is_ok_and(|v| v == "1")
+    crate::log::flag("SL_ADSP_THREAD", !cfg!(test))
 }
 
 /// SL_ADSP_STOP=0: let the DSP finish its whole budget every quantum

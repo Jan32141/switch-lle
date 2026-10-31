@@ -109,7 +109,7 @@ impl Machine {
         {
             self.jit = crate::jit::Jit::new();
             self.a64_jit = crate::jit::A64Jit::new();
-            if std::env::var("SL_ADSP_JIT").is_ok_and(|v| v == "1") {
+            if crate::log::flag("SL_ADSP_JIT", true) {
                 self.a9_jit = crate::jit::A9Jit::new();
             }
             if self.jit.is_none() || self.a64_jit.is_none() {

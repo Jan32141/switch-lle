@@ -812,7 +812,7 @@ impl Renderer {
         surf: &mut [u8],
     ) -> bool {
         if matches!(self.host_gpu, HostGpu::Untried) {
-            self.host_gpu = if std::env::var("SL_HOST_GPU").is_ok_and(|v| v == "1") {
+            self.host_gpu = if crate::log::flag("SL_HOST_GPU", true) {
                 match gl::GlRenderer::new() {
                     Ok(r) => HostGpu::On(Box::new(r)),
                     Err(e) => {
