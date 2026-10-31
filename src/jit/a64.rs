@@ -123,11 +123,15 @@ pub struct HostTlb {
     pub gen: u64,
     /// ASID the entries were filled under (they are not ASID-tagged).
     pub asid: u16,
+    /// Watched-page marks (`marks` of the page trackers) the write entries
+    /// were filled under: newly watched pages must take the slow path, so
+    /// the write entries are dropped when it changes.
+    pub wmarks: u64,
 }
 
 impl HostTlb {
     pub fn new() -> Box<HostTlb> {
-        Box::new(HostTlb { r: [HEntry::default(); HTLB_ENTRIES], w: [HEntry::default(); HTLB_ENTRIES], gen: 0, asid: 0 })
+        Box::new(HostTlb { r: [HEntry::default(); HTLB_ENTRIES], w: [HEntry::default(); HTLB_ENTRIES], gen: 0, asid: 0, wmarks: 0 })
     }
 
     pub fn clear(&mut self) {
@@ -186,7 +190,11 @@ extern "C" fn h_interp(ctx: *mut A64Ctx, instr: u32, pc: u64) -> u32 {
     // the slow path for them. The dispatcher flushes the other cores'.
     if marks(bus) != before {
         // SAFETY: as above.
-        unsafe { (*(*ctx).htlb).clear() };
+        unsafe {
+            let t = &mut *(*ctx).htlb;
+            t.w = [HEntry::default(); HTLB_ENTRIES];
+            t.wmarks = marks(bus);
+        }
     }
     r
 }

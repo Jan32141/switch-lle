@@ -238,7 +238,6 @@ mod imp {
         asid_epoch: Vec<Vec<u32>>,
         epoch: u64,
         /// Code-page marks seen (new code pages drop all write entries).
-        marks_seen: u64,
         pub blocks_compiled: u64,
         /// Direct-exit link cells of the translated blocks.
         cells: LinkCells,
@@ -261,7 +260,6 @@ mod imp {
                 fast: (0..4).map(|_| vec![FastEntry::default(); FAST_ENTRIES]).collect(),
                 asid_epoch: (0..4).map(|_| vec![0; 1 << 16]).collect(),
                 epoch: 1,
-                marks_seen: 0,
                 blocks_compiled: 0,
                 cells: LinkCells::new(1 << 20),
                 chain_offset: a64::chain_offset(),
@@ -468,12 +466,6 @@ mod imp {
                 let k = match self.lookup(core, bus) {
                     Some(f) => {
                         let marks = bus.mem.code_pages.marks() + bus.mem.code_pages_a64.marks() + bus.mem.gpu_pages.marks();
-                        if marks != self.marks_seen {
-                            self.marks_seen = marks;
-                            for t in self.htlb.iter_mut().flatten() {
-                                t.w = [HEntry::default(); HTLB_ENTRIES];
-                            }
-                        }
                         let id = core.id & 3;
                         let asid = core.cur_asid();
                         // This address space's host TLB, or the next one to
@@ -495,6 +487,13 @@ mod imp {
                         if t.gen != core.tlb.gen {
                             t.clear();
                             t.gen = core.tlb.gen;
+                        }
+                        // Pages watched since this TLB's write entries were
+                        // filled: drop those entries (only this TLB's, when
+                        // it is used: the others catch up the same way).
+                        if t.wmarks != marks {
+                            t.w = [HEntry::default(); HTLB_ENTRIES];
+                            t.wmarks = marks;
                         }
                         let htlb: *mut HostTlb = &mut **t;
                         let budget = CHAIN_BUDGET.min(n - done);
