@@ -1030,10 +1030,13 @@ fn main() -> ExitCode {
         let total = m.total_instructions();
         let m = switch_lle::jit::fast_miss_report();
         eprintln!(
-            "     A64 dispatcher lookups {} ({:.1} instructions each; block exits: linkable {}, not linkable {}); fast-table misses: other pc {}, mode/ASID {}, ASID invalidated {}, TLB generation {}, JIT epoch {}",
+            "     A64 dispatcher lookups {} ({:.1} instructions each; block exits: linkable {} [budget {}, unlinked {}, stale {}], not linkable {}); fast-table misses: other pc {}, mode/ASID {}, ASID invalidated {}, TLB generation {}, JIT epoch {}",
             m[5],
             total as f64 / m[5].max(1) as f64,
             m[6],
+            m[8],
+            m[9],
+            m[10],
             m[7],
             m[0],
             m[1],

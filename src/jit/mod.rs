@@ -186,11 +186,11 @@ mod imp {
         *ON.get_or_init(|| std::env::var_os("SL_JIT_STATS").is_some())
     }
 
-    static FAST_MISSES: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+    static FAST_MISSES: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 
     /// A64 fast-table misses: other pc in the slot, other mode or ASID,
     /// ASID invalidated, TLB generation, JIT epoch.
-    pub fn fast_miss_report() -> [u64; 8] {
+    pub fn fast_miss_report() -> [u64; 11] {
         std::array::from_fn(|i| FAST_MISSES[i].load(std::sync::atomic::Ordering::Relaxed))
     }
 
@@ -330,7 +330,11 @@ mod imp {
         /// selection), address space and its invalidation epoch, TLB
         /// generation.
         fn stamp(&self, core: &Core) -> u64 {
-            let asid = core.cur_asid();
+            // As in `lookup`: only user-space code depends on the address
+            // space; kernel code (high VAs, shared by every process) links
+            // under any ASID. Chains never cross between the two (that
+            // takes an exception or ERET, which end blocks).
+            let asid = if core.pc >> 63 == 0 && core.el <= 1 { core.cur_asid() } else { 0xffff };
             let mut h = self.epoch;
             for v in [(core.el | (core.spsel as u8) << 2) as u64, asid as u64, self.asid_epoch[core.id & 3][asid as usize] as u64, core.tlb.gen] {
                 h = (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
@@ -540,6 +544,14 @@ mod imp {
                             // Exits that could chain (not linked yet, stale,
                             // budget spent) and those that cannot.
                             FAST_MISSES[if cell.is_null() { 7 } else { 6 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if !cell.is_null() {
+                                // Why it did not chain: budget spent, never
+                                // linked, or linked under another stamp.
+                                // SAFETY: cells live as long as the JIT.
+                                let c = unsafe { *cell };
+                                let why = if k >= budget { 8 } else if c.code == 0 { 9 } else { 10 };
+                                FAST_MISSES[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                         // Blocks near debugging hooks are only entered from here.
                         let near_hook = hooks.iter().any(|&t| t.wrapping_sub(core.pc) < window);
