@@ -157,9 +157,13 @@ extern "C" fn h_fill(ctx: *mut A64Ctx, va: u64, write: u32) {
     // SAFETY: the dispatcher passes valid, exclusively owned pointers.
     let (core, bus, t) = unsafe { (&mut *(*ctx).core, &mut *(*ctx).bus, &mut *(*ctx).htlb) };
     let acc = if write != 0 { Access::Write } else { Access::Read };
-    let Ok(pa) = core.translate_raw(bus, va, acc, core.el) else { return };
+    let Ok(pa) = core.translate_raw(bus, va, acc, core.el) else {
+        fill_stat(0, 0);
+        return;
+    };
     let page = pa & !0xfff;
     if page < DRAM_BASE || page + 0x1000 > DRAM_BASE + bus.mem.dram.size() {
+        fill_stat(1, page);
         return;
     }
     let m = &bus.mem;
@@ -174,6 +178,30 @@ extern "C" fn h_fill(ctx: *mut A64Ctx, va: u64, write: u32) {
     } else {
         t.r[idx] = e;
     }
+}
+
+/// SL_JIT_STATS: host TLB fills refused (translation fault, not DRAM by
+/// physical page).
+static FILL_REFUSED: std::sync::Mutex<Option<std::collections::HashMap<(u8, u64), u64>>> = std::sync::Mutex::new(None);
+
+fn fill_stat(kind: u8, page: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("SL_JIT_STATS").is_some()) {
+        *FILL_REFUSED.lock().unwrap().get_or_insert_with(Default::default).entry((kind, page)).or_default() += 1;
+    }
+}
+
+/// The most frequent refused host TLB fills (SL_JIT_STATS).
+pub fn fill_report() -> String {
+    let m = FILL_REFUSED.lock().unwrap();
+    let mut v: Vec<_> = m.iter().flat_map(|m| m.iter()).map(|(k, n)| (*k, *n)).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    let total: u64 = v.iter().map(|e| e.1).sum();
+    let mut out = format!("     host TLB fills refused: {}", total);
+    for ((kind, page), n) in v.iter().take(8) {
+        out += &if *kind == 0 { format!("; translation fault {}", n) } else { format!("; PA {:#x} {}", page, n) };
+    }
+    out + "\n"
 }
 
 /// LDXR's reservation: core `ctx.core` now holds `granule`.

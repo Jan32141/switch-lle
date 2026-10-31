@@ -327,6 +327,36 @@ impl Machine {
         n
     }
 
+    /// Cores spinning on a register that only time changes (a syncpoint
+    /// the display or GPU will advance): when nothing else can run, move
+    /// the clock on to the next event (display refresh, timer, storage,
+    /// audio DSP timer), as if the loop had run until then.
+    fn skip_poll_wait(&mut self) {
+        let waiting = std::mem::take(&mut self.bus.sig.poll_wait);
+        if !self.bpmp.halted {
+            return;
+        }
+        let others_busy = self.cores.iter().enumerate().any(|(i, c)| waiting & (1 << i) == 0 && Self::core_runnable(c));
+        if others_busy {
+            return;
+        }
+        let now = self.bus.clock.ticks;
+        let vblank = self.next_vblank_us * self.bus.clock.ticks_per_us;
+        let timer = self
+            .cores
+            .iter()
+            .filter(|c| !c.halted && !c.stopped)
+            .filter_map(|c| c.next_timer_deadline())
+            .map(|d| now + self.bus.clock.ticks_until_cnt(d))
+            .min();
+        let storage = self.bus.dev.sdmmc.iter().filter_map(|s| s.next_event()).min();
+        let adsp = self.bus.dev.ape.next_timer_tick(&self.bus.clock);
+        let next = [Some(vblank), timer, storage, adsp].into_iter().flatten().min().unwrap_or(now);
+        if next > now {
+            self.bus.clock.ticks = next;
+        }
+    }
+
     /// When everything waits, jump the clock forward to the next timer event.
     fn fast_forward(&mut self) -> bool {
         if !self.bpmp.halted {
@@ -366,6 +396,9 @@ impl Machine {
                 }
             }
             let ran = self.run_slice();
+            if self.bus.sig.poll_wait != 0 {
+                self.skip_poll_wait();
+            }
             if self.bpmp.hit_breakpoint {
                 return StopReason::Breakpoint(format!("BPMP at {:#x}", self.bpmp.pc()));
             }

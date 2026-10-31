@@ -1027,6 +1027,7 @@ fn main() -> ExitCode {
         }
     }
     if std::env::var_os("SL_JIT_STATS").is_some() {
+        eprint!("{}", switch_lle::jit::a64::fill_report());
         let total = m.total_instructions();
         let m = switch_lle::jit::fast_miss_report();
         eprintln!(

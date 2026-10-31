@@ -104,6 +104,9 @@ pub struct Signals {
     /// machine resets the Cortex-A9 at `adsp_reset_pc`.
     pub adsp_reset_released: bool,
     pub adsp_reset_pc: u32,
+    /// CCPLEX cores (bit n = core n) seen spinning on a register that only
+    /// time will change (see `Machine::skip_poll_wait`).
+    pub poll_wait: u8,
 }
 
 /// RAM-backed physical memory regions (everything that is not MMIO).

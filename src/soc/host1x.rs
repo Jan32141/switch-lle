@@ -61,7 +61,13 @@ pub struct Host1x {
     thresh: [u32; NUM_SYNCPTS],
     status: [u32; WORDS],
     enable: [u32; WORDS],
+    /// The last syncpoint read (offset, value) and how many times in a row
+    /// it returned the same: a processor spinning on a syncpoint.
+    poll: (u32, u32, u32),
 }
+
+/// Same-value syncpoint reads in a row that count as a processor waiting.
+const POLL_WAIT: u32 = 32;
 
 impl Default for Host1x {
     fn default() -> Self {
@@ -86,6 +92,7 @@ impl Host1x {
             thresh: [0; NUM_SYNCPTS],
             status: [0; WORDS],
             enable: [0; WORDS],
+            poll: (0, 0, 0),
         }
     }
 
@@ -287,8 +294,23 @@ impl Host1x {
 }
 
 impl Mmio for Host1x {
-    fn read(&mut self, off: u32, _ctx: &mut Ctx) -> u32 {
-        self.peek(off)
+    fn read(&mut self, off: u32, ctx: &mut Ctx) -> u32 {
+        let v = self.peek(off);
+        // A CCPLEX core reading a syncpoint over and over with no change
+        // is waiting for the GPU or the display: tell the machine, which
+        // can move time on to the next event instead of running the loop.
+        if index(off, SYNCPT, NUM_SYNCPTS).is_some() && ctx.cpu < 4 {
+            if (self.poll.0, self.poll.1) == (off, v) {
+                self.poll.2 += 1;
+                if self.poll.2 >= POLL_WAIT {
+                    self.poll.2 = 0;
+                    ctx.sig.poll_wait |= 1 << ctx.cpu;
+                }
+            } else {
+                self.poll = (off, v, 0);
+            }
+        }
+        v
     }
 
     fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
