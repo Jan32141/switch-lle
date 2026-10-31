@@ -1027,8 +1027,20 @@ fn main() -> ExitCode {
         }
     }
     if std::env::var_os("SL_JIT_STATS").is_some() {
+        let total = m.total_instructions();
         let m = switch_lle::jit::fast_miss_report();
-        eprintln!("     A64 fast-table misses: other pc {}, mode/ASID {}, ASID invalidated {}, TLB generation {}, JIT epoch {}", m[0], m[1], m[2], m[3], m[4]);
+        eprintln!(
+            "     A64 dispatcher lookups {} ({:.1} instructions each; block exits: linkable {}, not linkable {}); fast-table misses: other pc {}, mode/ASID {}, ASID invalidated {}, TLB generation {}, JIT epoch {}",
+            m[5],
+            total as f64 / m[5].max(1) as f64,
+            m[6],
+            m[7],
+            m[0],
+            m[1],
+            m[2],
+            m[3],
+            m[4]
+        );
     }
     let hist = switch_lle::soc::shader::hist_report();
     if !hist.is_empty() {
