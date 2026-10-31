@@ -456,3 +456,14 @@ fn a64_calls_and_returns_through_the_jump_table() {
         a64_compare(&code, seed, false);
     }
 }
+
+#[test]
+fn a64_stores_with_a_reservation_armed() {
+    // ldxr x5, [x1]; str x6, [x2] (other granule: fast path);
+    // stxr w7, x8, [x1] (succeeds); ldxr x9, [x1]; str x10, [x1] (the
+    // reserved granule); stxr w11, x12, [x1]; hlt #0
+    let code = [0xc85f_7c25, 0xf900_0046, 0xc807_7c28, 0xc85f_7c29, 0xf900_002a, 0xc80b_7c2c, 0xd440_0000];
+    for seed in 0..16 {
+        a64_compare(&code, seed, true);
+    }
+}

@@ -57,7 +57,7 @@ pub struct JEntry {
     _pad: u64,
 }
 
-pub const JTABLE_ENTRIES: usize = 1 << 12;
+pub const JTABLE_ENTRIES: usize = 1 << 16;
 
 impl JEntry {
     pub fn new(pc: u64, stamp: u64, code: u64) -> JEntry {
@@ -115,6 +115,10 @@ pub struct HEntry {
     /// (VA >> 12) | EL << 56 | 1 << 63, or 0.
     pub tag: u64,
     pub host: u64,
+    /// The page's physical address (stores check exclusive reservations
+    /// against it).
+    pub pa: u64,
+    _pad: u64,
 }
 
 #[repr(C)]
@@ -163,7 +167,7 @@ extern "C" fn h_fill(ctx: *mut A64Ctx, va: u64, write: u32) {
         return;
     }
     let host = bus.mem.dram.host_ptr(page - DRAM_BASE) as u64;
-    let e = HEntry { tag: htlb_tag(va, core.el), host };
+    let e = HEntry { tag: htlb_tag(va, core.el), host, pa: page, _pad: 0 };
     let idx = ((va >> 12) as usize) & (HTLB_ENTRIES - 1);
     if write != 0 {
         t.w[idx] = e;
@@ -244,6 +248,7 @@ const OFF_CTX_JMISSES: i32 = std::mem::offset_of!(A64Ctx, jmisses) as i32;
 const CACHE_REGS: [u8; 2] = [RBP, R13];
 const OFF_HTLB_W: i32 = std::mem::offset_of!(HostTlb, w) as i32;
 const OFF_EXCL_FREE: i32 = std::mem::offset_of!(Bus, exclusive_all_free) as i32;
+const OFF_EXCL: i32 = std::mem::offset_of!(Bus, exclusive) as i32;
 const OFF_X: i32 = std::mem::offset_of!(Core, x) as i32;
 const OFF_SP: i32 = std::mem::offset_of!(Core, sp_el) as i32;
 const OFF_PC: i32 = std::mem::offset_of!(Core, pc) as i32;
@@ -548,7 +553,7 @@ impl Translator<'_> {
         e.shift_ri64(Shift::Shr, RAX, 12);
         e.mov_rr(RDX, RAX);
         e.alu_ri(Alu::And, RDX, (HTLB_ENTRIES - 1) as u32);
-        e.shift_ri(Shift::Shl, RDX, 4);
+        e.shift_ri(Shift::Shl, RDX, 5);
         e.mov_rr64(RCX, R14);
         e.alu_rr64(Alu::Add, RCX, RDX);
         e.mov_ri64(RDX, (1u64 << 52) - 1);
@@ -563,13 +568,22 @@ impl Translator<'_> {
         e.alu_ri(Alu::Cmp, RDX, 0x1000 - span);
         slow.push(e.jcc_fwd(cc::A));
         if write {
-            // A store must clear other cores' exclusive reservations; leave
-            // that to the bus whenever any monitor is armed
-            // (Bus::exclusive_all_free, kept by every change to the slots).
-            e.load64(RAX, R12, OFF_CTX_BUS);
-            e.load_sized(RAX, RAX, OFF_EXCL_FREE, 1, 0);
+            // A store to a granule some core has reserved (exclusive
+            // monitor) must clear the reservation: leave those to the bus.
+            // Nothing armed (Bus::exclusive_all_free) is the common case;
+            // otherwise compare the store's granule with each slot.
+            e.load64(R9, R12, OFF_CTX_BUS);
+            e.load_sized(RAX, R9, OFF_EXCL_FREE, 1, 0);
             e.test_rr(RAX, RAX);
-            slow.push(e.jcc_fwd(cc::E));
+            let free = e.jcc_fwd(cc::NE);
+            e.load64(R8, RCX, table + 16);
+            e.alu_rr64(Alu::Add, R8, RDX);
+            e.alu_ri64(Alu::And, R8, !63);
+            for k in 0..6 {
+                e.cmp_rm64(R8, R9, OFF_EXCL + 8 * k);
+                slow.push(e.jcc_fwd(cc::E));
+            }
+            e.bind(free);
         }
         e.load64(RAX, RCX, table + 8);
         e.alu_rr64(Alu::Add, RAX, RDX);
