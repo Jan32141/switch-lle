@@ -24,6 +24,13 @@ pub fn enabled() -> bool {
     std::env::var("SL_ADSP_THREAD").is_ok_and(|v| v == "1")
 }
 
+/// SL_ADSP_STOP=0: let the DSP finish its whole budget every quantum
+/// (the CPUs wait for it) instead of stopping it when they are done.
+fn stop_early() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SL_ADSP_STOP").map_or(true, |v| v != "0"))
+}
+
 /// The DSP's view of the system while it runs on the worker.
 pub struct WorkerMem {
     mem: *mut PhysMem,
@@ -217,6 +224,7 @@ struct Job {
     jit: *mut Option<crate::jit::A9Jit>,
     view: *mut WorkerMem,
     slice: u64,
+    chunk: u64,
 }
 
 const IDLE: u32 = 0;
@@ -229,6 +237,8 @@ const QUIT: u32 = 3;
 /// worker only parks after a long idle stretch (DSP stopped).
 struct Handoff {
     state: AtomicU32,
+    /// Set by `join`: the machine is done; stop at the next chunk.
+    stop: AtomicBool,
     parked: AtomicBool,
     result: AtomicU64,
     job: std::cell::UnsafeCell<Option<Job>>,
@@ -259,13 +269,23 @@ fn worker(h: Arc<Handoff>) {
                 // SAFETY: see `Handoff`.
                 let job = unsafe { (*h.job.get()).take() }.expect("posted job");
                 let (cpu, view) = unsafe { (&mut *job.cpu, &mut *job.view) };
-                #[cfg(all(target_arch = "x86_64", unix))]
-                let n = match unsafe { &mut *job.jit } {
-                    Some(jit) => jit.run(cpu, view, job.slice),
-                    None => cpu.run(view, job.slice),
-                };
-                #[cfg(not(all(target_arch = "x86_64", unix)))]
-                let n = cpu.run(view, job.slice);
+                // Run in chunks until the budget is spent, the DSP idles,
+                // or the machine has finished its side of the quantum.
+                let mut n = 0;
+                while n < job.slice && !h.stop.load(Ordering::Relaxed) {
+                    let chunk = job.chunk.min(job.slice - n);
+                    #[cfg(all(target_arch = "x86_64", unix))]
+                    let k = match unsafe { &mut *job.jit } {
+                        Some(jit) => jit.run(cpu, view, chunk),
+                        None => cpu.run(view, chunk),
+                    };
+                    #[cfg(not(all(target_arch = "x86_64", unix)))]
+                    let k = cpu.run(view, chunk);
+                    n += k;
+                    if k == 0 || cpu.halted || (cpu.waiting && !cpu.irq_line) {
+                        break;
+                    }
+                }
                 h.result.store(n, Ordering::Relaxed);
                 h.state.store(DONE, Ordering::Release);
             }
@@ -292,6 +312,7 @@ impl AdspWorker {
     pub fn new(mem: *mut PhysMem, ape: ape::Shared) -> AdspWorker {
         let h = Arc::new(Handoff {
             state: AtomicU32::new(IDLE),
+            stop: AtomicBool::new(false),
             parked: AtomicBool::new(false),
             result: AtomicU64::new(0),
             job: std::cell::UnsafeCell::new(None),
@@ -324,7 +345,7 @@ impl AdspWorker {
 
     /// Start the DSP on `slice` ticks. The caller must not touch `cpu` or
     /// `jit` until `join`.
-    pub fn start(&mut self, cpu: &mut A9, #[cfg(all(target_arch = "x86_64", unix))] jit: &mut Option<crate::jit::A9Jit>, slice: u64) {
+    pub fn start(&mut self, cpu: &mut A9, #[cfg(all(target_arch = "x86_64", unix))] jit: &mut Option<crate::jit::A9Jit>, slice: u64, chunk: u64) {
         debug_assert!(!self.pending);
         let job = Job {
             cpu,
@@ -332,7 +353,9 @@ impl AdspWorker {
             jit,
             view: &mut *self.view,
             slice,
+            chunk: chunk.max(1),
         };
+        self.h.stop.store(false, Ordering::Relaxed);
         // SAFETY: the worker is IDLE (every post is joined).
         unsafe { *self.h.job.get() = Some(job) };
         self.h.state.store(POSTED, Ordering::SeqCst);
@@ -346,6 +369,11 @@ impl AdspWorker {
     pub fn join(&mut self) -> Option<u64> {
         if !std::mem::take(&mut self.pending) {
             return None;
+        }
+        // In step with real hardware the DSP keeps its own pace: what it has
+        // not done when the CPUs finish waits for its next quantum.
+        if stop_early() {
+            self.h.stop.store(true, Ordering::Relaxed);
         }
         let mut spins = 0u32;
         while self.h.state.load(Ordering::Acquire) != DONE {

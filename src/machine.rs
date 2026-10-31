@@ -280,9 +280,9 @@ impl Machine {
             w.view.pd = self.bus.dev.mc.smmu_client_pd(crate::soc::mc::MC_SMMU_APE_ASID).map(|p| p[0]);
             w.view.gen = self.bus.dev.mc.smmu_gen;
             #[cfg(all(target_arch = "x86_64", unix))]
-            w.start(&mut self.adsp, &mut self.a9_jit, budget);
+            w.start(&mut self.adsp, &mut self.a9_jit, budget, self.slice);
             #[cfg(not(all(target_arch = "x86_64", unix)))]
-            w.start(&mut self.adsp, budget);
+            w.start(&mut self.adsp, budget, self.slice);
             self.adsp_left = quantum;
         }
 
