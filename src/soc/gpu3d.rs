@@ -1174,6 +1174,24 @@ impl Renderer {
                 gpu_read(io.ctx, inst, sva, &mut head);
                 let words: Vec<u32> = head.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
                 crate::info!("GPU:   vertex stream 0 at {:#x} -> {:x?}, first words {:x?}", sva, pa, words);
+                // Through the SMMU (bit 34): the device page directories and
+                // the physical address the IOVA ends at.
+                if let (Some(pa), Some(pds)) = (pa, io.ctx.iommu) {
+                    if pa & (1 << 34) != 0 {
+                        let iova = pa & ((1 << 34) - 1);
+                        let t = (iova >> 32) as usize & 3;
+                        let phys = super::mc::smmu_translate(io.ctx.mem, pds[t], iova & 0xffff_ffff);
+                        let nonzero = phys.map(|p| {
+                            let mut page = vec![0u8; 0x1000];
+                            io.ctx.mem.read_bytes(p & !0xfff, &mut page);
+                            page.iter().filter(|&&b| b != 0).count()
+                        });
+                        crate::info!(
+                            "GPU:   SMMU page directories {:x?}, IOVA {:#x} (table {}) -> physical {:x?} ({:?} nonzero bytes in that page)",
+                            pds, iova, t, phys, nonzero
+                        );
+                    }
+                }
             }
         }
         let dump = std::env::var_os("SL_DRAW_DUMP").is_some();
