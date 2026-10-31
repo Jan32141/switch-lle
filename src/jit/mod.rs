@@ -186,11 +186,11 @@ mod imp {
         *ON.get_or_init(|| std::env::var_os("SL_JIT_STATS").is_some())
     }
 
-    static FAST_MISSES: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+    static FAST_MISSES: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 
     /// A64 fast-table misses: other pc in the slot, other mode or ASID,
     /// ASID invalidated, TLB generation, JIT epoch.
-    pub fn fast_miss_report() -> [u64; 11] {
+    pub fn fast_miss_report() -> [u64; 12] {
         std::array::from_fn(|i| FAST_MISSES[i].load(std::sync::atomic::Ordering::Relaxed))
     }
 
@@ -536,10 +536,13 @@ mod imp {
                         let jt = &mut self.jtable[core.id & 3];
                         jt[a64::jtable_slot(core.pc)] = a64::JEntry::new(core.pc, stamp, f as usize as u64 + self.chain_offset as u64);
                         let jtable = jt.as_ptr();
-                        let mut ctx = A64Ctx { core, bus, htlb, epoch: stamp, budget, last_cell: std::ptr::null_mut(), jtable };
+                        let mut ctx = A64Ctx { core, bus, htlb, epoch: stamp, budget, last_cell: std::ptr::null_mut(), jtable, jmisses: 0 };
                         // SAFETY: ctx points at live, exclusively borrowed state.
                         let k = (unsafe { f(&mut ctx) }) as u64;
                         let cell = ctx.last_cell;
+                        if stats_enabled() {
+                            FAST_MISSES[11].fetch_add(ctx.jmisses, std::sync::atomic::Ordering::Relaxed);
+                        }
                         if stats_enabled() {
                             // Exits that could chain (not linked yet, stale,
                             // budget spent) and those that cannot.

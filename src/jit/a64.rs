@@ -40,6 +40,8 @@ pub struct A64Ctx {
     pub last_cell: *mut LinkCell,
     /// The core's jump table for indirect branches (JTABLE_ENTRIES).
     pub jtable: *const JEntry,
+    /// Indirect branches that missed the jump table (statistics).
+    pub jmisses: u64,
 }
 
 /// Indirect branches (BR, BLR, RET) look their target up here: entries
@@ -235,6 +237,7 @@ const OFF_CTX_BUDGET: i32 = std::mem::offset_of!(A64Ctx, budget) as i32;
 const OFF_CTX_LAST: i32 = std::mem::offset_of!(A64Ctx, last_cell) as i32;
 const OFF_CTX_BUS: i32 = std::mem::offset_of!(A64Ctx, bus) as i32;
 const OFF_CTX_JTABLE: i32 = std::mem::offset_of!(A64Ctx, jtable) as i32;
+const OFF_CTX_JMISSES: i32 = std::mem::offset_of!(A64Ctx, jmisses) as i32;
 /// Host registers that hold guest registers inside a block (callee-saved,
 /// so they survive helper calls; written back before them). R15 counts
 /// the chain's instructions.
@@ -1590,6 +1593,9 @@ impl Translator<'_> {
         e.jmp_reg(RAX);
         e.bind(miss);
         e.bind(stale);
+        e.load64(RCX, R12, OFF_CTX_JMISSES);
+        e.alu_ri64(Alu::Add, RCX, 1);
+        e.store64(R12, OFF_CTX_JMISSES, RCX);
         e.bind(spent);
         self.exit(0);
     }
