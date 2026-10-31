@@ -202,6 +202,20 @@ pub enum Action {
     Copy(Copy),
 }
 
+/// The inline-to-memory engine (class A140); the 3D and compute classes
+/// have the same methods at the same place (NVIDIA's cl_a140).
+pub const INLINE_TO_MEMORY: u32 = 0xa140;
+pub const COMPUTE: u32 = 0xb1c0;
+const I2M_LINE_LENGTH_IN: usize = 0x180 / 4;
+const I2M_LINE_COUNT: usize = 0x184 / 4;
+const I2M_OFFSET_OUT_UPPER: usize = 0x188 / 4;
+const I2M_PITCH_OUT: usize = 0x190 / 4;
+const I2M_DST_BLOCK_SIZE: usize = 0x194 / 4;
+const I2M_DST_WIDTH: usize = 0x198 / 4;
+const I2M_DST_HEIGHT: usize = 0x19c / 4;
+const I2M_LAUNCH_DMA: usize = 0x1b0 / 4;
+const I2M_LOAD_INLINE_DATA: usize = 0x1b4 / 4;
+
 /// The DMA copy engine (class B0B5).
 pub const DMA_COPY: u32 = 0xb0b5;
 /// Its method words (NVIDIA's cl_b0b5).
@@ -287,6 +301,9 @@ impl Copy {
 pub struct Engines {
     /// (channel, subchannel) -> bound class.
     class: HashMap<(u32, u32), u32>,
+    /// (channel, subchannel) -> bytes written so far by the running
+    /// inline-to-memory transfer.
+    i2m_pos: HashMap<(u32, u32), u32>,
     /// (channel, subchannel) -> engine registers.
     regs: HashMap<(u32, u32), Vec<u32>>,
     /// The render target last drawn to, with its channel's instance block.
@@ -344,6 +361,51 @@ impl Engines {
         self.write(ch, inst, sub, m, v);
     }
 
+    /// Inline-to-memory: LAUNCH_DMA starts a transfer of LINE_COUNT lines
+    /// of LINE_LENGTH_IN bytes to OFFSET_OUT; the data follows as
+    /// LOAD_INLINE_DATA words.
+    fn inline_to_memory(&mut self, ch: u32, sub: u32, m: usize, v: u32) {
+        let regs = self.regs.entry((ch, sub)).or_insert_with(|| vec![0; NUM_REGS]);
+        if m == I2M_LAUNCH_DMA {
+            regs[m] = v;
+            self.i2m_pos.insert((ch, sub), 0);
+            // COMPLETION_TYPE [5:4] = 2: release a semaphore (not modelled).
+            if (v >> 4) & 3 == 2 {
+                crate::warn!("GPU: inline-to-memory semaphore release not emulated");
+            }
+            return;
+        }
+        let len = regs[I2M_LINE_LENGTH_IN].max(1);
+        let lines = regs[I2M_LINE_COUNT].max(1);
+        let base = (regs[I2M_OFFSET_OUT_UPPER] as u64 & 0xff) << 32 | regs[I2M_OFFSET_OUT_UPPER + 1] as u64;
+        // LAUNCH_DMA bit 0: destination in pitch layout (else block linear).
+        let dst = CopySurface {
+            va: base,
+            pitch: (regs[I2M_LAUNCH_DMA] & 1 != 0).then_some(regs[I2M_PITCH_OUT]),
+            width: regs[I2M_DST_WIDTH],
+            height: regs[I2M_DST_HEIGHT],
+            block_height: 1 << ((regs[I2M_DST_BLOCK_SIZE] >> 4) & 7).min(5),
+        };
+        let pos = self.i2m_pos.entry((ch, sub)).or_insert(0);
+        let bytes = v.to_le_bytes();
+        for b in bytes {
+            let (x, y) = (*pos % len, *pos / len);
+            *pos += 1;
+            if y >= lines {
+                continue;
+            }
+            // One line, or pitch layout: consecutive bytes extend one fill.
+            let at = base + if lines == 1 { x as u64 } else { dst.offset(x, y) };
+            match self.actions.last_mut() {
+                Some(Action::Fill { va, size, pattern }) if *va + *size == at && pattern.len() as u64 == *size => {
+                    pattern.push(b);
+                    *size += 1;
+                }
+                _ => self.actions.push(Action::Fill { va: at, size: 1, pattern: vec![b] }),
+            }
+        }
+    }
+
     /// Run a collected macro call (at the next other method, or the end of
     /// a pushbuffer).
     pub fn flush(&mut self, ch: u32, inst: u64) {
@@ -360,6 +422,11 @@ impl Engines {
             return;
         }
         let class = self.class_of(ch, sub);
+        let i2m = matches!(class, MAXWELL_3D | COMPUTE | INLINE_TO_MEMORY);
+        if i2m && (m == I2M_LAUNCH_DMA || m == I2M_LOAD_INLINE_DATA) {
+            self.inline_to_memory(ch, sub, m, v);
+            return;
+        }
         if class != MAXWELL_3D && class != DMA_COPY {
             // Methods of engines not emulated yet, once each.
             static SEEN: std::sync::Mutex<Option<HashSet<(u32, usize)>>> = std::sync::Mutex::new(None);
