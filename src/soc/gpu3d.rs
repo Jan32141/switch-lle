@@ -1166,6 +1166,14 @@ impl Renderer {
                         crate::info!("GPU:   vs {:3} {:016x} {}", k, i, n.unwrap_or("?"));
                     }
                 }
+                // Where vertex stream 0 lives and what it holds.
+                let s0 = &regs[VERTEX_STREAMS..VERTEX_STREAMS + 4];
+                let sva = (s0[1] as u64) << 32 | s0[2] as u64;
+                let pa = super::gpu::gmmu_translate(io.ctx, inst, sva);
+                let mut head = [0u8; 32];
+                gpu_read(io.ctx, inst, sva, &mut head);
+                let words: Vec<u32> = head.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                crate::info!("GPU:   vertex stream 0 at {:#x} -> {:x?}, first words {:x?}", sva, pa, words);
             }
         }
         let dump = std::env::var_os("SL_DRAW_DUMP").is_some();

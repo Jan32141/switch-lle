@@ -192,15 +192,23 @@ fn gmmu_walk(ctx: &mut Ctx, inst_block: u64, va: u64) -> Option<u64> {
     // only one of the tables is present.
     let small = (pde >> 32) & 3 != 0;
     let big_table = pde & 3 != 0;
-    let (pte_addr, page) = if small && !(big_table && va >= 16 << 30) {
-        (table((pde >> 32) as u32) + (within >> 12) * 8, 0x1000)
-    } else if big_table {
-        (table(pde as u32) + (within / big) * 8, big)
+    // Both tables can be in use: a page is mapped in one of them. Look in
+    // the usual one first (small pages below 16 GiB, nvgpu's split), then
+    // the other.
+    let small_pte = (table((pde >> 32) as u32) + (within >> 12) * 8, 0x1000u64);
+    let big_pte = (table(pde as u32) + (within / big) * 8, big);
+    let order: [Option<(u64, u64)>; 2] = if small && !(big_table && va >= 16 << 30) {
+        [Some(small_pte), big_table.then_some(big_pte)]
     } else {
-        return None;
+        [big_table.then_some(big_pte), small.then_some(small_pte)]
     };
-    let pte = rd64(ctx, pte_addr);
-    (pte & 1 != 0).then(|| table(pte as u32) + va % page)
+    for (pte_addr, page) in order.into_iter().flatten() {
+        let pte = rd64(ctx, pte_addr);
+        if pte & 1 != 0 {
+            return Some(table(pte as u32) + va % page);
+        }
+    }
+    None
 }
 
 /// TLB invalidates the driver issued (for diagnostics).
