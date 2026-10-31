@@ -1026,6 +1026,10 @@ fn main() -> ExitCode {
             }
         }
     }
+    if std::env::var_os("SL_JIT_STATS").is_some() {
+        let m = switch_lle::jit::fast_miss_report();
+        eprintln!("     A64 fast-table misses: other pc {}, mode/ASID {}, ASID invalidated {}, TLB generation {}, JIT epoch {}", m[0], m[1], m[2], m[3], m[4]);
+    }
     let hist = switch_lle::soc::shader::hist_report();
     if !hist.is_empty() {
         let top: Vec<String> = hist.iter().take(25).map(|(op, n)| format!("{} {}", op, n)).collect();
