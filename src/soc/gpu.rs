@@ -211,6 +211,28 @@ fn gmmu_walk(ctx: &mut Ctx, inst_block: u64, va: u64) -> Option<u64> {
     None
 }
 
+/// The last GPU memory writes by copies, inline uploads and fills, as
+/// (what, GPU VA, bytes) (diagnostics: who filled a buffer).
+pub static RECENT_WRITES: std::sync::Mutex<std::collections::VecDeque<(&'static str, u64, u64)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn note_write(a: &super::maxwell3d::Action) {
+    let w = match a {
+        super::maxwell3d::Action::Fill { va, size, pattern } if pattern.len() as u64 == *size => ("upload", *va, *size),
+        super::maxwell3d::Action::Fill { va, size, .. } => ("fill", *va, *size),
+        super::maxwell3d::Action::Copy(c) => {
+            let len = c.len as u64 * c.remap.map_or(1, |m| m.dst_bpp() as u64);
+            ("copy", c.dst.va, c.dst.span(len as u32, c.lines.max(1)))
+        }
+        _ => return,
+    };
+    let mut q = RECENT_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= 4096 {
+        q.pop_front();
+    }
+    q.push_back(w);
+}
+
 /// TLB invalidates the driver issued (for diagnostics).
 pub static GMMU_INVALIDATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -340,6 +362,7 @@ fn release_copy_semaphore(ctx: &mut Ctx, inst: u64, c: &super::maxwell3d::Copy) 
 impl GpuBack {
     fn run_actions(&mut self, inst: u64, ctx: &mut Ctx) {
         for a in std::mem::take(&mut self.engines.actions) {
+            note_write(&a);
             match a {
                 // A pattern as long as the fill is data (constant buffer
                 // uploads): write it as is.

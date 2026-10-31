@@ -1174,6 +1174,15 @@ impl Renderer {
                 gpu_read(io.ctx, inst, sva, &mut head);
                 let words: Vec<u32> = head.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
                 crate::info!("GPU:   vertex stream 0 at {:#x} -> {:x?}, first words {:x?}", sva, pa, words);
+                {
+                    let q = super::gpu::RECENT_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+                    let hits: Vec<_> = q.iter().filter(|w| w.1 < sva + 0x1000 && sva < w.1 + w.2).collect();
+                    let last: Vec<_> = q.iter().rev().take(8).collect();
+                    crate::info!(
+                        "GPU:   {} recent GPU writes, {} touching the vertex buffer {:x?}; latest {:x?}",
+                        q.len(), hits.len(), hits.iter().take(8).collect::<Vec<_>>(), last
+                    );
+                }
                 // Through the SMMU (bit 34): the device page directories and
                 // the physical address the IOVA ends at.
                 if let (Some(pa), Some(pds)) = (pa, io.ctx.iommu) {
