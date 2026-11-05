@@ -378,10 +378,12 @@ impl Machine {
         self.cores[i].run(&mut self.bus, n)
     }
 
+    /// Run the master core for a slice, in chunks of SL_CHUNK instructions
+    /// (default: the whole slice) with the clock advanced after each.
     fn run_core_master(&mut self, i: usize) -> u64 {
         fn chunk() -> u64 {
             static C: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-            *C.get_or_init(|| std::env::var("SL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256))
+            *C.get_or_init(|| std::env::var("SL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(u64::MAX))
         }
         let mut n = 0;
         while n < self.slice {
