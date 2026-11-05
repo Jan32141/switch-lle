@@ -122,8 +122,6 @@ pub struct PhysMem {
     /// and A64 translators.
     pub code_pages: crate::jit::code_pages::CodePages,
     pub code_pages_a64: crate::jit::code_pages::CodePages,
-    /// Pages holding A64 translation tables (see `PtPages`).
-    pub pt_pages: crate::jit::code_pages::PtPages,
     /// Pages holding translated ADSP code.
     pub code_pages_a9: crate::jit::code_pages::CodePages,
     /// Pages the GPU renderer keeps decoded data for (textures): a write
@@ -208,7 +206,6 @@ impl PhysMem {
         let len = data.len() as u64;
         self.code_pages.on_write(addr, data.len());
         self.code_pages_a64.on_write(addr, data.len());
-        self.pt_pages.on_write(addr, data.len());
         self.code_pages_a9.on_write(addr, data.len());
         self.gpu_pages.on_write(addr, data.len());
         if addr >= map::IRAM_BASE && addr + len <= map::IRAM_BASE + map::IRAM_SIZE {

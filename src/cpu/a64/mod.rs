@@ -1074,13 +1074,6 @@ pub mod alloc_hack {
     }
 }
 
-/// SL_TLBI_PRECISE=1: an invalidate by ASID keeps the entries whose
-/// descriptors did not change (off by default while being measured).
-fn precise_asid_tlbi() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::log::flag("SL_TLBI_PRECISE", false))
-}
-
 /// A TLB invalidation (TLBI) operation.
 #[derive(Clone, Copy, Debug)]
 pub enum Tlbi {
@@ -1091,33 +1084,16 @@ pub enum Tlbi {
 }
 
 impl Core {
-    /// Apply a TLBI on this core. `pt` tracks the translation tables.
-    ///
-    /// Horizon invalidates a process's ASID after every change to its
-    /// mappings (an IPC buffer mapped or unmapped, memory allocated). An
-    /// entry whose walk started at the same TTBR table and read no
-    /// descriptor written since is what a new walk would give, so it is
-    /// kept: only entries built from changed descriptors are dropped (and, when the ASID
-    /// is not the running one, all of its entries, as its tables may have
-    /// been replaced).
-    pub fn tlb_invalidate(&mut self, op: Tlbi, pt: &crate::jit::code_pages::PtPages) {
+    /// Apply a TLBI on this core.
+    pub fn tlb_invalidate(&mut self, op: Tlbi) {
         match op {
-            Tlbi::All => {
-                self.tlb.flush();
-                let _ = pt.written_since(&mut self.tlb.pt_cursor);
-            }
+            Tlbi::All => self.tlb.flush(),
             Tlbi::Page(p) => {
                 self.tlb.invalidate_page(p);
                 self.tlbi_pages.push(p);
             }
             Tlbi::Asid(a) => {
-                match pt.written_since(&mut self.tlb.pt_cursor) {
-                    None => self.tlb.flush(),
-                    Some(written) => {
-                        let keep = (a == self.cur_asid() && precise_asid_tlbi()).then_some(self.ttbr0[1] & 0x0000_ffff_ffff_fffe);
-                        self.tlb.invalidate_asid(a, keep, &written);
-                    }
-                }
+                self.tlb.invalidate_asid(a);
                 self.tlbi_asids.push(a);
             }
         }

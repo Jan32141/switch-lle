@@ -162,15 +162,7 @@ extern "C" fn h_fill(ctx: *mut A64Ctx, va: u64, write: u32) {
         return;
     }
     let acc = if write != 0 { Access::Write } else { Access::Read };
-    let pt_marks = bus.mem.pt_pages.marks();
     let res = core.translate_raw(bus, va, acc, core.el);
-    if bus.mem.pt_pages.marks() != pt_marks {
-        // The walk found new translation-table pages: write entries
-        // made before may cover them.
-        t.w = [HEntry::default(); HTLB_ENTRIES];
-        let m = &bus.mem;
-        t.wmarks = m.code_pages.marks() + m.code_pages_a64.marks() + m.gpu_pages.marks() + m.pt_pages.marks();
-    }
     let Ok(pa) = res else {
         fill_stat(0, 0);
         return;
@@ -181,7 +173,7 @@ extern "C" fn h_fill(ctx: *mut A64Ctx, va: u64, write: u32) {
         return;
     }
     let m = &bus.mem;
-    if write != 0 && (m.code_pages_a64.is_marked(pa >> 12) || m.code_pages.is_marked(pa >> 12) || m.gpu_pages.is_marked(pa >> 12) || m.pt_pages.is_marked(pa >> 12)) {
+    if write != 0 && (m.code_pages_a64.is_marked(pa >> 12) || m.code_pages.is_marked(pa >> 12) || m.gpu_pages.is_marked(pa >> 12)) {
         return;
     }
     let host = bus.mem.dram.host_ptr(page - DRAM_BASE) as u64;
@@ -250,7 +242,7 @@ extern "C" fn h_interp(ctx: *mut A64Ctx, instr: u32, pc: u64) -> u32 {
     if hist_enabled() {
         *HIST.lock().unwrap().get_or_insert_with(Default::default).entry(instr & 0xffe0_fc00).or_default() += 1;
     }
-    let marks = |b: &Bus| b.mem.code_pages.marks() + b.mem.code_pages_a64.marks() + b.mem.gpu_pages.marks() + b.mem.pt_pages.marks();
+    let marks = |b: &Bus| b.mem.code_pages.marks() + b.mem.code_pages_a64.marks() + b.mem.gpu_pages.marks();
     let before = marks(bus);
     let r = core.jit_exec(bus, instr, pc) as u32;
     // The instruction may have newly watched pages (an MMIO write that

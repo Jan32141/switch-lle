@@ -51,7 +51,7 @@ EXECUTION:
     --max-instr <n>                stop after n instructions (all CPUs)
     --ticks-per-us <n>             instructions per emulated microsecond (default 408,
                                    the BPMP clock in MHz)
-    --slice <n>                    scheduler slice length (default 256)
+    --slice <n>                    scheduler slice length (default 1024)
     --mmio-latency <ticks>         extra ticks per BPMP register access (default 40)
     --no-jit                       interpret BPMP code instead of translating it
     --no-timer-skip                emulate busy-waits on the microsecond timer cycle by cycle
@@ -180,7 +180,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         mode: BootMode::Rcm(file.clone()),
         cfg: Config::default(),
         max_instr: None,
-        slice: 256,
+        slice: 1024,
         trace_bpmp: false,
         trace_adsp: false,
         trace_a64: false,

@@ -519,7 +519,6 @@ mod tests {
                     irom_enabled: true,
                     code_pages: Default::default(),
                 code_pages_a64: Default::default(),
-                pt_pages: Default::default(),
             code_pages_a9: Default::default(),
             gpu_pages: Default::default(),
             gmmu_cache: Default::default(),

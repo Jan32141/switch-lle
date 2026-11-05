@@ -184,7 +184,7 @@ impl Machine {
             for (j, c) in self.cores.iter_mut().enumerate() {
                 if j != i {
                     for &op in &ops {
-                        c.tlb_invalidate(op, &self.bus.mem.pt_pages);
+                        c.tlb_invalidate(op);
                     }
                 }
             }
