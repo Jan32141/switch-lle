@@ -362,6 +362,9 @@ struct Translator<'a> {
     el: u8,
     /// Guest registers (0..=30) kept in host registers: (guest, host).
     cached: Vec<(u32, u8)>,
+    /// Cached guest registers written so far in the block (bit g): only
+    /// these need writing back; the others still match the core.
+    dirty: u32,
 }
 
 #[derive(PartialEq, Eq)]
@@ -397,10 +400,13 @@ impl Translator<'_> {
         }
     }
 
-    /// Write the cached guest registers back to the core.
+    /// Write the cached guest registers the block changed back to the core.
     fn writeback(&mut self) {
         for i in 0..self.cached.len() {
             let (g, h) = self.cached[i];
+            if self.dirty & (1 << g) == 0 {
+                continue;
+            }
             let off = self.cache_off(g);
             self.e.store64(RBX, off, h);
         }
@@ -486,6 +492,7 @@ impl Translator<'_> {
             self.e.store64(RBX, self.sp_off, src);
         } else if let Some(h) = self.host_of(n) {
             self.e.mov_rr64(h, src);
+            self.dirty |= 1 << n;
         } else {
             self.e.store64(RBX, OFF_X + 8 * n as i32, src);
         }
@@ -1869,7 +1876,7 @@ impl Translator<'_> {
 /// current EL/SPSel.
 pub fn compile(core: &Core, bus: &mut Bus, pc: u64, pa: u64, cells: &mut LinkCells) -> Compiled {
     let sp_index = if core.spsel { core.el as i32 } else { 0 };
-    let mut t = Translator { e: Emitter::new(), cells, start: pc, exits: Vec::new(), sp_off: OFF_SP + 8 * sp_index, el: core.el, cached: Vec::new() };
+    let mut t = Translator { e: Emitter::new(), cells, start: pc, exits: Vec::new(), sp_off: OFF_SP + 8 * sp_index, el: core.el, cached: Vec::new(), dirty: 0 };
     t.prologue();
     let page_left = ((0x1000 - (pc & 0xfff)) / 4) as usize;
     let max = MAX_BLOCK.min(page_left);
@@ -1945,7 +1952,7 @@ fn cache_enabled() -> bool {
 /// Offset of a block's chain entry: just past the prologue.
 pub fn chain_offset() -> usize {
     let mut cells = LinkCells::new(0);
-    let mut t = Translator { e: Emitter::new(), cells: &mut cells, start: 0, exits: Vec::new(), sp_off: 0, el: 0, cached: Vec::new() };
+    let mut t = Translator { e: Emitter::new(), cells: &mut cells, start: 0, exits: Vec::new(), sp_off: 0, el: 0, cached: Vec::new(), dirty: 0 };
     t.prologue();
     t.e.code.len()
 }
