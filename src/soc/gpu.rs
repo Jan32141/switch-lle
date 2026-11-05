@@ -273,16 +273,72 @@ pub fn gpu_write(ctx: &mut Ctx, inst: u64, va: u64, data: &[u8]) {
 }
 
 /// Read `out.len()` bytes of GPU virtual memory at `va` (unmapped: zero).
+#[track_caller]
 pub fn gpu_read(ctx: &mut Ctx, inst: u64, va: u64, out: &mut [u8]) {
     let mut done = 0usize;
     while done < out.len() {
         let a = va + done as u64;
         let n = ((0x1000 - (a & 0xfff)) as usize).min(out.len() - done);
         match gmmu_translate(ctx, inst, a) {
-            Some(pa) => dma_read(ctx, pa, &mut out[done..done + n]),
+            Some(pa) => {
+                if fault_trace() {
+                    trace_fault(ctx, inst, a, pa, out.len(), std::panic::Location::caller());
+                }
+                dma_read(ctx, pa, &mut out[done..done + n])
+            }
             None => out[done..done + n].fill(0),
         }
         done += n;
+    }
+}
+
+/// How many of the `len` bytes at `va` are backed by memory: up to the
+/// first page the GPU's page tables or the SMMU do not map.
+pub fn gpu_mapped_len(ctx: &mut Ctx, inst: u64, va: u64, len: usize) -> usize {
+    let mut done = 0usize;
+    while done < len {
+        let a = va + done as u64;
+        let Some(pa) = gmmu_translate(ctx, inst, a) else { break };
+        if pa & SMMU_ADDRESS != 0 {
+            let Some(pds) = ctx.iommu else { break };
+            let iova = pa & (SMMU_ADDRESS - 1);
+            if super::mc::smmu_translate(ctx.mem, pds[(iova >> 32) as usize & 3], iova & 0xffff_ffff).is_none() {
+                break;
+            }
+        }
+        done += ((0x1000 - (a & 0xfff)) as usize).min(len - done);
+    }
+    done
+}
+
+/// SL_FAULT_TRACE=1: show what the GPU was doing at its first SMMU faults.
+fn fault_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SL_FAULT_TRACE").is_ok_and(|v| v == "1"))
+}
+
+fn trace_fault(ctx: &mut Ctx, inst: u64, va: u64, pa: u64, len: usize, at: &std::panic::Location) {
+    if pa & SMMU_ADDRESS == 0 {
+        return;
+    }
+    let Some(pds) = ctx.iommu else { return };
+    let iova = pa & (SMMU_ADDRESS - 1);
+    if super::mc::smmu_translate(ctx.mem, pds[(iova >> 32) as usize & 3], iova & 0xffff_ffff).is_some() {
+        return;
+    }
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Count by the reading line; show each new line (and every 100000th).
+    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
+    let key = format!("{}:{}", at.file(), at.line());
+    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let n = g.get_or_insert_with(Default::default).entry(key.clone()).or_default();
+    *n += 1;
+    if *n == 1 || *n % 100_000 == 0 {
+        crate::warn!(
+            "GPU fault trace #{}: {} ({} faults there) read of {} bytes, instance {:#x} GPU VA {:#x} -> IOVA {:#x}",
+            k, key, n, len, inst, va, iova
+        );
     }
 }
 

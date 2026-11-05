@@ -83,7 +83,9 @@ pub struct Renderer {
     /// Decoded shader programs by address, with a hash of their code, the
     /// instance block they were read through and their physical pages
     /// (watched like texture pages: unwritten means unchanged).
-    programs: HashMap<u64, (u64, Arc<Program>, u64, Watched)>,
+    /// Keyed by (channel instance block, VA): channels often place their
+    /// programs at the same addresses.
+    programs: HashMap<(u64, u64), (u64, Arc<Program>, u64, Watched)>,
     /// Decoded textures kept across draws (see `TexStore`).
     textures: TexStore,
     /// Constant buffers kept across draws (see `CbStore`).
@@ -260,18 +262,23 @@ impl DrawIo<'_, '_> {
         if !self.cb_cache.contains_key(&key) {
             let entry = match self.cbufs.get(&key) {
                 Some(&(va, size)) => {
+                    // Only the mapped part: drivers bind buffers larger
+                    // than what is behind them, and unmapped pages could not
+                    // be watched (the buffer would be read again each draw).
                     let size = size.min(0x10000);
+                    let mapped = super::gpu::gpu_mapped_len(self.ctx, self.inst, va, size as usize);
                     let k = (self.inst, va, size);
                     let cached = self.cb_store.get(&k).map(|(w, h, watched)| (w.clone(), *h, watched.clone()));
                     match cached {
                         Some((w, h, watched)) if self.gens.unwritten(self.ctx, &watched) => (w, h),
                         _ => {
+                            // The unmapped tail reads as zeros.
                             let mut raw = vec![0u8; size as usize];
-                            gpu_read(self.ctx, self.inst, va, &mut raw);
+                            gpu_read(self.ctx, self.inst, va, &mut raw[..mapped]);
                             let hash = data_hash(&raw);
                             let words: Arc<Vec<u32>> =
                                 Arc::new(raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect());
-                            let pages = phys_pages(self.ctx, self.inst, va, size as u64);
+                            let pages = phys_pages(self.ctx, self.inst, va, mapped as u64);
                             let pages = self.gens.watch(self.ctx, pages);
                             if self.cb_store.len() >= 4096 {
                                 self.cb_store.clear();
@@ -897,7 +904,7 @@ impl Renderer {
             let va = base + p[1] as u64;
             // Decoded programs are kept by address and a hash of their
             // header and code: only those bytes are read to check them.
-            let entry = self.programs.get(&va).map(|(h, prog, pinst, watched)| (*h, prog.clone(), *pinst, watched.clone()));
+            let entry = self.programs.get(&(inst, va)).map(|(h, prog, pinst, watched)| (*h, prog.clone(), *pinst, watched.clone()));
             let cached = entry.and_then(|(h, prog, pinst, watched)| {
                 if pinst != inst {
                     return None;
@@ -913,15 +920,26 @@ impl Renderer {
                 // Written but unchanged: watch it again.
                 let pages = watched.iter().map(|w| w.0).collect();
                 let watched = gens.watch(ctx, pages);
-                self.programs.insert(va, (h, prog.clone(), inst, watched));
+                self.programs.insert((inst, va), (h, prog.clone(), inst, watched));
                 Some(prog)
             });
             let prog = match cached {
                 Some(prog) => prog,
                 None => {
-                    let mut raw = vec![0u8; SPH_SIZE + MAX_CODE];
-                    gpu_read(ctx, inst, va, &mut raw);
-                    let code = program_code(&raw[SPH_SIZE..]);
+                    // Read only as far as the program goes: 2 KiB, then
+                    // twice as much until its end is in what was read (the
+                    // pages past a program can be unmapped).
+                    let mut size = 0x800;
+                    let (raw, code) = loop {
+                        let mut raw = vec![0u8; SPH_SIZE + size];
+                        gpu_read(ctx, inst, va, &mut raw);
+                        let code = program_code(&raw[SPH_SIZE..]);
+                        let end = code.last().map_or(0, |c| c.0 + 8);
+                        if end + 8 < size || size >= MAX_CODE {
+                            break (raw, code);
+                        }
+                        size *= 2;
+                    };
                     self.survey(va, stage, &raw, &code, (p[0] >> 4) & 0xf);
                     let len = code.last().map_or(0, |c| c.0 / 8 + 1);
                     let words: Vec<u64> = raw[SPH_SIZE..].chunks_exact(8).take(len).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect();
@@ -932,7 +950,7 @@ impl Renderer {
                     }
                     let pages = phys_pages(ctx, inst, va, (SPH_SIZE + prog.code.len() * 8) as u64);
                     let watched = gens.watch(ctx, pages);
-                    self.programs.insert(va, (hash, prog.clone(), inst, watched));
+                    self.programs.insert((inst, va), (hash, prog.clone(), inst, watched));
                     prog
                 }
             };
