@@ -58,6 +58,9 @@ enum HostGpu {
 pub struct Renderer {
     /// SL_HOST_GPU=1: pixel shading on the host's GPU.
     host_gpu: HostGpu,
+    /// Render targets drawn on the host GPU and kept there (GPU VA ->
+    /// state); see `Resident`.
+    resident: HashMap<u64, Resident>,
     /// Programs already surveyed (GPU VA).
     seen: HashSet<u64>,
     pub draws: u64,
@@ -123,6 +126,95 @@ fn phys_pages(ctx: &mut Ctx, inst: u64, va: u64, size: u64) -> Vec<u64> {
 /// Physical pages a cached item (texture, constant buffer, program) was
 /// read from, each with its write generation at the time.
 type Watched = Vec<(u64, u32)>;
+
+/// A render target whose current pixels may live on the host GPU: drawn
+/// there without uploading or reading back each time. `dirty` is the box
+/// the GPU has newer than guest memory (written back by `flush_one` before
+/// anything else reads or writes the target, and at the end of each
+/// pushbuffer); `watched` notices guest-memory writes that make the GPU
+/// copy stale (it is uploaded again before the next draw).
+struct Resident {
+    rt: RenderTarget,
+    inst: u64,
+    dirty: Option<(u32, u32, u32, u32)>,
+    watched: Watched,
+}
+
+/// Debug outputs that need every draw's pixels in memory.
+fn draw_debugging() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| ["SL_DRAW_DUMP", "SL_DEBUG_PIXEL", "SL_DEBUG_TEX"].iter().any(|v| std::env::var_os(v).is_some()))
+}
+
+/// SL_GPU_RESIDENT=0: read every host-GPU draw back at once (the old way).
+fn resident_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::log::flag("SL_GPU_RESIDENT", true))
+}
+
+/// The byte ranges of a render target the box (x0..x1, y0..y1) touches:
+/// row pieces when pitch-linear, whole GOBs (64 bytes x 8 rows) when
+/// block-linear, merged where adjacent and clipped to `size`.
+fn rt_spans(rt: &RenderTarget, (xlo, xhi, ylo, yhi): (i32, i32, i32, i32), size: usize) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    if xlo < xhi && ylo < yhi {
+        let bpp = rt.bytes_per_pixel();
+        let (xlo, xhi, ylo, yhi) = (xlo as u32, xhi as u32, ylo as u32, yhi as u32);
+        if rt.pitch_linear() {
+            for y in ylo..yhi {
+                spans.push(((y * rt.width + xlo * bpp) as usize, ((xhi - xlo) * bpp) as usize));
+            }
+        } else {
+            let gobs_wide = (rt.width * bpp).div_ceil(64);
+            let bh = rt.block_height();
+            for gx in (xlo * bpp / 64)..=((xhi * bpp - 1) / 64) {
+                for gy in (ylo / 8)..=((yhi - 1) / 8) {
+                    let o = block_linear_offset(gx * 64, gy * 8, gobs_wide, bh) as usize;
+                    match spans.last_mut() {
+                        Some(last) if last.0 + last.1 == o => last.1 += 512,
+                        _ => spans.push((o, 512)),
+                    }
+                }
+            }
+        }
+        spans.retain_mut(|sp| {
+            sp.1 = sp.1.min(size.saturating_sub(sp.0));
+            sp.1 > 0
+        });
+    }
+    spans
+}
+
+/// Write a resident target's dirty box back to guest memory.
+fn flush_one(gl: &mut gl::GlRenderer, res: &mut Resident, ctx: &mut Ctx, gens: &mut PageGens) {
+    let Some(b @ (x0, x1, y0, y1)) = res.dirty.take() else { return };
+    let rt = res.rt;
+    let (w, h) = (rt.pixels_wide(), rt.height);
+    let bgra = matches!(rt.format, 0xcf | 0xd0);
+    let px = gl.read_back(rt.va, w, h, bgra, b);
+    let size = rt.size() as usize;
+    let spans = rt_spans(&rt, (x0 as i32, x1 as i32, y0 as i32, y1 as i32), size);
+    let mut buf = vec![0u8; size];
+    for &(o, n) in &spans {
+        gpu_read(ctx, res.inst, rt.va + o as u64, &mut buf[o..o + n]);
+    }
+    let bw = x1 - x0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let o = rt.offset(x, y) as usize;
+            let i = (((y - y0) * bw + (x - x0)) * 4) as usize;
+            if let (Some(d), Some(s)) = (buf.get_mut(o..o + 4), px.get(i..i + 4)) {
+                d.copy_from_slice(s);
+            }
+        }
+    }
+    for &(o, n) in &spans {
+        gpu_write(ctx, res.inst, rt.va + o as u64, &buf[o..o + n]);
+    }
+    // Memory and the GPU copy agree again (our own writes included).
+    let pages = phys_pages(ctx, res.inst, rt.va, size as u64);
+    res.watched = gens.watch(ctx, pages);
+}
 
 /// Write generations of watched pages. A watched page that is written
 /// stops being watched (`CodePages`) and its generation goes up, so an item
@@ -306,6 +398,32 @@ impl DrawIo<'_, '_> {
             self.tex_cache.insert(handle, t);
         }
         self.tex_cache[&handle].as_deref()
+    }
+
+    /// Where the texture behind `handle_offset` lives (GPU VA, bytes), from
+    /// its header alone.
+    fn texture_span(&mut self, handle_offset: u32) -> Option<(u64, u64)> {
+        let slot = self.regs[BINDLESS_SLOT] & 0x1f;
+        let raw_handle = *self.cbuf_words(slot).get(handle_offset as usize / 4)?;
+        let tic_base = (self.regs[TEX_HEADER] as u64) << 32 | self.regs[TEX_HEADER + 1] as u64;
+        let mut tic = [0u8; 32];
+        gpu_read(self.ctx, self.inst, tic_base + (raw_handle & 0xfffff) as u64 * 32, &mut tic);
+        let w: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(tic[i * 4..i * 4 + 4].try_into().unwrap()));
+        let va = (w[2] as u64 & 0xffff) << 32 | w[1] as u64;
+        let fmt = TexFormat::of(w[0] & 0x7f)?;
+        let (width, height) = ((w[4] & 0xffff) + 1, (w[5] & 0xffff) + 1);
+        let (bw, bhp) = fmt.block;
+        let (blocks_w, blocks_h) = (width.div_ceil(bw), height.div_ceil(bhp));
+        let row_bytes = blocks_w * fmt.bytes;
+        let version = (w[2] >> 21) & 7;
+        // As `load_texture` sizes it.
+        let size = if version == 3 || version == 4 {
+            let bh = 1u64 << ((w[3] >> 3) & 7);
+            row_bytes.div_ceil(64) as u64 * 512 * bh * (blocks_h as u64).div_ceil(8 * bh)
+        } else {
+            ((w[3] & 0xffff) << 5) as u64 * blocks_h as u64
+        };
+        Some((va, size))
     }
 
     fn load_texture(&mut self, handle_offset: u32) -> Option<Arc<Texture>> {
@@ -819,19 +937,7 @@ impl Renderer {
         bbox: (i32, i32, i32, i32),
         surf: &mut [u8],
     ) -> bool {
-        if matches!(self.host_gpu, HostGpu::Untried) {
-            self.host_gpu = if crate::log::flag("SL_HOST_GPU", true) {
-                match gl::GlRenderer::new() {
-                    Ok(r) => HostGpu::On(Box::new(r)),
-                    Err(e) => {
-                        crate::warn!("GPU: no host GPU ({}); drawing in software", e);
-                        HostGpu::Off
-                    }
-                }
-            } else {
-                HostGpu::Off
-            };
-        }
+        self.ensure_host_gpu();
         let HostGpu::On(r) = &mut self.host_gpu else { return false };
         // The triangles the software rasterizer would draw.
         let list: Vec<[([f32; 3], &[f32]); 3]> = tris
@@ -883,6 +989,42 @@ impl Renderer {
 
     /// A draw with the 3D registers `regs` of the channel (instance block
     /// `inst`) and its bound constant buffers.
+    /// Start the host-GPU renderer on first use (if enabled and present).
+    fn ensure_host_gpu(&mut self) {
+        if matches!(self.host_gpu, HostGpu::Untried) {
+            self.host_gpu = if crate::log::flag("SL_HOST_GPU", true) {
+                match gl::GlRenderer::new() {
+                    Ok(r) => HostGpu::On(Box::new(r)),
+                    Err(e) => {
+                        crate::warn!("GPU: no host GPU ({}); drawing in software", e);
+                        HostGpu::Off
+                    }
+                }
+            } else {
+                HostGpu::Off
+            };
+        }
+    }
+
+    /// Write back what the host GPU drew into render targets overlapping
+    /// `range` (GPU VA, bytes), or into all of them (None): before guest
+    /// memory there is read or written by something else, and at the end
+    /// of a pushbuffer.
+    pub fn flush_resident(&mut self, ctx: &mut Ctx, range: Option<(u64, u64)>) {
+        if self.resident.values().all(|r| r.dirty.is_none()) {
+            return;
+        }
+        let HostGpu::On(gl) = &mut self.host_gpu else { return };
+        let mut gens = std::mem::take(&mut self.page_gens);
+        for res in self.resident.values_mut() {
+            let hit = range.is_none_or(|(a, n)| a < res.rt.va + res.rt.size() && res.rt.va < a + n);
+            if hit && res.dirty.is_some() {
+                flush_one(gl, res, ctx, &mut gens);
+            }
+        }
+        self.page_gens = gens;
+    }
+
     pub fn draw(&mut self, ctx: &mut Ctx, inst: u64, regs: &[u32], cbufs: &HashMap<(u32, u32), (u64, u32)>, instance: u32) {
         let started = std::time::Instant::now();
         self.draw_inner(ctx, inst, regs, cbufs, instance);
@@ -1134,6 +1276,18 @@ impl Renderer {
                 env.cb_hashes[slot] = hash;
             }
         }
+        // Textures drawn on the host GPU must be in memory before they are read.
+        if self.resident.values().any(|r| r.dirty.is_some()) && !ps.texture_handles().is_empty() {
+            let spans: Vec<(u64, u64)> = ps.texture_handles().iter().filter_map(|&h| io.texture_span(h)).collect();
+            if let HostGpu::On(gl) = &mut self.host_gpu {
+                for res in self.resident.values_mut() {
+                    let (a0, a1) = (res.rt.va, res.rt.va + res.rt.size());
+                    if res.dirty.is_some() && spans.iter().any(|&(va, n)| va < a1 && a0 < va + n) {
+                        flush_one(gl, res, io.ctx, io.gens);
+                    }
+                }
+            }
+        }
         for &handle in ps.texture_handles() {
             if !env.textures.iter().any(|e| e.0 == handle) {
                 io.texture(handle);
@@ -1224,31 +1378,96 @@ impl Renderer {
             (xlo, xhi, ylo, yhi) = (0, rw, 0, rh);
         }
         let size = rt.size() as usize;
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-        if xlo < xhi && ylo < yhi {
-            let bpp = rt.bytes_per_pixel();
-            let (xlo, xhi, ylo, yhi) = (xlo as u32, xhi as u32, ylo as u32, yhi as u32);
-            if rt.pitch_linear() {
-                for y in ylo..yhi {
-                    spans.push(((y * rt.width + xlo * bpp) as usize, ((xhi - xlo) * bpp) as usize));
-                }
-            } else {
-                let gobs_wide = (rt.width * bpp).div_ceil(64);
-                let bh = rt.block_height();
-                for gx in (xlo * bpp / 64)..=((xhi * bpp - 1) / 64) {
-                    for gy in (ylo / 8)..=((yhi - 1) / 8) {
-                        let o = block_linear_offset(gx * 64, gy * 8, gobs_wide, bh) as usize;
-                        match spans.last_mut() {
-                            Some(last) if last.0 + last.1 == o => last.1 += 512,
-                            _ => spans.push((o, 512)),
+        let spans = rt_spans(&rt, (xlo, xhi, ylo, yhi), size);
+        // On the host GPU, into its own copy of the target: no upload, no
+        // read-back, no memo (that needs the pixels in memory).
+        if resident_enabled() && !draw_debugging() && xlo < xhi && ylo < yhi && rt.bytes_per_pixel() == 4 {
+            self.ensure_host_gpu();
+            if let HostGpu::On(gl) = &mut self.host_gpu {
+                let ps_hash = data_hash(as_bytes(&ps.code));
+                if gl.can_draw(&ps, ps_hash, &env.cbufs) {
+                    let (w, h) = (rt.pixels_wide(), rt.height);
+                    let bgra = matches!(rt.format, 0xcf | 0xd0);
+                    let res = self.resident.entry(rt.va).or_insert_with(|| Resident { rt, inst, dirty: None, watched: Vec::new() });
+                    if res.rt != rt || res.inst != inst {
+                        // Another target at this address now: the old one's
+                        // pixels go to memory first.
+                        flush_one(gl, res, io.ctx, io.gens);
+                        *res = Resident { rt, inst, dirty: None, watched: Vec::new() };
+                    }
+                    if !io.gens.unwritten(io.ctx, &res.watched) {
+                        // New, or written in memory since: upload it whole.
+                        let mut raw = vec![0u8; size];
+                        gpu_read(io.ctx, inst, rt.va, &mut raw);
+                        let mut px = vec![0u8; (w * h * 4) as usize];
+                        for y in 0..h {
+                            for x in 0..w {
+                                let o = rt.offset(x, y) as usize;
+                                let i = ((y * w + x) * 4) as usize;
+                                if let Some(src) = raw.get(o..o + 4) {
+                                    px[i..i + 4].copy_from_slice(src);
+                                }
+                            }
                         }
+                        gl.upload(rt.va, w, h, bgra, &px);
+                        let pages = phys_pages(io.ctx, inst, rt.va, size as u64);
+                        res.watched = io.gens.watch(io.ctx, pages);
+                        res.dirty = None;
+                    }
+                    let list: Vec<[([f32; 3], &[f32]); 3]> = tris
+                        .iter()
+                        .filter_map(|t| {
+                            if t.iter().any(|&v| v >= screen.len() || v >= outs.len()) {
+                                return None;
+                            }
+                            let p = t.map(|v| screen[v]);
+                            let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
+                            if area.abs() < 1e-6 || !area.is_finite() {
+                                return None;
+                            }
+                            Some(t.map(|v| (screen[v], &outs[v][..])))
+                        })
+                        .collect();
+                    let offset = |x: u32, y: u32| rt.offset(x, y) as usize;
+                    let mut nothing: [u8; 0] = [];
+                    let bbox = (xlo.max(0) as u32, xhi.max(0) as u32, ylo.max(0) as u32, yhi.max(0) as u32);
+                    let ok = gl.draw_resident(
+                        rt.va,
+                        gl::GlDraw {
+                            ps: &ps,
+                            ps_hash,
+                            width: w,
+                            height: h,
+                            bgra,
+                            offset: &offset,
+                            surf: &mut nothing,
+                            bbox,
+                            tris: list,
+                            textures: &env.textures,
+                            cbufs: &env.cbufs,
+                            blend: blend_on.then_some(b),
+                        },
+                    );
+                    if ok {
+                        res.dirty = Some(match res.dirty {
+                            Some((a, b2, c, d)) => (a.min(bbox.0), b2.max(bbox.1), c.min(bbox.2), d.max(bbox.3)),
+                            None => bbox,
+                        });
+                        self.pixels += ((xhi - xlo) * (yhi - ylo)) as u64;
+                        drop(io);
+                        self.textures = textures;
+                        self.cbufs_kept = cbufs_kept;
+                        self.page_gens = gens;
+                        return;
                     }
                 }
             }
-            spans.retain_mut(|sp| {
-                sp.1 = sp.1.min(size.saturating_sub(sp.0));
-                sp.1 > 0
-            });
+        }
+        // Drawn on the CPU (or not at all): the GPU copy goes to memory first.
+        if let (Some(res), HostGpu::On(gl)) = (self.resident.get_mut(&rt.va), &mut self.host_gpu) {
+            if res.dirty.is_some() {
+                flush_one(gl, res, io.ctx, io.gens);
+            }
         }
         let t_setup = std::time::Instant::now();
         self.stage_ns[0] += t_setup.duration_since(t_draw).as_nanos() as u64;

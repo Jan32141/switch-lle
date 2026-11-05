@@ -459,6 +459,18 @@ impl GpuBack {
     fn run_actions(&mut self, inst: u64, ctx: &mut Ctx) {
         for a in std::mem::take(&mut self.engines.actions) {
             note_write(&a);
+            // What the host GPU drew must be in memory before other engines
+            // read or write it there.
+            match &a {
+                super::maxwell3d::Action::Fill { va, size, .. } => self.renderer.flush_resident(ctx, Some((*va, *size))),
+                super::maxwell3d::Action::Copy(c) => {
+                    let len = c.len as u64 * c.remap.map_or(1, |m| m.dst_bpp().max(m.src_bpp()) as u64);
+                    self.renderer.flush_resident(ctx, Some((c.src.va, c.src.span(len as u32, c.lines.max(1)))));
+                    self.renderer.flush_resident(ctx, Some((c.dst.va, c.dst.span(len as u32, c.lines.max(1)))));
+                }
+                super::maxwell3d::Action::Compute { .. } => self.renderer.flush_resident(ctx, None),
+                _ => {}
+            }
             match a {
                 // A pattern as long as the fill is data (constant buffer
                 // uploads): write it as is.
@@ -984,6 +996,8 @@ impl GpuBack {
             self.run_pushbuffer(ch, inst, pb, words, ctx);
             get = (get + 1) % entries;
         }
+        // The kick's draws are in memory before anyone sees it complete.
+        self.renderer.flush_resident(ctx, None);
         dma_write(ctx, get_addr, &get.to_le_bytes());
     }
 

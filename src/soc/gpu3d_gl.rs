@@ -34,6 +34,9 @@ pub struct GlRenderer {
     missing: GLuint,
     /// Render target textures and framebuffers by (width, height).
     targets: HashMap<(u32, u32), (GLuint, GLuint)>,
+    /// Render targets kept on the GPU between draws: GPU VA -> (texture,
+    /// framebuffer, width, height).
+    resident: HashMap<u64, (GLuint, GLuint, u32, u32)>,
     /// Storage buffers for constant buffer slots.
     cbuf_buffers: Vec<GLuint>,
     vao: GLuint,
@@ -114,7 +117,7 @@ impl GlRenderer {
             (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
         }
         crate::info!("GPU: drawing on the host GPU ({})", h.description);
-        Ok(GlRenderer { h, programs: HashMap::new(), textures: HashMap::new(), missing, targets: HashMap::new(), cbuf_buffers, vao, vbo, draws: 0, fallbacks: 0, broken: false })
+        Ok(GlRenderer { h, programs: HashMap::new(), textures: HashMap::new(), missing, targets: HashMap::new(), resident: HashMap::new(), cbuf_buffers, vao, vbo, draws: 0, fallbacks: 0, broken: false })
     }
 
     fn program(&mut self, ps: &Program, ps_hash: u64, cbufs: &[Arc<Vec<u32>>]) -> Option<&GlProgram> {
@@ -216,8 +219,73 @@ impl GlRenderer {
         })
     }
 
+    /// Whether the pixel shader can be drawn here (compiled once).
+    pub fn can_draw(&mut self, ps: &Program, ps_hash: u64, cbufs: &[Arc<Vec<u32>>]) -> bool {
+        !self.broken && self.program(ps, ps_hash, cbufs).is_some()
+    }
+
+    /// The GPU-side copy of the render target at `va` (made on first use).
+    fn resident_target(&mut self, va: u64, w: u32, h: u32) -> (GLuint, GLuint) {
+        if let Some(&(tex, fbo, rw, rh)) = self.resident.get(&va) {
+            if (rw, rh) == (w, h) {
+                return (tex, fbo);
+            }
+            let gl = &self.h.gl;
+            unsafe {
+                (gl.delete_textures)(1, &tex);
+            }
+        }
+        let gl = &self.h.gl;
+        let (mut tex, mut fbo) = (0, 0);
+        unsafe {
+            (gl.gen_textures)(1, &mut tex);
+            (gl.bind_texture)(GL_TEXTURE_2D, tex);
+            (gl.tex_image_2d)(GL_TEXTURE_2D, 0, GL_RGBA8 as i32, w as i32, h as i32, 0, GL_RGBA, GL_UNSIGNED_BYTE, std::ptr::null());
+            (gl.gen_framebuffers)(1, &mut fbo);
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
+            (gl.framebuffer_texture_2d)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        }
+        self.resident.insert(va, (tex, fbo, w, h));
+        (tex, fbo)
+    }
+
+    /// Replace the GPU copy of the render target at `va` with `pixels`
+    /// (linear, w x h, 4 bytes each).
+    pub fn upload(&mut self, va: u64, w: u32, h: u32, bgra: bool, pixels: &[u8]) {
+        let (tex, _) = self.resident_target(va, w, h);
+        let gl = &self.h.gl;
+        unsafe {
+            (gl.bind_texture)(GL_TEXTURE_2D, tex);
+            (gl.tex_sub_image_2d)(GL_TEXTURE_2D, 0, 0, 0, w as i32, h as i32, if bgra { GL_BGRA } else { GL_RGBA }, GL_UNSIGNED_BYTE, pixels.as_ptr() as *const c_void);
+        }
+    }
+
+    /// Read a box (x0..x1, y0..y1) of the GPU copy of the render target at
+    /// `va` back, linear, 4 bytes a pixel.
+    pub fn read_back(&mut self, va: u64, w: u32, h: u32, bgra: bool, b: (u32, u32, u32, u32)) -> Vec<u8> {
+        let (_, fbo) = self.resident_target(va, w, h);
+        let (x0, x1, y0, y1) = b;
+        let mut px = vec![0u8; ((x1 - x0) * (y1 - y0) * 4) as usize];
+        let gl = &self.h.gl;
+        unsafe {
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
+            (gl.read_pixels)(x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32, if bgra { GL_BGRA } else { GL_RGBA }, GL_UNSIGNED_BYTE, px.as_mut_ptr() as *mut c_void);
+        }
+        px
+    }
+
+    /// Draw into the GPU copy of the render target at `va`: no upload, no
+    /// read-back (the caller keeps track of what is newer).
+    pub fn draw_resident(&mut self, va: u64, d: GlDraw) -> bool {
+        self.draw_with(d, Some(va))
+    }
+
     /// Draw on the GPU. False: not possible here (use the software path).
     pub fn draw(&mut self, d: GlDraw) -> bool {
+        self.draw_with(d, None)
+    }
+
+    fn draw_with(&mut self, d: GlDraw, resident: Option<u64>) -> bool {
         if self.broken {
             return false;
         }
@@ -253,9 +321,10 @@ impl GlRenderer {
                 }
             }
         }
-        // The covered box, as linear pixels.
-        let mut pixels = vec![0u8; (bw * bh * 4) as usize];
-        for y in 0..bh {
+        // The covered box, as linear pixels (not needed when the target
+        // lives on the GPU).
+        let mut pixels = vec![0u8; if resident.is_some() { 0 } else { (bw * bh * 4) as usize }];
+        for y in 0..if resident.is_some() { 0 } else { bh } {
             for x in 0..bw {
                 let o = (d.offset)(x0 + x, y0 + y);
                 if let Some(s) = d.surf.get(o..o + 4) {
@@ -271,12 +340,17 @@ impl GlRenderer {
                 None => self.missing,
             })
             .collect();
-        let (target, fbo) = self.target(d.width, d.height);
+        let (target, fbo) = match resident {
+            Some(va) => self.resident_target(va, d.width, d.height),
+            None => self.target(d.width, d.height),
+        };
         let gl = &self.h.gl;
         unsafe {
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
             (gl.bind_texture)(GL_TEXTURE_2D, target);
-            (gl.tex_sub_image_2d)(GL_TEXTURE_2D, 0, x0 as i32, y0 as i32, bw as i32, bh as i32, fmt, GL_UNSIGNED_BYTE, pixels.as_ptr() as *const c_void);
+            if resident.is_none() {
+                (gl.tex_sub_image_2d)(GL_TEXTURE_2D, 0, x0 as i32, y0 as i32, bw as i32, bh as i32, fmt, GL_UNSIGNED_BYTE, pixels.as_ptr() as *const c_void);
+            }
             (gl.viewport)(0, 0, d.width as i32, d.height as i32);
             (gl.enable)(GL_SCISSOR_TEST);
             (gl.scissor)(x0 as i32, y0 as i32, bw as i32, bh as i32);
@@ -312,7 +386,9 @@ impl GlRenderer {
                 (gl.enable_vertex_attrib_array)(j as u32 + 1);
             }
             (gl.draw_arrays)(GL_TRIANGLES, 0, (d.tris.len() * 3) as i32);
-            (gl.read_pixels)(x0 as i32, y0 as i32, bw as i32, bh as i32, fmt, GL_UNSIGNED_BYTE, pixels.as_mut_ptr() as *mut c_void);
+            if resident.is_none() {
+                (gl.read_pixels)(x0 as i32, y0 as i32, bw as i32, bh as i32, fmt, GL_UNSIGNED_BYTE, pixels.as_mut_ptr() as *mut c_void);
+            }
             (gl.disable)(GL_SCISSOR_TEST);
             let err = (gl.get_error)();
             if err != 0 {
@@ -321,7 +397,7 @@ impl GlRenderer {
                 return false;
             }
         }
-        for y in 0..bh {
+        for y in 0..if resident.is_some() { 0 } else { bh } {
             for x in 0..bw {
                 let o = (d.offset)(x0 + x, y0 + y);
                 if let Some(s) = d.surf.get_mut(o..o + 4) {
