@@ -412,6 +412,33 @@ impl Translator<'_> {
         }
     }
 
+    /// The core field behind a system register that is read and written
+    /// without side effects, if this block's EL may access it.
+    fn plain_sysreg(&self, key: u32, read: bool) -> Option<i32> {
+        use crate::cpu::a64::sysregs::*;
+        let f = |base: usize, k: usize| Some((base + 8 * k) as i32);
+        let el = self.el;
+        // SP_EL0 from EL1+ only while SP_ELx is selected (else UNDEFINED).
+        let spx = self.sp_off != OFF_SP;
+        match key {
+            SPSR_EL1 if el >= 1 => f(std::mem::offset_of!(Core, spsr), 1),
+            ELR_EL1 if el >= 1 => f(std::mem::offset_of!(Core, elr), 1),
+            ESR_EL1 if el >= 1 => f(std::mem::offset_of!(Core, esr), 1),
+            FAR_EL1 if el >= 1 => f(std::mem::offset_of!(Core, far), 1),
+            TPIDR_EL1 if el >= 1 => f(std::mem::offset_of!(Core, tpidr), 1),
+            SP_EL0 if el >= 1 && spx => f(std::mem::offset_of!(Core, sp_el), 0),
+            TPIDRRO_EL0 if el >= 1 || read => Some(std::mem::offset_of!(Core, tpidrro_el0) as i32),
+            SPSR_EL2 if el >= 2 => f(std::mem::offset_of!(Core, spsr), 2),
+            ELR_EL2 if el >= 2 => f(std::mem::offset_of!(Core, elr), 2),
+            SP_EL1 if el >= 2 => f(std::mem::offset_of!(Core, sp_el), 1),
+            SPSR_EL3 if el >= 3 => f(std::mem::offset_of!(Core, spsr), 3),
+            ELR_EL3 if el >= 3 => f(std::mem::offset_of!(Core, elr), 3),
+            SP_EL2 if el >= 3 => f(std::mem::offset_of!(Core, sp_el), 2),
+            ESR_EL3 if el >= 3 => f(std::mem::offset_of!(Core, esr), 3),
+            _ => None,
+        }
+    }
+
     fn host_of(&self, g: u32) -> Option<u8> {
         self.cached.iter().find(|c| c.0 == g).map(|c| c.1)
     }
@@ -1330,6 +1357,10 @@ impl Translator<'_> {
                 return Some(self.store_exclusive(i, pc, idx));
             }
         }
+        // PRFM (immediate, register, literal): no effect, never faults.
+        if i & 0xffc0_0000 == 0xf980_0000 || i & 0xffe0_0c00 == 0xf8a0_0800 || i & 0xff00_0000 == 0xd800_0000 {
+            return Some(Flow::Continue);
+        }
         if i & 0x0a00_0000 == 0x0800_0000 {
             return self.ldst(i, pc, idx);
         }
@@ -1354,6 +1385,44 @@ impl Translator<'_> {
         // the interpreter raises the exception).
         if i & 0xffff_ffe0 == 0xd50b_7420 {
             return Some(self.dc_zva(i, pc, idx));
+        }
+        // MRS / MSR of system registers that are plain core fields (the
+        // exception-level check is a compile-time one: blocks are compiled
+        // per EL). Writes to them need not end the block.
+        if i & 0xffd0_0000 == 0xd510_0000 {
+            let (read, key, rt) = (bit(i, 21), bits(i, 20, 5), bits(i, 4, 0));
+            if key == crate::cpu::a64::sysregs::NZCV {
+                if read {
+                    let e = &mut self.e;
+                    e.alu_rr(Alu::Xor, RAX, RAX);
+                    for (k, off) in [OFF_N, OFF_Z, OFF_C, OFF_V].into_iter().enumerate() {
+                        e.load_sized(RCX, RBX, off, 1, 0);
+                        e.shift_ri64(Shift::Shl, RCX, 31 - k as u8);
+                        e.alu_rr64(Alu::Or, RAX, RCX);
+                    }
+                    self.st(rt, RAX, false, true);
+                } else {
+                    self.ld(RAX, rt, false);
+                    let e = &mut self.e;
+                    for (k, off) in [OFF_N, OFF_Z, OFF_C, OFF_V].into_iter().enumerate() {
+                        e.mov_rr64(RCX, RAX);
+                        e.shift_ri64(Shift::Shr, RCX, 31 - k as u8);
+                        e.alu_ri(Alu::And, RCX, 1);
+                        e.store8(RBX, off, RCX);
+                    }
+                }
+                return Some(Flow::Continue);
+            }
+            if let Some(off) = self.plain_sysreg(key, read) {
+                if read {
+                    self.e.load64(RAX, RBX, off);
+                    self.st(rt, RAX, false, true);
+                } else {
+                    self.ld(RAX, rt, false);
+                    self.e.store64(RBX, off, RAX);
+                }
+                return Some(Flow::Continue);
+            }
         }
         // MRS TPIDR_EL0 / TPIDRRO_EL0, MSR TPIDR_EL0
         if i & 0xffff_ffe0 == 0xd53b_d040 || i & 0xffff_ffe0 == 0xd53b_d060 {
@@ -1697,6 +1766,38 @@ impl Translator<'_> {
             let v = if sf { (pc & !0xfff).wrapping_add(imm << 12) } else { pc.wrapping_add(imm) };
             self.e.mov_ri64(RAX, v);
             self.st(bits(i, 4, 0), RAX, false, true);
+            return Some(Flow::Continue);
+        }
+        // BFM (BFI / BFXIL): Rd = (Rd & !m) | (ROR(Rn, immr) & m) with
+        // m = wmask & tmask, as the interpreter computes it.
+        if i & 0x7f80_0000 == 0x3300_0000 {
+            let n = bit(i, 22);
+            let (immr, imms) = (bits(i, 21, 16), bits(i, 15, 10));
+            let ds = if sf { 64 } else { 32 };
+            if n != sf || (!sf && (immr >= 32 || imms >= 32)) {
+                return None;
+            }
+            let (wmask, tmask) = crate::cpu::a64::decode_bit_masks(n as u32, imms, immr, false, ds)?;
+            let m = wmask & tmask & ones(ds);
+            let (rn, rd) = (bits(i, 9, 5), bits(i, 4, 0));
+            self.ld(RAX, rn, false);
+            if !sf {
+                self.e.mov_rr(RAX, RAX);
+            }
+            if immr != 0 {
+                if sf {
+                    self.e.shift_ri64(Shift::Ror, RAX, immr as u8);
+                } else {
+                    self.e.shift_ri(Shift::Ror, RAX, immr as u8);
+                }
+            }
+            self.e.mov_ri64(RCX, m);
+            self.e.alu_rr64(Alu::And, RAX, RCX);
+            self.ld(RDX, rd, false);
+            self.e.mov_ri64(RCX, !m & ones(ds));
+            self.e.alu_rr64(Alu::And, RDX, RCX);
+            self.e.alu_rr64(Alu::Or, RAX, RDX);
+            self.st(rd, RAX, false, sf);
             return Some(Flow::Continue);
         }
         // SBFM / UBFM
