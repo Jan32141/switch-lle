@@ -278,6 +278,7 @@ pub struct Program {
     kinds: Vec<Op>,
     /// Each word's guard predicate (index | negate << 3), or ALWAYS.
     guards: Vec<u8>,
+    tex_handles: std::sync::OnceLock<Vec<u32>>,
     /// Native code for it, compiled on first use (None: not compilable).
     #[cfg(all(target_arch = "x86_64", unix))]
     jit: std::sync::OnceLock<Option<jit::Code>>,
@@ -339,6 +340,7 @@ impl Program {
             ops,
             kinds,
             guards,
+            tex_handles: std::sync::OnceLock::new(),
             #[cfg(all(target_arch = "x86_64", unix))]
             jit: std::sync::OnceLock::new(),
         }
@@ -346,6 +348,23 @@ impl Program {
 
     pub fn is_empty(&self) -> bool {
         self.code.is_empty()
+    }
+
+    /// The texture handles (constant-buffer offsets) its TEX / TEXS
+    /// instructions sample, in order of first use (found once).
+    pub fn texture_handles(&self) -> &[u32] {
+        self.tex_handles.get_or_init(|| {
+            let mut v: Vec<u32> = Vec::new();
+            for (i, name) in self.insns() {
+                if matches!(name, Some("TEXS") | Some("TEX")) {
+                    let h = ((i >> 36) & 0x1fff) as u32 * 4;
+                    if !v.contains(&h) {
+                        v.push(h);
+                    }
+                }
+            }
+            v
+        })
     }
 
     /// Instructions with their opcode names.

@@ -266,13 +266,14 @@ impl DrawIo<'_, '_> {
                     // than what is behind them, and unmapped pages could not
                     // be watched (the buffer would be read again each draw).
                     let size = size.min(0x10000);
-                    let mapped = super::gpu::gpu_mapped_len(self.ctx, self.inst, va, size as usize);
                     let k = (self.inst, va, size);
                     let cached = self.cb_store.get(&k).map(|(w, h, watched)| (w.clone(), *h, watched.clone()));
                     match cached {
                         Some((w, h, watched)) if self.gens.unwritten(self.ctx, &watched) => (w, h),
                         _ => {
-                            // The unmapped tail reads as zeros.
+                            // The unmapped tail reads as zeros (and its
+                            // pages are not watched).
+                            let mapped = super::gpu::gpu_mapped_len(self.ctx, self.inst, va, size as usize);
                             let mut raw = vec![0u8; size as usize];
                             gpu_read(self.ctx, self.inst, va, &mut raw[..mapped]);
                             let hash = data_hash(&raw);
@@ -1133,13 +1134,10 @@ impl Renderer {
                 env.cb_hashes[slot] = hash;
             }
         }
-        for (i, name) in ps.insns() {
-            if matches!(name, Some("TEXS") | Some("TEX")) {
-                let handle = ((i >> 36) & 0x1fff) as u32 * 4;
-                if !env.textures.iter().any(|e| e.0 == handle) {
-                    io.texture(handle);
-                    env.textures.push((handle, io.tex_cache.remove(&handle).flatten()));
-                }
+        for &handle in ps.texture_handles() {
+            if !env.textures.iter().any(|e| e.0 == handle) {
+                io.texture(handle);
+                env.textures.push((handle, io.tex_cache.remove(&handle).flatten()));
             }
         }
 
