@@ -362,6 +362,11 @@ struct Translator<'a> {
     el: u8,
     /// Guest registers (0..=30) kept in host registers: (guest, host).
     cached: Vec<(u32, u8)>,
+    /// The x86 flags hold NZCV of this kind for the next instruction (set
+    /// by a flag-setting instruction whose last flag-changing x86
+    /// instruction produced them), and for the current one.
+    flags_next: Option<FlagOp>,
+    flags_now: Option<FlagOp>,
     /// Cached guest registers written so far in the block (bit g): only
     /// these need writing back; the others still match the core.
     dirty: u32,
@@ -536,6 +541,7 @@ impl Translator<'_> {
         e.store8(RBX, OFF_Z, R9);
         e.store8(RBX, OFF_C, R10);
         e.store8(RBX, OFF_V, R11);
+        self.flags_next = Some(if sub { FlagOp::Sub } else { FlagOp::Add });
     }
 
     /// NZCV for a logical result in `r`: N, Z from it, C = V = 0.
@@ -550,13 +556,22 @@ impl Translator<'_> {
         e.setcc(cc::E, R9);
         e.store8(RBX, OFF_N, R8);
         e.store8(RBX, OFF_Z, R9);
-        e.alu_rr(Alu::Xor, R10, R10);
+        // mov, not xor: the x86 flags stay as the test left them (see
+        // `flags_next`).
+        e.mov_ri(R10, 0);
         e.store8(RBX, OFF_C, R10);
         e.store8(RBX, OFF_V, R10);
+        self.flags_next = Some(FlagOp::Logic);
     }
 
     /// eax = ConditionHolds(cond) (0/1); clobbers rcx.
     fn cond(&mut self, cond: u32) {
+        // Right after a flag-setting instruction: read the x86 flags.
+        if let Some(c) = self.flags_now.and_then(|op| fused_cc(op, cond)) {
+            self.e.mov_ri(RAX, 0); // mov: keeps the flags
+            self.e.setcc(c, RAX);
+            return;
+        }
         let e = &mut self.e;
         match cond >> 1 {
             0 => e.load8(RAX, RBX, OFF_Z),
@@ -618,6 +633,7 @@ impl Translator<'_> {
     }
 
     fn insn(&mut self, i: u32, pc: u64, idx: u32) -> Flow {
+        self.flags_now = self.flags_next.take();
         match self.native(i, pc, idx) {
             Some(f) => f,
             None => {
@@ -1669,6 +1685,8 @@ impl Translator<'_> {
             }
             self.e.alu_rr_w(if sub { Alu::Sub } else { Alu::Add }, RAX, RCX, sf);
             self.arith_flags(sub);
+            // Two paths meet here: the x86 flags are only one path's.
+            self.flags_next = None;
             self.e.bind(done);
             return Some(Flow::Continue);
         }
@@ -1892,6 +1910,9 @@ impl Translator<'_> {
             let op = bit(i, 30);
             let o2 = bit(i, 10);
             let (rm, cond, rn, rd) = (bits(i, 20, 16), bits(i, 15, 12), bits(i, 9, 5), bits(i, 4, 0));
+            // The condition first: the operand arithmetic below changes
+            // the x86 flags (and eax/ecx are not used by it).
+            self.cond(cond);
             self.ld(RSI, rn, false);
             self.ld(RDI, rm, false);
             match (op, o2) {
@@ -1900,7 +1921,6 @@ impl Translator<'_> {
                 (true, true) => self.e.neg(RDI, true),
                 _ => {}
             }
-            self.cond(cond);
             self.e.test_rr(RAX, RAX);
             self.e.cmov64(cc::E, RSI, RDI);
             self.st(rd, RSI, false, sf);
@@ -2013,7 +2033,7 @@ impl Translator<'_> {
 /// current EL/SPSel.
 pub fn compile(core: &Core, bus: &mut Bus, pc: u64, pa: u64, cells: &mut LinkCells) -> Compiled {
     let sp_index = if core.spsel { core.el as i32 } else { 0 };
-    let mut t = Translator { e: Emitter::new(), cells, start: pc, exits: Vec::new(), sp_off: OFF_SP + 8 * sp_index, el: core.el, cached: Vec::new(), dirty: 0 };
+    let mut t = Translator { e: Emitter::new(), cells, start: pc, exits: Vec::new(), sp_off: OFF_SP + 8 * sp_index, el: core.el, cached: Vec::new(), dirty: 0, flags_next: None, flags_now: None };
     t.prologue();
     let page_left = ((0x1000 - (pc & 0xfff)) / 4) as usize;
     let max = MAX_BLOCK.min(page_left);
@@ -2091,10 +2111,49 @@ fn cache_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("SL_JIT_REGCACHE").is_ok_and(|v| v == "1"))
 }
 
+/// How the x86 flags relate to NZCV after a flag-setting instruction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FlagOp {
+    /// SUBS / CMP / SBCS: C = !CF.
+    Sub,
+    /// ADDS / CMN / ADCS: C = CF.
+    Add,
+    /// ANDS / TST / BICS (test): C = V = 0 = CF = OF.
+    Logic,
+}
+
+/// The x86 condition that is true exactly when ARM condition `cond` holds,
+/// given flags of `op` (None when no single x86 condition matches).
+fn fused_cc(op: FlagOp, cond: u32) -> Option<u8> {
+    let sub_like = op != FlagOp::Add;
+    Some(match cond {
+        0 => cc::E,
+        1 => cc::NE,
+        2 if op == FlagOp::Sub => cc::AE, // HS: C = 1 = no borrow
+        3 if op == FlagOp::Sub => cc::B,
+        2 if op == FlagOp::Add => cc::B, // HS: carry
+        3 if op == FlagOp::Add => cc::AE,
+        4 => cc::S,
+        5 => cc::NS,
+        6 => cc::O,
+        7 => cc::NO,
+        8 if op == FlagOp::Sub => cc::A, // HI: C = 1 and Z = 0
+        9 if op == FlagOp::Sub => cc::BE,
+        10 => cc::GE,
+        11 => cc::L,
+        12 => cc::G,
+        13 => cc::LE,
+        _ => {
+            let _ = sub_like;
+            return None;
+        }
+    })
+}
+
 /// Offset of a block's chain entry: just past the prologue.
 pub fn chain_offset() -> usize {
     let mut cells = LinkCells::new(0);
-    let mut t = Translator { e: Emitter::new(), cells: &mut cells, start: 0, exits: Vec::new(), sp_off: 0, el: 0, cached: Vec::new(), dirty: 0 };
+    let mut t = Translator { e: Emitter::new(), cells: &mut cells, start: 0, exits: Vec::new(), sp_off: 0, el: 0, cached: Vec::new(), dirty: 0, flags_next: None, flags_now: None };
     t.prologue();
     t.e.code.len()
 }

@@ -545,6 +545,52 @@ fn a64_new_native_instructions_match_interpreter() {
     }
 }
 
+/// A flag-setting instruction directly followed by one that reads the
+/// flags (the JIT then reads the x86 flags), every kind and condition.
+fn random_flag_pair(rng: &mut Rng, out: &mut Vec<u32>) {
+    let r = |rng: &mut Rng| rng.below(31);
+    let sf = rng.below(2) << 31;
+    // Equal operands now and then, so EQ / HS / LS etc. hold too.
+    let (rn, rm) = { let a = r(rng); (a, if rng.below(3) == 0 { a } else { r(rng) }) };
+    let d = r(rng);
+    let setter = match rng.below(6) {
+        0 => sf | 0x6b00_0000 | rm << 16 | rn << 5 | d,             // SUBS (register)
+        1 => sf | 0x2b00_0000 | rm << 16 | rn << 5 | d,             // ADDS (register)
+        2 => sf | 0x7100_0000 | rng.below(4096) << 10 | rn << 5 | 31, // CMP (immediate)
+        3 => sf | 0x3a00_0000 | rm << 16 | rn << 5 | d,             // ADCS
+        4 => sf | 0x7a00_0000 | rm << 16 | rn << 5 | d,             // SBCS
+        _ => sf | 0x6a00_0000 | rm << 16 | rn << 5 | d,             // ANDS (register)
+    };
+    out.push(setter);
+    let cond = rng.below(16);
+    match rng.below(4) {
+        // B.cond over the next instruction
+        0 => {
+            out.push(0x5400_0040 | cond);
+            out.push(0x9100_0400 | r(rng) << 5 | r(rng)); // add xd, xn, #1 (skipped or not)
+        }
+        // CSEL / CSINC / CSINV / CSNEG
+        1 => out.push(rng.below(2) << 31 | rng.below(2) << 30 | 0x1a80_0000 | r(rng) << 16 | cond << 12 | rng.below(2) << 10 | r(rng) << 5 | r(rng)),
+        // CCMP / CCMN (register)
+        2 => out.push(rng.below(2) << 31 | rng.below(2) << 30 | 0x3a40_0000 | r(rng) << 16 | cond << 12 | r(rng) << 5 | rng.below(16)),
+        // CSET (CSINC xd, xzr, xzr, invert(cond))
+        _ => out.push(sf | 0x1a9f_07e0 | (cond ^ 1) << 12 | r(rng)),
+    }
+}
+
+#[test]
+fn a64_flag_setter_then_reader_match_interpreter() {
+    for seed in 1..4000u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d).wrapping_add(23));
+        let mut code = Vec::new();
+        for _ in 0..1 + rng.below(8) {
+            random_flag_pair(&mut rng, &mut code);
+        }
+        code.push(A64_HLT);
+        a64_compare(&code, seed, false);
+    }
+}
+
 #[test]
 fn a64_byte_and_halfword_exclusives_compiled() {
     // ldaxrh w5, [x1]; add w5, w5, #1; stlxrh w7, w5, [x1];
