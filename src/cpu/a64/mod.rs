@@ -14,6 +14,7 @@ mod exec_branch;
 mod exec_dp;
 mod exec_ldst;
 mod exec_simd;
+pub use exec_simd::movi_value;
 mod exec_system;
 pub mod mmu;
 pub mod sysregs;

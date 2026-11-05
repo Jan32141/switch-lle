@@ -78,6 +78,25 @@ fn clmul64(a: u64, b: u64) -> u128 {
 }
 
 /// Expand the AdvSIMD modified immediate (AdvSIMDExpandImm).
+/// The register value a vector MOVI / MVNI / FMOV (vector, immediate) of
+/// single or double precision writes, or None for the forms that read the
+/// register (ORR / BIC) and the half-precision FMOV (for the JIT, which
+/// stores the constant).
+pub fn movi_value(i: u32) -> Option<u128> {
+    if i & 0x9ff8_0400 != 0x0f00_0400 {
+        return None;
+    }
+    let (q, op, cmode, o2) = (bit(i, 30), bit(i, 29), bits(i, 15, 12), bit(i, 11));
+    if o2 || (cmode == 0xf && op && !q) || ((cmode & 1 == 1) && cmode < 0b1100) {
+        return None;
+    }
+    let imm8 = ((bits(i, 18, 16) << 5) | bits(i, 9, 5)) as u64;
+    let imm = expand_imm(op, cmode, imm8)?;
+    let v = (imm as u128) | if q { (imm as u128) << 64 } else { 0 };
+    let v = if op && cmode < 0b1110 { !v } else { v };
+    Some(if q { v } else { v & u64::MAX as u128 })
+}
+
 fn expand_imm(op: bool, cmode: u32, imm8: u64) -> Option<u64> {
     let rep32 = |v: u64| v | (v << 32);
     let rep16 = |v: u64| v | (v << 16) | (v << 32) | (v << 48);
@@ -2317,6 +2336,27 @@ mod tests {
         assert_eq!(c.vreg[0], 0);
         c.exec_simd_fp(0x7e24eca0).unwrap();
         assert_eq!(c.vreg[0], 0xffff_ffff);
+    }
+
+    #[test]
+    fn movi_value_matches_the_interpreter() {
+        let mut checked = 0;
+        for q in 0..2u32 {
+            for op in 0..2u32 {
+                for cmode in 0..16u32 {
+                    for imm8 in 0..256u32 {
+                        let i = 0x0f00_0400 | q << 30 | op << 29 | (imm8 >> 5) << 16 | cmode << 12 | (imm8 & 31) << 5 | 7;
+                        let Some(v) = movi_value(i) else { continue };
+                        let mut c = Core::new(0);
+                        c.vreg[7] = 0x1234_5678_9abc_def0_0fed_cba9_8765_4321;
+                        c.exec_simd_fp(i).unwrap();
+                        assert_eq!(c.vreg[7], v, "{:#010x}", i);
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 5000, "{}", checked);
     }
 
     #[test]

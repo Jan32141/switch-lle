@@ -485,6 +485,11 @@ impl Emitter {
         self.sse_rm(0xf3, 0x7f, xmm, base, disp);
     }
 
+    /// movd xmm, [base + disp] (the other 96 bits zeroed)
+    pub fn movd_load(&mut self, xmm: u8, base: u8, disp: i32) {
+        self.sse_rm(0x66, 0x6e, xmm, base, disp);
+    }
+
     /// movq xmm, [base + disp] (upper half zeroed)
     pub fn movq_load(&mut self, xmm: u8, base: u8, disp: i32) {
         self.sse_rm(0xf3, 0x7e, xmm, base, disp);

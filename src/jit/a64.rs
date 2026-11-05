@@ -1093,6 +1093,44 @@ impl Translator<'_> {
             Umov,
             Rev32,
         }
+        // MOVI / MVNI / FMOV (vector, immediate): a constant.
+        if let Some(val) = crate::cpu::a64::movi_value(i) {
+            let slow = self.fp_guard();
+            let e = &mut self.e;
+            e.mov_ri64(RAX, val as u64);
+            e.store64(RBX, v(rd), RAX);
+            e.mov_ri64(RAX, (val >> 64) as u64);
+            e.store64(RBX, v(rd) + 8, RAX);
+            let done = self.e.jmp_fwd();
+            self.e.bind(slow);
+            self.interp(i, pc, idx, false);
+            self.e.bind(done);
+            return Some(Flow::Continue);
+        }
+        // Scalar FMUL / FDIV / FADD / FSUB and FMOV (register), single and
+        // double: the interpreter computes these with the host's own
+        // operations, so SSE gives identical results. A scalar write
+        // zeroes the rest of the register (the zero-extending loads do).
+        let ftype = bits(i, 23, 22);
+        let fp2 = i & 0xff20_cc00 == 0x1e20_0800 && ftype <= 1; // opcode 0..3
+        let fmov = i & 0xff3f_fc00 == 0x1e20_4000 && ftype <= 1;
+        if fp2 || fmov {
+            let slow = self.fp_guard();
+            let e = &mut self.e;
+            let load = |e: &mut Emitter, x: u8, r: u32| if ftype == 0 { e.movd_load(x, RBX, v(r)) } else { e.movq_load(x, RBX, v(r)) };
+            load(e, XMM0, rn);
+            if fp2 {
+                load(e, XMM1, rm);
+                let op = [0x59, 0x5e, 0x58, 0x5c][bits(i, 13, 12) as usize]; // mul, div, add, sub
+                e.sse_rr(if ftype == 0 { 0xf3 } else { 0xf2 }, op, XMM0, XMM1);
+            }
+            e.movdqu_store(RBX, v(rd), XMM0);
+            let done = self.e.jmp_fwd();
+            self.e.bind(slow);
+            self.interp(i, pc, idx, false);
+            self.e.bind(done);
+            return Some(Flow::Continue);
+        }
         let op = if i & 0x9f20_fc00 == 0x0e20_1c00 && !(bit(i, 29) && bits(i, 23, 22) != 0) {
             Op::Logic(bit(i, 29), bits(i, 23, 22))
         } else if i & 0x9f20_fc00 == 0x0e20_8400 && (q || bits(i, 23, 22) != 3) {
