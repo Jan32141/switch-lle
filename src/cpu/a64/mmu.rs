@@ -21,6 +21,12 @@ const P_X1: u8 = 1 << 5;
 
 const TLB_SIZE: usize = 2048;
 
+/// SL_TLB_CHECK=1: check every TLB hit against a new table walk.
+fn tlb_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::log::flag("SL_TLB_CHECK", false))
+}
+
 #[derive(Clone, Copy)]
 struct Entry {
     /// VA page number | regime << 54 | valid << 63
@@ -29,6 +35,10 @@ struct Entry {
     perms: u8,
     /// ASID the entry belongs to (user half of EL1&0), or GLOBAL.
     asid: u16,
+    /// Physical addresses of the descriptors the walk read (0 = unused).
+    descs: [u64; 4],
+    /// That TTBR's table address.
+    root: u64,
 }
 
 /// ASID tag of entries that are the same in every address space.
@@ -40,7 +50,16 @@ pub struct Tlb {
     pub gen: u64,
     pub hits: u64,
     pub misses: u64,
+    /// Position in the translation-table write log (`PtPages`).
+    pub pt_cursor: u64,
+    /// Valid entries per ASID (GLOBAL included).
+    counts: Vec<u32>,
+    /// The TTBR table every valid entry of an ASID was walked from
+    /// (MIXED: not all the same).
+    roots: Vec<u64>,
 }
+
+const MIXED: u64 = u64::MAX;
 
 impl Default for Tlb {
     fn default() -> Self {
@@ -50,7 +69,7 @@ impl Default for Tlb {
 
 impl Tlb {
     pub fn new() -> Tlb {
-        Tlb { entries: vec![Entry { tag: 0, pa_page: 0, perms: 0, asid: GLOBAL }; TLB_SIZE], gen: 0, hits: 0, misses: 0 }
+        Tlb { entries: vec![Entry { tag: 0, pa_page: 0, perms: 0, asid: GLOBAL, descs: [0; 4], root: 0 }; TLB_SIZE], gen: 0, hits: 0, misses: 0, pt_cursor: 0, counts: vec![0; 1 << 16], roots: vec![0; 1 << 16] }
     }
 
     pub fn flush(&mut self) {
@@ -58,29 +77,87 @@ impl Tlb {
         for e in self.entries.iter_mut() {
             e.tag = 0;
         }
+        self.counts.fill(0);
+    }
+
+    /// Drop entry `idx`.
+    #[inline]
+    fn kill(&mut self, idx: usize) {
+        let e = &mut self.entries[idx];
+        if e.tag != 0 {
+            e.tag = 0;
+            self.counts[e.asid as usize] -= 1;
+        }
+    }
+
+    #[inline]
+    fn fill(&mut self, idx: usize, e: Entry) {
+        self.kill(idx);
+        let a = e.asid as usize;
+        if self.counts[a] == 0 {
+            self.roots[a] = e.root;
+        } else if self.roots[a] != e.root {
+            self.roots[a] = MIXED;
+        }
+        self.counts[a] += 1;
+        self.entries[idx] = e;
     }
 
     pub fn flush_va(&mut self, va: u64) {
         self.gen += 1;
         let page = (va >> 12) & ((1 << 52) - 1);
-        let idx = (page as usize) & (TLB_SIZE - 1);
-        self.entries[idx].tag = 0;
+        self.kill((page as usize) & (TLB_SIZE - 1));
     }
 
     /// Drop the entry of VA page `page` (VA[55:12]), any ASID. The
     /// generation is not bumped: the JIT drops that page itself.
     pub fn invalidate_page(&mut self, page: u64) {
-        let idx = (page as usize) & (TLB_SIZE - 1);
-        self.entries[idx].tag = 0;
+        self.kill((page as usize) & (TLB_SIZE - 1));
     }
 
-    /// Drop the entries of one ASID. The generation is not bumped: the
-    /// JIT drops what it cached for that ASID itself.
-    pub fn invalidate_asid(&mut self, asid: u16) {
-        for e in self.entries.iter_mut() {
-            if e.asid == asid {
-                e.tag = 0;
+    /// Drop the entries of one ASID, except those walked from table
+    /// `keep_root`, and every entry whose walk read a descriptor in the
+    /// `written` ranges (sorted; see `Core::tlb_invalidate`). The
+    /// generation is not bumped: the JIT drops what it cached for that
+    /// ASID itself.
+    pub fn invalidate_asid(&mut self, asid: u16, keep_root: Option<u64>, written: &[(u64, u64)]) {
+        // Nothing of this ASID to drop (none held, or all walked from the
+        // table kept) and no table written: no need to look.
+        let a = asid as usize;
+        if written.is_empty() && (self.counts[a] == 0 || keep_root.is_some_and(|r| self.roots[a] == r)) {
+            return;
+        }
+        // Quick reject: a bit per 8-byte slot (address bits 8:3) of the
+        // written descriptors; all set for long writes.
+        let mut bloom = 0u64;
+        for &(a, b) in written {
+            if b - a > 64 {
+                bloom = !0;
+                break;
             }
+            let mut x = a & !7;
+            while x < b {
+                bloom |= 1 << ((x >> 3) & 63);
+                x += 8;
+            }
+        }
+        let hit = |d: u64| {
+            let k = written.partition_point(|r| r.1 <= d);
+            k < written.len() && written[k].0 < d + 8
+        };
+        for i in 0..TLB_SIZE {
+            let e = &self.entries[i];
+            if e.tag == 0 {
+                continue;
+            }
+            let drop = (e.asid == asid && Some(e.root) != keep_root) || (bloom != 0 && e.descs.iter().any(|&d| d != 0 && bloom & (1 << ((d >> 3) & 63)) != 0 && hit(d)));
+            if drop {
+                self.kill(i);
+            }
+        }
+        // What is left of this ASID came from the table kept.
+        if let Some(r) = keep_root {
+            self.roots[a] = r;
         }
     }
 
@@ -141,6 +218,12 @@ impl Core {
 
     /// Walk the page tables. Returns (pa_page_base, perms, final descriptor).
     fn walk(&self, bus: &mut Bus, va: u64, regime: u8) -> Result<(u64, u8, u64), Fault> {
+        self.walk_tables(bus, va, regime, &mut [0; 4], &mut 0)
+    }
+
+    /// `walk`, also giving the descriptors read (see `Entry::descs`) and
+    /// the TTBR table address; their pages are marked as table pages.
+    fn walk_tables(&self, bus: &mut Bus, va: u64, regime: u8, descs: &mut [u64; 4], root: &mut u64) -> Result<(u64, u8, u64), Fault> {
         let r = regime as usize;
         let tcr = self.tcr[r];
         let (ttbr, tsz, tg, epd) = if regime == 1 && (va >> 55) & 1 != 0 {
@@ -171,6 +254,7 @@ impl Core {
         let mut level = start_level;
         // BADDR; ASID (63:48) and CnP (bit 0) are not part of the address.
         let mut table = ttbr & 0x0000_ffff_ffff_fffe;
+        *root = table;
         // Hierarchical permissions
         let mut ap_no_el0 = false;
         let mut ap_ro = false;
@@ -180,6 +264,8 @@ impl Core {
             let shift = 12 + 9 * (3 - level);
             let idx_bits = if level == start_level { ia_bits - shift } else { 9 };
             let idx = (va >> shift) & ((1u64 << idx_bits) - 1);
+            descs[(level - start_level) as usize & 3] = table + idx * 8;
+            bus.mem.pt_pages.mark(((table + idx * 8) >> 12) as u32);
             let desc = bus.read(table + idx * 8, 8, self.id);
             let fault = |k| Fault { kind: k, level: level as u8 };
             if desc & 1 == 0 {
@@ -275,11 +361,19 @@ impl Core {
         let e = self.tlb.entries[idx];
         let (pa_page, perms) = if e.tag == tag && e.asid == asid {
             self.tlb.hits += 1;
+            if tlb_check() {
+                // SL_TLB_CHECK=1: an entry must match a new walk.
+                let w = self.walk(bus, va, regime);
+                if !matches!(w, Ok((p, pm, _)) if p == e.pa_page && pm == e.perms) {
+                    crate::warn!("core{}: stale TLB entry for {:#x} (asid {}): {:#x} {:#x}, walk {:?}", self.id, va, asid, e.pa_page, e.perms, w.map(|r| (r.0, r.1)));
+                }
+            }
             (e.pa_page, e.perms)
         } else {
             self.tlb.misses += 1;
-            let (p, perms, _) = self.walk(bus, va, regime)?;
-            self.tlb.entries[idx] = Entry { tag, pa_page: p, perms, asid };
+            let (mut descs, mut root) = ([0; 4], 0);
+            let (p, perms, _) = self.walk_tables(bus, va, regime, &mut descs, &mut root)?;
+            self.tlb.fill(idx, Entry { tag, pa_page: p, perms, asid, descs, root });
             (p, perms)
         };
         if !self.check_perms(perms, acc, el) {

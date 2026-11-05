@@ -162,7 +162,16 @@ extern "C" fn h_fill(ctx: *mut A64Ctx, va: u64, write: u32) {
         return;
     }
     let acc = if write != 0 { Access::Write } else { Access::Read };
-    let Ok(pa) = core.translate_raw(bus, va, acc, core.el) else {
+    let pt_marks = bus.mem.pt_pages.marks();
+    let res = core.translate_raw(bus, va, acc, core.el);
+    if bus.mem.pt_pages.marks() != pt_marks {
+        // The walk found new translation-table pages: write entries
+        // made before may cover them.
+        t.w = [HEntry::default(); HTLB_ENTRIES];
+        let m = &bus.mem;
+        t.wmarks = m.code_pages.marks() + m.code_pages_a64.marks() + m.gpu_pages.marks() + m.pt_pages.marks();
+    }
+    let Ok(pa) = res else {
         fill_stat(0, 0);
         return;
     };
@@ -172,7 +181,7 @@ extern "C" fn h_fill(ctx: *mut A64Ctx, va: u64, write: u32) {
         return;
     }
     let m = &bus.mem;
-    if write != 0 && (m.code_pages_a64.is_marked(pa >> 12) || m.code_pages.is_marked(pa >> 12) || m.gpu_pages.is_marked(pa >> 12)) {
+    if write != 0 && (m.code_pages_a64.is_marked(pa >> 12) || m.code_pages.is_marked(pa >> 12) || m.gpu_pages.is_marked(pa >> 12) || m.pt_pages.is_marked(pa >> 12)) {
         return;
     }
     let host = bus.mem.dram.host_ptr(page - DRAM_BASE) as u64;
@@ -241,7 +250,7 @@ extern "C" fn h_interp(ctx: *mut A64Ctx, instr: u32, pc: u64) -> u32 {
     if hist_enabled() {
         *HIST.lock().unwrap().get_or_insert_with(Default::default).entry(instr & 0xffe0_fc00).or_default() += 1;
     }
-    let marks = |b: &Bus| b.mem.code_pages.marks() + b.mem.code_pages_a64.marks() + b.mem.gpu_pages.marks();
+    let marks = |b: &Bus| b.mem.code_pages.marks() + b.mem.code_pages_a64.marks() + b.mem.gpu_pages.marks() + b.mem.pt_pages.marks();
     let before = marks(bus);
     let r = core.jit_exec(bus, instr, pc) as u32;
     // The instruction may have newly watched pages (an MMIO write that
@@ -351,6 +360,12 @@ pub struct Compiled {
 
 struct Translator<'a> {
     e: Emitter,
+    /// An FP access check was made earlier in the block (see `fp_guard`).
+    fp_ok: bool,
+    /// The instruction after the one being translated, if in the block.
+    next_op: Option<u32>,
+    /// The current translation covered `next_op` too.
+    skip_next: bool,
     cells: &'a mut LinkCells,
     /// First guest pc of the block (direct exits within its page chain).
     #[allow(dead_code)]
@@ -1062,6 +1077,14 @@ impl Translator<'_> {
     /// Jump to the returned label unless FP/SIMD is enabled for this EL
     /// without traps (then the interpreter raises the trap).
     fn fp_guard(&mut self) -> Label {
+        // CPACR / CPTR and the exception level only change through
+        // instructions that end the block (MSR, exceptions, ERET), so one
+        // check per block is enough: a later FP instruction runs only if
+        // an earlier one did not trap.
+        if self.fp_ok {
+            return Label::NONE;
+        }
+        self.fp_ok = true;
         let e = &mut self.e;
         e.load64(RAX, RBX, OFF_CPACR);
         e.shift_ri64(Shift::Shr, RAX, 20);
@@ -1080,6 +1103,18 @@ impl Translator<'_> {
         let slow = e.jmp_fwd();
         e.bind(skip);
         slow
+    }
+
+    /// The end of a natively translated FP / SIMD instruction: the
+    /// interpreter runs it instead when `slow` (from `fp_guard`) is taken.
+    fn fp_tail(&mut self, slow: Label, i: u32, pc: u64, idx: u32) {
+        if slow.is_none() {
+            return;
+        }
+        let done = self.e.jmp_fwd();
+        self.e.bind(slow);
+        self.interp(i, pc, idx, false);
+        self.e.bind(done);
     }
 
     /// SHA256H / SHA256H2 / SHA256SU1 (`three`, opcode 4/5/6) and
@@ -1160,10 +1195,7 @@ impl Translator<'_> {
                 e.sse38_rr(0x28, XMM0, XMM1); // pmuldq
             }
             e.movdqu_store(RBX, v(rd), XMM0);
-            let done = self.e.jmp_fwd();
-            self.e.bind(slow);
-            self.interp(i, pc, idx, false);
-            self.e.bind(done);
+            self.fp_tail(slow, i, pc, idx);
             return Some(Flow::Continue);
         }
         // MOVI / MVNI / FMOV (vector, immediate): a constant.
@@ -1174,10 +1206,7 @@ impl Translator<'_> {
             e.store64(RBX, v(rd), RAX);
             e.mov_ri64(RAX, (val >> 64) as u64);
             e.store64(RBX, v(rd) + 8, RAX);
-            let done = self.e.jmp_fwd();
-            self.e.bind(slow);
-            self.interp(i, pc, idx, false);
-            self.e.bind(done);
+            self.fp_tail(slow, i, pc, idx);
             return Some(Flow::Continue);
         }
         // Scalar FMUL / FDIV / FADD / FSUB and FMOV (register), single and
@@ -1250,10 +1279,7 @@ impl Translator<'_> {
             e.store8(RBX, OFF_Z, R9);
             e.store8(RBX, OFF_C, R10);
             e.store8(RBX, OFF_V, R11);
-            let done = self.e.jmp_fwd();
-            self.e.bind(slow);
-            self.interp(i, pc, idx, false);
-            self.e.bind(done);
+            self.fp_tail(slow, i, pc, idx);
             return Some(Flow::Continue);
         }
         let op = if i & 0x9f20_fc00 == 0x0e20_1c00 && !(bit(i, 29) && bits(i, 23, 22) != 0) {
@@ -1275,6 +1301,11 @@ impl Translator<'_> {
         } else {
             return None;
         };
+        // AESE / AESD Vd followed by AESMC / AESIMC Vd, Vd.
+        let fused = match op {
+            Op::Aes(k @ (0 | 1)) => self.next_op == Some(0x4e28_6800 | (k << 12) | (rd << 5) | rd),
+            _ => false,
+        };
         let slow = self.fp_guard();
         if matches!(op, Op::Ins | Op::Umov) {
             // Element <-> general register: imm5's lowest set bit is the size.
@@ -1288,20 +1319,14 @@ impl Translator<'_> {
                 self.e.load_sized(RAX, RBX, v(rn) + off, (1 << sz) as u8, 0);
                 self.st(rd, RAX, false, true);
             }
-            let done = self.e.jmp_fwd();
-            self.e.bind(slow);
-            self.interp(i, pc, idx, false);
-            self.e.bind(done);
+            self.fp_tail(slow, i, pc, idx);
             return Some(Flow::Continue);
         }
         if let Op::Sha(three) = op {
             let opc = if three { bits(i, 14, 12) } else { bits(i, 16, 12) };
             if host_sha() && ((three && (4..=6).contains(&opc)) || (!three && opc == 2)) {
                 self.sha256_native(three, opc, rd, rn, rm);
-                let done = self.e.jmp_fwd();
-                self.e.bind(slow);
-                self.interp(i, pc, idx, false);
-                self.e.bind(done);
+                self.fp_tail(slow, i, pc, idx);
                 return Some(Flow::Continue);
             }
             // Registers live in the core: write back / reload around the call.
@@ -1312,10 +1337,7 @@ impl Translator<'_> {
             e.mov_ri(RDX, three as u32);
             e.call_abs(h_sha as *const () as u64);
             self.reload();
-            let done = self.e.jmp_fwd();
-            self.e.bind(slow);
-            self.interp(i, pc, idx, false);
-            self.e.bind(done);
+            self.fp_tail(slow, i, pc, idx);
             return Some(Flow::Continue);
         }
         let e = &mut self.e;
@@ -1356,14 +1378,26 @@ impl Translator<'_> {
                 e.sse38_rr(0x00, XMM0, XMM1);
             }
             Op::Aes(k) => {
+                if fused {
+                    self.skip_next = true;
+                }
+                let e = &mut self.e;
                 e.sse_rr(0x66, 0xef, XMM1, XMM1); // pxor xmm1, xmm1 (zero key)
                 match k {
                     0 | 1 => {
-                        // AESE / AESD: (d ^ n) through the last round
+                        // AESE / AESD: (d ^ n) through the last round;
+                        // followed by AESMC / AESIMC of the result (how
+                        // AES rounds are written), a full round.
                         e.movdqu_load(XMM0, RBX, v(rd));
                         e.movdqu_load(2, RBX, v(rn));
                         e.pop_rr(0xef, XMM0, 2);
-                        e.sse38_rr(if k == 0 { 0xdd } else { 0xdf }, XMM0, XMM1);
+                        let opc = match (k, fused) {
+                            (0, false) => 0xdd, // aesenclast
+                            (_, false) => 0xdf, // aesdeclast
+                            (0, true) => 0xdc,  // aesenc
+                            (_, true) => 0xde,  // aesdec
+                        };
+                        e.sse38_rr(opc, XMM0, XMM1);
                     }
                     2 => {
                         // AESMC: aesenc(aesdeclast(n, 0), 0)
@@ -1383,10 +1417,15 @@ impl Translator<'_> {
             e.movq_rr(XMM0, XMM0);
         }
         e.movdqu_store(RBX, v(rd), XMM0);
-        let done = e.jmp_fwd();
-        e.bind(slow);
-        self.interp(i, pc, idx, false);
-        self.e.bind(done);
+        if fused && !slow.is_none() {
+            let done = self.e.jmp_fwd();
+            self.e.bind(slow);
+            self.interp(i, pc, idx, false);
+            self.interp(self.next_op.unwrap(), pc.wrapping_add(4), idx + 1, false);
+            self.e.bind(done);
+        } else {
+            self.fp_tail(slow, i, pc, idx);
+        }
         Some(Flow::Continue)
     }
 
@@ -2033,7 +2072,7 @@ impl Translator<'_> {
 /// current EL/SPSel.
 pub fn compile(core: &Core, bus: &mut Bus, pc: u64, pa: u64, cells: &mut LinkCells) -> Compiled {
     let sp_index = if core.spsel { core.el as i32 } else { 0 };
-    let mut t = Translator { e: Emitter::new(), cells, start: pc, exits: Vec::new(), sp_off: OFF_SP + 8 * sp_index, el: core.el, cached: Vec::new(), dirty: 0, flags_next: None, flags_now: None };
+    let mut t = Translator { e: Emitter::new(), cells, start: pc, exits: Vec::new(), sp_off: OFF_SP + 8 * sp_index, el: core.el, cached: Vec::new(), dirty: 0, flags_next: None, flags_now: None, fp_ok: false, next_op: None, skip_next: false };
     t.prologue();
     let page_left = ((0x1000 - (pc & 0xfff)) / 4) as usize;
     let max = MAX_BLOCK.min(page_left);
@@ -2058,8 +2097,12 @@ pub fn compile(core: &Core, bus: &mut Bus, pc: u64, pa: u64, cells: &mut LinkCel
     loop {
         let ipc = pc.wrapping_add(4 * n as u64);
         let op = bus.read(pa + 4 * n as u64, 4, core.id) as u32;
+        t.next_op = if (n as usize + 1) < max { Some(bus.read(pa + 4 * (n as u64 + 1), 4, core.id) as u32) } else { None };
         let flow = t.insn(op, ipc, n);
         n += 1;
+        if std::mem::take(&mut t.skip_next) {
+            n += 1;
+        }
         if flow == Flow::End {
             break;
         }
@@ -2153,7 +2196,7 @@ fn fused_cc(op: FlagOp, cond: u32) -> Option<u8> {
 /// Offset of a block's chain entry: just past the prologue.
 pub fn chain_offset() -> usize {
     let mut cells = LinkCells::new(0);
-    let mut t = Translator { e: Emitter::new(), cells: &mut cells, start: 0, exits: Vec::new(), sp_off: 0, el: 0, cached: Vec::new(), dirty: 0, flags_next: None, flags_now: None };
+    let mut t = Translator { e: Emitter::new(), cells: &mut cells, start: 0, exits: Vec::new(), sp_off: 0, el: 0, cached: Vec::new(), dirty: 0, flags_next: None, flags_now: None, fp_ok: false, next_op: None, skip_next: false };
     t.prologue();
     t.e.code.len()
 }

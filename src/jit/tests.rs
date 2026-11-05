@@ -611,3 +611,26 @@ fn a64_exclusive_pairs_compiled() {
         a64_compare(&code, seed, true);
     }
 }
+
+/// AES rounds (AESE + AESMC, AESD + AESIMC on the same register, which
+/// the JIT translates as one aesenc / aesdec), unpaired ones, and pairs
+/// whose second instruction names another register.
+#[test]
+fn a64_fused_aes_rounds_match_interpreter() {
+    for seed in 1..400u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(5));
+        let mut code = Vec::new();
+        for _ in 0..2 + rng.below(12) {
+            let (d, n) = (rng.below(32), rng.below(32));
+            let k = rng.below(2);
+            code.push(0x4e28_4800 | (k << 12) | (n << 5) | d);
+            match rng.below(4) {
+                0 => {}
+                1 => code.push(0x4e28_6800 | (k << 12) | (rng.below(32) << 5) | rng.below(32)),
+                _ => code.push(0x4e28_6800 | (k << 12) | (d << 5) | d),
+            }
+        }
+        code.push(A64_HLT);
+        a64_compare(&code, seed, false);
+    }
+}

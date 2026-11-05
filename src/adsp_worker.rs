@@ -169,6 +169,7 @@ impl A9Mem for WorkerMem {
         let len = size as usize;
         m.code_pages.on_write(pa, len);
         m.code_pages_a64.on_write(pa, len);
+        m.pt_pages.on_write(pa, len);
         m.code_pages_a9.on_write(pa, len);
         m.gpu_pages.on_write(pa, len);
         if pa >= DRAM_BASE && pa - DRAM_BASE + size as u64 <= m.dram.size() {
@@ -198,13 +199,13 @@ impl A9Mem for WorkerMem {
         let p = self.host_page(page)?;
         let ppn = self.translate(page)? >> 12;
         let m = self.mem();
-        let code = m.code_pages.is_marked(ppn) || m.code_pages_a64.is_marked(ppn) || m.code_pages_a9.is_marked(ppn) || m.gpu_pages.is_marked(ppn);
+        let code = m.code_pages.is_marked(ppn) || m.code_pages_a64.is_marked(ppn) || m.code_pages_a9.is_marked(ppn) || m.gpu_pages.is_marked(ppn) || m.pt_pages.is_marked(ppn);
         (!code).then_some(p as *mut u8)
     }
 
     fn host_gen_w(&self) -> u64 {
         let m = self.mem();
-        self.gen << 40 ^ (m.code_pages.marks() + m.code_pages_a64.marks() + m.code_pages_a9.marks() + m.gpu_pages.marks())
+        self.gen << 40 ^ (m.code_pages.marks() + m.code_pages_a64.marks() + m.code_pages_a9.marks() + m.gpu_pages.marks() + m.pt_pages.marks())
     }
 
     fn exclusive_armed(&self) -> bool {

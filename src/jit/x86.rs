@@ -68,6 +68,15 @@ pub enum Shift {
 #[derive(Clone, Copy)]
 pub struct Label(usize);
 
+impl Label {
+    /// A label no jump refers to (binding it does nothing).
+    pub const NONE: Label = Label(usize::MAX);
+
+    pub fn is_none(&self) -> bool {
+        self.0 == usize::MAX
+    }
+}
+
 pub struct Emitter {
     pub code: Vec<u8>,
 }
@@ -669,12 +678,18 @@ impl Emitter {
 
     /// Point a forward jump at the current position.
     pub fn bind(&mut self, l: Label) {
+        if l.is_none() {
+            return;
+        }
         let rel = (self.code.len() - (l.0 + 4)) as u32;
         self.code[l.0..l.0 + 4].copy_from_slice(&rel.to_le_bytes());
     }
 
     /// Point a forward jump at a known earlier/later position.
     pub fn bind_to(&mut self, l: Label, target: usize) {
+        if l.is_none() {
+            return;
+        }
         let rel = (target as i64 - (l.0 as i64 + 4)) as i32;
         self.code[l.0..l.0 + 4].copy_from_slice(&rel.to_le_bytes());
     }

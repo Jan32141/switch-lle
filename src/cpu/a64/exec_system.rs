@@ -155,7 +155,7 @@ impl Core {
                     (0, 3 | 7, 2) => super::Tlbi::Asid((arg >> 48) as u16),
                     _ => super::Tlbi::All,
                 };
-                self.tlb_invalidate(op);
+                self.tlb_invalidate(op, &bus.mem.pt_pages);
                 if crm != 7 {
                     self.tlbi_request.push(op);
                 }

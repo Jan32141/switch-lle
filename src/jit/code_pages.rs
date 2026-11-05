@@ -113,3 +113,106 @@ impl CodePages {
         }
     }
 }
+
+/// Pages that hold A64 translation tables (marked by table walks), and a
+/// log of writes to them. A TLB entry stays valid while none of the
+/// descriptors its walk read has been written, so an invalidate-by-ASID
+/// (which Horizon issues after every mapping change of a process) only
+/// needs to drop the entries built from descriptors that changed.
+pub struct PtPages {
+    bits: Vec<AtomicU64>,
+    active: AtomicBool,
+    marks: AtomicU64,
+    /// Number of writes logged so far (checked without the lock).
+    seq: AtomicU64,
+    log: Mutex<PtLog>,
+}
+
+#[derive(Default)]
+struct PtLog {
+    /// Sequence number of `writes[0]`.
+    first: u64,
+    /// (physical address, length) of each write to a table page.
+    writes: Vec<(u64, u32)>,
+}
+
+/// Writes kept in the log; a reader further behind gets `None`.
+const PT_LOG_MAX: usize = 1 << 16;
+
+impl Default for PtPages {
+    fn default() -> Self {
+        let mut bits = Vec::with_capacity(PAGES / 64);
+        bits.resize_with(PAGES / 64, || AtomicU64::new(0));
+        PtPages { bits, active: AtomicBool::new(false), marks: AtomicU64::new(0), seq: AtomicU64::new(0), log: Mutex::new(PtLog::default()) }
+    }
+}
+
+impl PtPages {
+    /// `page` holds a translation table. Pages stay marked: tables are
+    /// rarely freed, and unmarking on a write would make the next walk
+    /// mark the page again and flush the JIT's write entries each time.
+    #[inline]
+    pub fn mark(&self, page: u32) {
+        if (page as usize) < PAGES {
+            let (w, bit) = (page as usize >> 6, 1u64 << (page & 63));
+            if self.bits[w].load(Relaxed) & bit == 0 && self.bits[w].fetch_or(bit, Relaxed) & bit == 0 {
+                self.marks.fetch_add(1, Relaxed);
+                self.active.store(true, Relaxed);
+            }
+        }
+    }
+
+    pub fn marks(&self) -> u64 {
+        self.marks.load(Relaxed)
+    }
+
+    #[inline]
+    pub fn is_marked(&self, page: u64) -> bool {
+        (page as usize) < PAGES && self.bits[page as usize >> 6].load(Relaxed) & (1 << (page & 63)) != 0
+    }
+
+    /// Note a write of `len` bytes at physical `addr`.
+    #[inline]
+    pub fn on_write(&self, addr: u64, len: usize) {
+        if !self.active.load(Relaxed) {
+            return;
+        }
+        let first = addr >> 12;
+        let last = (addr + len.max(1) as u64 - 1) >> 12;
+        if (first..=last).any(|p| self.is_marked(p)) {
+            let mut l = self.log.lock().unwrap();
+            l.writes.push((addr, len.max(1) as u32));
+            if l.writes.len() > PT_LOG_MAX {
+                l.writes.drain(..PT_LOG_MAX / 2);
+                l.first += (PT_LOG_MAX / 2) as u64;
+            }
+            self.seq.store(l.first + l.writes.len() as u64, Relaxed);
+        }
+    }
+
+    /// The byte ranges [start, end) of translation tables written since
+    /// `cursor` (sorted, merged), moving `cursor` to now; `None` when the
+    /// log no longer goes back that far.
+    pub fn written_since(&self, cursor: &mut u64) -> Option<Vec<(u64, u64)>> {
+        if self.seq.load(Relaxed) == *cursor {
+            return Some(Vec::new());
+        }
+        let l = self.log.lock().unwrap();
+        let end = l.first + l.writes.len() as u64;
+        let from = std::mem::replace(cursor, end);
+        if from < l.first {
+            return None;
+        }
+        let mut v: Vec<(u64, u64)> = l.writes[(from - l.first) as usize..].iter().map(|&(a, n)| (a, a + n as u64)).collect();
+        drop(l);
+        v.sort_unstable();
+        let mut out: Vec<(u64, u64)> = Vec::with_capacity(v.len());
+        for (a, b) in v {
+            match out.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => out.push((a, b)),
+            }
+        }
+        Some(out)
+    }
+}

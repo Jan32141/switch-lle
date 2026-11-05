@@ -495,7 +495,7 @@ mod imp {
                 let el = core.el as usize & 3;
                 let k = match self.lookup(core, bus) {
                     Some(f) => {
-                        let marks = bus.mem.code_pages.marks() + bus.mem.code_pages_a64.marks() + bus.mem.gpu_pages.marks();
+                        let marks = bus.mem.code_pages.marks() + bus.mem.code_pages_a64.marks() + bus.mem.gpu_pages.marks() + bus.mem.pt_pages.marks();
                         let id = core.id & 3;
                         let asid = core.cur_asid();
                         // This address space's host TLB, or the next one to
