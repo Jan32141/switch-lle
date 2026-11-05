@@ -312,6 +312,13 @@ fn sdmmc_index(addr: u64) -> Option<(usize, u32)> {
 /// Default BPMP register access cost in ticks (about 100 ns at 408 MHz).
 pub const DEFAULT_MMIO_LATENCY: u64 = 40;
 
+impl Drop for Bus {
+    fn drop(&mut self) {
+        // The GPU thread uses guest memory (`mem`): end it first.
+        self.dev.gpu.stop_worker();
+    }
+}
+
 pub struct Bus {
     /// The line of ADSP OS log output being collected.
     adsp_log: Vec<u8>,

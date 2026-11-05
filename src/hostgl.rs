@@ -150,6 +150,12 @@ gl_fns! {
     bind_buffer = "glBindBuffer": fn(GLenum, GLuint);
     bind_buffer_base = "glBindBufferBase": fn(GLenum, GLuint, GLuint);
     buffer_data = "glBufferData": fn(GLenum, isize, *const c_void, GLenum);
+    map_buffer_range = "glMapBufferRange": fn(GLenum, isize, isize, GLenum) -> *mut c_void;
+    unmap_buffer = "glUnmapBuffer": fn(GLenum) -> u8;
+    fence_sync = "glFenceSync": fn(GLenum, GLenum) -> *const c_void;
+    client_wait_sync = "glClientWaitSync": fn(*const c_void, GLenum, u64) -> GLenum;
+    delete_sync = "glDeleteSync": fn(*const c_void);
+    flush = "glFlush": fn();
     vertex_attrib_pointer = "glVertexAttribPointer": fn(GLuint, GLint, GLenum, u8, GLsizei, *const c_void);
     enable_vertex_attrib_array = "glEnableVertexAttribArray": fn(GLuint);
     draw_arrays = "glDrawArrays": fn(GLenum, GLint, GLsizei);

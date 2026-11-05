@@ -48,6 +48,22 @@ pub struct GlRenderer {
 }
 
 /// One draw for the GPU.
+/// A read-back the GPU may still be doing (see `GlRenderer::start_read`).
+pub struct PendingRead {
+    pbo: GLuint,
+    len: isize,
+    fence: *const c_void,
+}
+
+// SAFETY: only used by the thread that owns the GL context.
+unsafe impl Send for PendingRead {}
+
+const GL_PIXEL_PACK_BUFFER: GLenum = 0x88eb;
+const GL_STREAM_READ: GLenum = 0x88e1;
+const GL_MAP_READ_BIT: GLenum = 0x0001;
+const GL_SYNC_GPU_COMMANDS_COMPLETE: GLenum = 0x9117;
+const GL_SYNC_FLUSH_COMMANDS_BIT: GLenum = 0x0001;
+
 pub struct GlDraw<'a> {
     pub ps: &'a Program,
     pub ps_hash: u64,
@@ -290,6 +306,48 @@ impl GlRenderer {
             (gl.clear_color)(rgba[0], rgba[1], rgba[2], rgba[3]);
             (gl.clear)(0x4000); // GL_COLOR_BUFFER_BIT
         }
+    }
+
+    /// Start reading a box of the GPU copy of the render target at `va`
+    /// back without waiting for the GPU: into a pixel buffer, with a fence;
+    /// `finish_read` collects it.
+    pub fn start_read(&mut self, va: u64, w: u32, h: u32, bgra: bool, b: (u32, u32, u32, u32)) -> PendingRead {
+        let (_, fbo) = self.resident_target(va, w, h);
+        let (x0, x1, y0, y1) = b;
+        let len = ((x1 - x0) * (y1 - y0) * 4) as isize;
+        let gl = &self.h.gl;
+        let mut pbo = 0;
+        unsafe {
+            (gl.gen_buffers)(1, &mut pbo);
+            (gl.bind_buffer)(GL_PIXEL_PACK_BUFFER, pbo);
+            (gl.buffer_data)(GL_PIXEL_PACK_BUFFER, len, std::ptr::null(), GL_STREAM_READ);
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
+            (gl.read_pixels)(x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32, if bgra { GL_BGRA } else { GL_RGBA }, GL_UNSIGNED_BYTE, std::ptr::null_mut());
+            (gl.bind_buffer)(GL_PIXEL_PACK_BUFFER, 0);
+            let fence = (gl.fence_sync)(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            (gl.flush)();
+            PendingRead { pbo, len, fence }
+        }
+    }
+
+    /// The pixels of a read `start_read` began (waits for the GPU only if it
+    /// has not finished yet).
+    pub fn finish_read(&mut self, p: PendingRead) -> Vec<u8> {
+        let gl = &self.h.gl;
+        let mut px = vec![0u8; p.len as usize];
+        unsafe {
+            (gl.client_wait_sync)(p.fence, GL_SYNC_FLUSH_COMMANDS_BIT, 5_000_000_000);
+            (gl.delete_sync)(p.fence);
+            (gl.bind_buffer)(GL_PIXEL_PACK_BUFFER, p.pbo);
+            let m = (gl.map_buffer_range)(GL_PIXEL_PACK_BUFFER, 0, p.len, GL_MAP_READ_BIT) as *const u8;
+            if !m.is_null() {
+                std::ptr::copy_nonoverlapping(m, px.as_mut_ptr(), p.len as usize);
+                (gl.unmap_buffer)(GL_PIXEL_PACK_BUFFER);
+            }
+            (gl.bind_buffer)(GL_PIXEL_PACK_BUFFER, 0);
+            (gl.delete_buffers)(1, &p.pbo);
+        }
+        px
     }
 
     /// Read a box (x0..x1, y0..y1) of the GPU copy of the render target at

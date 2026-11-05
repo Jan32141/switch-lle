@@ -152,6 +152,20 @@ struct Resident {
     inst: u64,
     dirty: Option<(u32, u32, u32, u32)>,
     watched: Watched,
+    /// A write-back started at the end of a kick (on the GPU thread) whose
+    /// pixels have not reached memory yet, with its box.
+    pending: Option<(gl::PendingRead, (u32, u32, u32, u32))>,
+}
+
+impl Resident {
+    fn new(rt: RenderTarget, inst: u64) -> Resident {
+        Resident { rt, inst, dirty: None, watched: Vec::new(), pending: None }
+    }
+
+    /// The GPU copy has pixels memory does not.
+    fn ahead(&self) -> bool {
+        self.dirty.is_some() || self.pending.is_some()
+    }
 }
 
 /// Debug outputs that need every draw's pixels in memory.
@@ -205,7 +219,7 @@ fn rt_spans(rt: &RenderTarget, (xlo, xhi, ylo, yhi): (i32, i32, i32, i32), size:
 fn resident_after_cpu_draw(gl: &mut gl::GlRenderer, res: &mut Resident, in_step: bool, ctx: &mut Ctx, gens: &mut PageGens, b: (i32, i32, i32, i32), surf: &[u8]) {
     let rt = res.rt;
     let (x0, x1, y0, y1) = (b.0.max(0) as u32, (b.1.max(0) as u32).min(rt.pixels_wide()), b.2.max(0) as u32, (b.3.max(0) as u32).min(rt.height));
-    if !in_step || res.dirty.is_some() || x0 >= x1 || y0 >= y1 {
+    if !in_step || res.ahead() || x0 >= x1 || y0 >= y1 {
         return;
     }
     let mut px = vec![0u8; ((x1 - x0) * (y1 - y0) * 4) as usize];
@@ -257,14 +271,12 @@ fn copy_box_from_target(rt: &RenderTarget, (x0, x1, y0, y1): (u32, u32, u32, u32
     }
 }
 
-/// Write a resident target's dirty box back to guest memory.
-fn flush_one(gl: &mut gl::GlRenderer, res: &mut Resident, ctx: &mut Ctx, gens: &mut PageGens) -> u64 {
-    let Some(b @ (x0, x1, y0, y1)) = res.dirty.take() else { return 0 };
-    let t = std::time::Instant::now();
+/// Put a read-back box (`px`, linear) into guest memory and watch the
+/// target again (memory and the GPU copy agree up to it).
+fn write_box(res: &mut Resident, b: (u32, u32, u32, u32), px: &[u8], ctx: &mut Ctx, gens: &mut PageGens) {
     let rt = res.rt;
+    let (x0, x1, y0, y1) = b;
     let (w, h) = (rt.pixels_wide(), rt.height);
-    let bgra = matches!(rt.format, 0xcf | 0xd0);
-    let px = gl.read_back(rt.va, w, h, bgra, b);
     let size = rt.size() as usize;
     let spans = rt_spans(&rt, (x0 as i32, x1 as i32, y0 as i32, y1 as i32), size);
     let mut buf = vec![0u8; size];
@@ -275,13 +287,44 @@ fn flush_one(gl: &mut gl::GlRenderer, res: &mut Resident, ctx: &mut Ctx, gens: &
             gpu_read(ctx, res.inst, rt.va + o as u64, &mut buf[o..o + n]);
         }
     }
-    copy_box_into_target(&rt, (x0, x1, y0, y1), &px, &mut buf);
+    copy_box_into_target(&rt, (x0, x1, y0, y1), px, &mut buf);
     for &(o, n) in &spans {
         gpu_write(ctx, res.inst, rt.va + o as u64, &buf[o..o + n]);
     }
-    // Memory and the GPU copy agree again (our own writes included).
     let pages = phys_pages(ctx, res.inst, rt.va, size as u64);
     res.watched = gens.watch(ctx, pages);
+}
+
+/// Collect a write-back started earlier into memory.
+fn finish_pending(gl: &mut gl::GlRenderer, res: &mut Resident, ctx: &mut Ctx, gens: &mut PageGens) {
+    if let Some((p, b)) = res.pending.take() {
+        let px = gl.finish_read(p);
+        write_box(res, b, &px, ctx, gens);
+    }
+}
+
+/// Start writing the dirty box back without waiting for the GPU (see
+/// `Resident::pending`).
+fn start_flush(gl: &mut gl::GlRenderer, res: &mut Resident, ctx: &mut Ctx, gens: &mut PageGens) {
+    finish_pending(gl, res, ctx, gens);
+    if let Some(b) = res.dirty.take() {
+        let rt = res.rt;
+        res.pending = Some((gl.start_read(rt.va, rt.pixels_wide(), rt.height, matches!(rt.format, 0xcf | 0xd0), b), b));
+    }
+}
+
+/// Write everything the GPU copy has that memory lacks back now.
+fn flush_one(gl: &mut gl::GlRenderer, res: &mut Resident, ctx: &mut Ctx, gens: &mut PageGens) -> u64 {
+    if !res.ahead() {
+        return 0;
+    }
+    let t = std::time::Instant::now();
+    finish_pending(gl, res, ctx, gens);
+    if let Some(b) = res.dirty.take() {
+        let rt = res.rt;
+        let px = gl.read_back(rt.va, rt.pixels_wide(), rt.height, matches!(rt.format, 0xcf | 0xd0), b);
+        write_box(res, b, &px, ctx, gens);
+    }
     t.elapsed().as_nanos() as u64
 }
 
@@ -1080,17 +1123,45 @@ impl Renderer {
     /// memory there is read or written by something else, and at the end
     /// of a pushbuffer.
     pub fn flush_resident(&mut self, ctx: &mut Ctx, range: Option<(u64, u64)>) {
-        if self.resident.values().all(|r| r.dirty.is_none()) {
+        if !self.resident.values().any(|r| r.ahead()) {
+            return;
+        }
+        let HostGpu::On(gl) = &mut self.host_gpu else { return };
+        let mut gens = std::mem::take(&mut self.page_gens);
+        // At the end of a kick on the GPU thread the read-backs only start;
+        // they are collected when something needs the memory (or the
+        // thread is idle, see `finish_pending_all`).
+        let defer = range.is_none() && super::ON_GPU_WORKER.with(|w| w.get());
+        for res in self.resident.values_mut() {
+            let hit = range.is_none_or(|(a, n)| a < res.rt.va + res.rt.size() && res.rt.va < a + n);
+            if hit && res.ahead() {
+                let t = std::time::Instant::now();
+                if defer {
+                    if res.dirty.is_some() {
+                        start_flush(gl, res, ctx, &mut gens);
+                    }
+                } else {
+                    flush_one(gl, res, ctx, &mut gens);
+                }
+                self.res_stats[7] += t.elapsed().as_nanos() as u64;
+                self.res_stats[6] += 1;
+            }
+        }
+        self.page_gens = gens;
+    }
+
+    /// Collect every started write-back into memory (at the start of a kick,
+    /// and when the GPU thread has nothing to do).
+    pub fn finish_pending_all(&mut self, ctx: &mut Ctx) {
+        if !self.resident.values().any(|r| r.pending.is_some()) {
             return;
         }
         let HostGpu::On(gl) = &mut self.host_gpu else { return };
         let mut gens = std::mem::take(&mut self.page_gens);
         for res in self.resident.values_mut() {
-            let hit = range.is_none_or(|(a, n)| a < res.rt.va + res.rt.size() && res.rt.va < a + n);
-            if hit && res.dirty.is_some() {
-                self.res_stats[7] += flush_one(gl, res, ctx, &mut gens);
-                self.res_stats[6] += 1;
-            }
+            let t = std::time::Instant::now();
+            finish_pending(gl, res, ctx, &mut gens);
+            self.res_stats[7] += t.elapsed().as_nanos() as u64;
         }
         self.page_gens = gens;
     }
@@ -1102,6 +1173,11 @@ impl Renderer {
     pub fn after_fill(&mut self, ctx: &mut Ctx, va: u64, size: u64, pattern: &[u8]) {
         let Some(res) = self.resident.get_mut(&va) else { return };
         let HostGpu::On(gl) = &mut self.host_gpu else { return };
+        // (A started write-back was collected before the fill ran, see
+        // `GpuBack::run_actions`; one left now would be older than the fill.)
+        if res.pending.is_some() {
+            return;
+        }
         let rt = res.rt;
         let pixel: Option<[u8; 4]> = match pattern.len() {
             1 => Some([pattern[0]; 4]),
@@ -1372,12 +1448,12 @@ impl Renderer {
             }
         }
         // Textures drawn on the host GPU must be in memory before they are read.
-        if self.resident.values().any(|r| r.dirty.is_some()) && !ps.texture_handles().is_empty() {
+        if self.resident.values().any(|r| r.ahead()) && !ps.texture_handles().is_empty() {
             let spans: Vec<(u64, u64)> = ps.texture_handles().iter().filter_map(|&h| io.texture_span(h)).collect();
             if let HostGpu::On(gl) = &mut self.host_gpu {
                 for res in self.resident.values_mut() {
                     let (a0, a1) = (res.rt.va, res.rt.va + res.rt.size());
-                    if res.dirty.is_some() && spans.iter().any(|&(va, n)| va < a1 && a0 < va + n) {
+                    if res.ahead() && spans.iter().any(|&(va, n)| va < a1 && a0 < va + n) {
                         self.res_stats[7] += flush_one(gl, res, io.ctx, io.gens);
                         self.res_stats[4] += 1;
                     }
@@ -1485,14 +1561,17 @@ impl Renderer {
                 if gl.can_draw(&ps, ps_hash, &env.cbufs) {
                     let (w, h) = (rt.pixels_wide(), rt.height);
                     let bgra = matches!(rt.format, 0xcf | 0xd0);
-                    let res = self.resident.entry(rt.va).or_insert_with(|| Resident { rt, inst, dirty: None, watched: Vec::new() });
+                    let res = self.resident.entry(rt.va).or_insert_with(|| Resident::new(rt, inst));
                     if res.rt != rt || res.inst != inst {
                         // Another target at this address now: the old one's
                         // pixels go to memory first.
                         self.res_stats[7] += flush_one(gl, res, io.ctx, io.gens);
                         self.res_stats[6] += 1;
-                        *res = Resident { rt, inst, dirty: None, watched: Vec::new() };
+                        *res = Resident::new(rt, inst);
                     }
+                    // A started write-back goes to memory first (or the
+                    // staleness check below would see memory without it).
+                    finish_pending(gl, res, io.ctx, io.gens);
                     if !io.gens.unwritten(io.ctx, &res.watched) {
                         // New, or written in memory since: upload it whole.
                         let t_up = std::time::Instant::now();
@@ -1569,7 +1648,7 @@ impl Renderer {
         // Drawn on the CPU (or not at all): the GPU copy goes to memory first.
         // (A draw covering nothing writes nothing: no need.)
         if let (Some(res), HostGpu::On(gl), true) = (self.resident.get_mut(&rt.va), &mut self.host_gpu, xlo < xhi && ylo < yhi) {
-            if res.dirty.is_some() {
+            if res.ahead() {
                 self.res_stats[7] += flush_one(gl, res, io.ctx, io.gens);
                 self.res_stats[5] += 1;
             }
@@ -1640,7 +1719,7 @@ impl Renderer {
         self.stage_ns[2] += t_key.duration_since(t_read).as_nanos() as u64;
         // A GPU copy of this target that matches memory before the CPU writes.
         let in_step = match self.resident.get(&rt.va) {
-            Some(res) if res.rt == rt && res.inst == inst && res.dirty.is_none() => io.gens.unwritten(io.ctx, &res.watched),
+            Some(res) if res.rt == rt && res.inst == inst && !res.ahead() => io.gens.unwritten(io.ctx, &res.watched),
             _ => false,
         };
         if let Some(result) = self.memo.get(&memo_key) {

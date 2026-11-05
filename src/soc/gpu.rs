@@ -683,7 +683,9 @@ struct MemPtr(*mut super::PhysMem);
 unsafe impl Send for MemPtr {}
 
 struct Worker {
-    tx: std::sync::mpsc::Sender<Job>,
+    /// None once stopped.
+    tx: Option<std::sync::mpsc::Sender<Job>>,
+    thread: Option<std::thread::JoinHandle<()>>,
     shared: Arc<WorkerShared>,
     /// `shared.done` when last polled.
     seen_done: u64,
@@ -716,11 +718,31 @@ impl Worker {
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
         let shared = Arc::new(WorkerShared::default());
         let sh = shared.clone();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("gpu".into())
             .spawn(move || {
                 super::ON_GPU_WORKER.with(|w| w.set(true));
-                while let Ok(job) = rx.recv() {
+                // What the last job ran against: when no job comes for a
+                // while, the started write-backs are collected with it (so
+                // the last frame reaches memory without another kick).
+                let mut last: Option<(MemPtr, Clock, Option<[u64; 4]>)> = None;
+                loop {
+                    let job = match rx.recv_timeout(std::time::Duration::from_millis(2)) {
+                        Ok(job) => job,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some((mem, clock, iommu)) = &last {
+                                let mut b = back.lock().unwrap();
+                                // SAFETY: see MemPtr.
+                                let mem = unsafe { &mut *mem.0 };
+                                let mut sig = super::Signals::default();
+                                let mut ctx = Ctx { mem, clock, sig: &mut sig, cpu: super::REQ_DMA, iommu: *iommu };
+                                b.renderer.finish_pending_all(&mut ctx);
+                            }
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    last = Some((MemPtr(job.mem.0), job.clock.clone(), job.iommu));
                     let incrs = {
                         let mut b = back.lock().unwrap();
                         // SAFETY: see MemPtr.
@@ -742,13 +764,22 @@ impl Worker {
             })
             .expect("GPU worker thread");
         crate::info!("GPU: command processing runs on its own thread (SL_GPU_THREAD=1)");
-        Worker { tx, shared, seen_done: 0 }
+        Worker { tx: Some(tx), thread: Some(thread), shared, seen_done: 0 }
     }
 
     fn submit(&self, job: Job) {
         *self.shared.pending.lock().unwrap() += 1;
         self.shared.busy.store(true, std::sync::atomic::Ordering::Release);
-        self.tx.send(job).expect("GPU worker gone");
+        self.tx.as_ref().expect("GPU worker stopped").send(job).expect("GPU worker gone");
+    }
+
+    /// Finish the queued kicks and end the thread (before the memory it
+    /// works on goes away).
+    fn stop(&mut self) {
+        self.tx = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 
     fn wait_idle(&self) {
@@ -796,6 +827,14 @@ impl Gpu {
     /// Is the worker thread still processing kicks?
     pub fn busy(&self) -> bool {
         self.worker.as_ref().is_some_and(|w| w.shared.busy.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Stop the worker thread (machine teardown: guest memory is about to go).
+    pub fn stop_worker(&mut self) {
+        if let Some(w) = self.worker.as_mut() {
+            w.stop();
+        }
+        self.worker = None;
     }
 
     /// Wait until the worker thread has processed every kick.
@@ -975,6 +1014,8 @@ impl GpuBack {
             return;
         }
         let inst = ((ccsr & 0x0fff_ffff) as u64) << 12;
+        // The previous kick's started write-backs reach memory now.
+        self.renderer.finish_pending_all(ctx);
         let rd32 = |ctx: &mut Ctx, a: u64| {
             let mut b = [0u8; 4];
             dma_read(ctx, a, &mut b);
