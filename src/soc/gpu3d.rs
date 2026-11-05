@@ -229,46 +229,55 @@ fn resident_after_cpu_draw(gl: &mut gl::GlRenderer, res: &mut Resident, in_step:
     res.watched = gens.watch(ctx, pages);
 }
 
-/// Copy a linear box of 4-byte pixels into a render target's memory
-/// layout: one address per 4 pixels (16-byte runs are contiguous inside a
-/// GOB), a whole row at once when pitch-linear.
-fn copy_box_into_target(rt: &RenderTarget, (x0, x1, y0, y1): (u32, u32, u32, u32), px: &[u8], buf: &mut [u8]) {
+/// The contiguous runs of a box of 4-byte pixels in a render target's
+/// memory layout, as (memory offset, offset in the linear box, bytes): a
+/// whole row when pitch-linear; block-linear, a GOB row (16 pixels: four
+/// 16-byte runs at +0, +32, +256 and +288) where the box covers it, else
+/// a 16-byte run (4 pixels).
+fn box_runs(rt: &RenderTarget, (x0, x1, y0, y1): (u32, u32, u32, u32), mut f: impl FnMut(usize, usize, usize)) {
     let bw = (x1 - x0) as usize;
-    let step = if rt.pitch_linear() { x1 - x0 } else { 4 };
+    let gob_rows = !rt.pitch_linear() && rt.bytes_per_pixel() == 4;
     for y in y0..y1 {
         let row = (y - y0) as usize * bw * 4;
+        if rt.pitch_linear() {
+            f(rt.offset(x0, y) as usize, row, bw * 4);
+            continue;
+        }
         let mut x = x0;
         while x < x1 {
-            let end = if rt.pitch_linear() { x1 } else { ((x / step) + 1) * step }.min(x1);
-            let n = (end - x) as usize * 4;
-            let o = rt.offset(x, y) as usize;
             let i = row + (x - x0) as usize * 4;
-            if let (Some(d), Some(s)) = (buf.get_mut(o..o + n), px.get(i..i + n)) {
-                d.copy_from_slice(s);
+            if gob_rows && x % 16 == 0 && x + 16 <= x1 {
+                let o = rt.offset(x, y) as usize;
+                f(o, i, 16);
+                f(o + 32, i + 16, 16);
+                f(o + 256, i + 32, 16);
+                f(o + 288, i + 48, 16);
+                x += 16;
+                continue;
             }
+            let end = (((x / 4) + 1) * 4).min(x1);
+            f(rt.offset(x, y) as usize, i, (end - x) as usize * 4);
             x = end;
         }
     }
 }
 
-/// The reverse: a box of a render target's memory as linear pixels.
-fn copy_box_from_target(rt: &RenderTarget, (x0, x1, y0, y1): (u32, u32, u32, u32), mem: &[u8], px: &mut [u8]) {
-    let bw = (x1 - x0) as usize;
-    let step = if rt.pitch_linear() { x1 - x0 } else { 4 };
-    for y in y0..y1 {
-        let row = (y - y0) as usize * bw * 4;
-        let mut x = x0;
-        while x < x1 {
-            let end = if rt.pitch_linear() { x1 } else { ((x / step) + 1) * step }.min(x1);
-            let n = (end - x) as usize * 4;
-            let o = rt.offset(x, y) as usize;
-            let i = row + (x - x0) as usize * 4;
-            if let (Some(s), Some(d)) = (mem.get(o..o + n), px.get_mut(i..i + n)) {
-                d.copy_from_slice(s);
-            }
-            x = end;
+/// Copy a linear box of 4-byte pixels into a render target's memory layout.
+fn copy_box_into_target(rt: &RenderTarget, b: (u32, u32, u32, u32), px: &[u8], buf: &mut [u8]) {
+    box_runs(rt, b, |o, i, n| {
+        if let (Some(d), Some(s)) = (buf.get_mut(o..o + n), px.get(i..i + n)) {
+            d.copy_from_slice(s);
         }
-    }
+    });
+}
+
+/// The reverse: a box of a render target's memory as linear pixels.
+fn copy_box_from_target(rt: &RenderTarget, b: (u32, u32, u32, u32), mem: &[u8], px: &mut [u8]) {
+    box_runs(rt, b, |o, i, n| {
+        if let (Some(s), Some(d)) = (mem.get(o..o + n), px.get_mut(i..i + n)) {
+            d.copy_from_slice(s);
+        }
+    });
 }
 
 /// Put a read-back box (`px`, linear) into guest memory and watch the
@@ -279,10 +288,18 @@ fn write_box(res: &mut Resident, b: (u32, u32, u32, u32), px: &[u8], ctx: &mut C
     let (w, h) = (rt.pixels_wide(), rt.height);
     let size = rt.size() as usize;
     let spans = rt_spans(&rt, (x0 as i32, x1 as i32, y0 as i32, y1 as i32), size);
-    let mut buf = vec![0u8; size];
+    // A buffer kept between write-backs (a new 3.6 MB one each frame costs
+    // its page faults); zeroed only where the box leaves bytes unwritten.
+    thread_local!(static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
+    let mut buf = BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
+    buf.resize(size, 0);
+    let whole = (x0, x1, y0, y1) == (0, w, 0, h);
+    if whole && (rt.pitch_linear() || w % 16 != 0 || h % 8 != 0) {
+        buf.fill(0);
+    }
     // Bytes of the touched GOBs / rows outside the box are kept (read
     // first) unless the box is the whole target.
-    if (x0, x1, y0, y1) != (0, w, 0, h) {
+    if !whole {
         for &(o, n) in &spans {
             gpu_read(ctx, res.inst, rt.va + o as u64, &mut buf[o..o + n]);
         }
@@ -291,6 +308,7 @@ fn write_box(res: &mut Resident, b: (u32, u32, u32, u32), px: &[u8], ctx: &mut C
     for &(o, n) in &spans {
         gpu_write(ctx, res.inst, rt.va + o as u64, &buf[o..o + n]);
     }
+    BUF.with(|b| *b.borrow_mut() = buf);
     let pages = phys_pages(ctx, res.inst, rt.va, size as u64);
     res.watched = gens.watch(ctx, pages);
 }
@@ -1986,6 +2004,38 @@ fn write_pixel(format: u32, p: &mut [u8], v: [f32; 4]) {
 
 #[cfg(test)]
 mod tests {
+
+    /// The GOB-row copy matches a pixel-by-pixel copy, for boxes of every
+    /// alignment, both directions.
+    #[test]
+    fn box_copy_matches_per_pixel() {
+        let rt = RenderTarget { va: 0, width: 80, height: 40, format: 0xd5, tile_mode: 0x20 };
+        let size = rt.size() as usize;
+        let mut seed = 7u64;
+        let mut rnd = |n: u32| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) % n as u64) as u32
+        };
+        for _ in 0..300 {
+            let (x0, y0) = (rnd(80), rnd(40));
+            let (x1, y1) = (x0 + 1 + rnd(80 - x0), y0 + 1 + rnd(40 - y0));
+            let b = (x0, x1, y0, y1);
+            let px: Vec<u8> = (0..(x1 - x0) * (y1 - y0) * 4).map(|_| rnd(256) as u8).collect();
+            let (mut fast, mut slow) = (vec![0u8; size], vec![0u8; size]);
+            copy_box_into_target(&rt, b, &px, &mut fast);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let (o, i) = (rt.offset(x, y) as usize, (((y - y0) * (x1 - x0) + x - x0) * 4) as usize);
+                    slow[o..o + 4].copy_from_slice(&px[i..i + 4]);
+                }
+            }
+            assert!(fast == slow, "into {:?}", b);
+            let mut back = vec![0u8; px.len()];
+            copy_box_from_target(&rt, b, &fast, &mut back);
+            assert!(back == px, "from {:?}", b);
+        }
+    }
+
     use super::*;
 
     #[test]
