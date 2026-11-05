@@ -54,6 +54,16 @@ enum HostGpu {
     On(Box<gl::GlRenderer>),
 }
 
+impl HostGpu {
+    /// Running on a graphics card (a software rasterizer counts only with
+    /// SL_GPU_RESIDENT=1): worth keeping render targets there.
+    fn keeps_targets(&self) -> bool {
+        static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let force = *FORCE.get_or_init(|| std::env::var("SL_GPU_RESIDENT").is_ok_and(|v| v == "1"));
+        matches!(self, HostGpu::On(gl) if force || !gl.is_software())
+    }
+}
+
 #[derive(Default)]
 pub struct Renderer {
     /// SL_HOST_GPU=1: pixel shading on the host's GPU.
@@ -1383,7 +1393,8 @@ impl Renderer {
         // read-back, no memo (that needs the pixels in memory).
         if resident_enabled() && !draw_debugging() && xlo < xhi && ylo < yhi && rt.bytes_per_pixel() == 4 {
             self.ensure_host_gpu();
-            if let HostGpu::On(gl) = &mut self.host_gpu {
+            let keeps = self.host_gpu.keeps_targets();
+            if let (true, HostGpu::On(gl)) = (keeps, &mut self.host_gpu) {
                 let ps_hash = data_hash(as_bytes(&ps.code));
                 if gl.can_draw(&ps, ps_hash, &env.cbufs) {
                     let (w, h) = (rt.pixels_wide(), rt.height);

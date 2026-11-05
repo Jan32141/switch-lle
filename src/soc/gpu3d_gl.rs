@@ -219,6 +219,14 @@ impl GlRenderer {
         })
     }
 
+    /// A software rasterizer (llvmpipe, softpipe, SwiftShader) rather than
+    /// a graphics card: drawing every draw costs CPU time there, so the
+    /// draw cache is worth more than keeping targets on the "GPU".
+    pub fn is_software(&self) -> bool {
+        let d = self.h.description.to_ascii_lowercase();
+        ["llvmpipe", "softpipe", "swiftshader", "software"].iter().any(|n| d.contains(n))
+    }
+
     /// Whether the pixel shader can be drawn here (compiled once).
     pub fn can_draw(&mut self, ps: &Program, ps_hash: u64, cbufs: &[Arc<Vec<u32>>]) -> bool {
         !self.broken && self.program(ps, ps_hash, cbufs).is_some()
