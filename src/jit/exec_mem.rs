@@ -31,6 +31,13 @@ impl ExecMem {
         Some(ExecMem { ptr: p as *mut u8, len, used: 0 })
     }
 
+    /// As `new`, naming the area for the host profile.
+    pub fn named(len: usize, name: &'static str) -> Option<ExecMem> {
+        let m = Self::new(len)?;
+        crate::hostprof::name_region(m.ptr as usize, len, name);
+        Some(m)
+    }
+
     /// Copy `code` in; returns its address or None when full. The code may
     /// contain absolute addresses only (no rip-relative references).
     pub fn push(&mut self, code: &[u8]) -> Option<*const u8> {

@@ -46,6 +46,21 @@ extern "C" fn on_sample(_sig: i32, _info: *mut u8, ctx: *mut u8) {
     }
 }
 
+/// JIT code areas by name, so profile samples in generated code can be
+/// told apart: (start, end, name).
+static REGIONS: std::sync::Mutex<Vec<(usize, usize, &'static str)>> = std::sync::Mutex::new(Vec::new());
+
+/// Name a range of generated code for the profile.
+pub fn name_region(start: usize, len: usize, name: &'static str) {
+    if COUNT.load(Ordering::Relaxed) == 0 && std::env::var_os("SL_HOST_PROFILE").is_none() {
+        return;
+    }
+    let mut r = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if r.len() < 1 << 16 {
+        r.push((start, start + len, name));
+    }
+}
+
 /// Start sampling (about every millisecond of CPU time) if SL_HOST_PROFILE=1.
 pub fn start() {
     if !cfg!(all(target_arch = "x86_64", target_os = "linux")) || std::env::var("SL_HOST_PROFILE").map_or(true, |v| v != "1") {
@@ -104,7 +119,11 @@ pub fn finish() {
             Some(r) => *hist.entry(rip - r.0 + r.2).or_default() += 1,
             None => {
                 elsewhere += 1;
-                let name = all.iter().find(|m| (m.0..m.1).contains(&rip)).map_or("unmapped".to_string(), |m| m.2.clone());
+                let named = REGIONS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|r| (r.0..r.1).contains(&rip)).map(|r| r.2);
+                let name = match named {
+                    Some(n) => format!("generated code: {}", n),
+                    None => all.iter().find(|m| (m.0..m.1).contains(&rip)).map_or("unmapped".to_string(), |m| m.2.clone()),
+                };
                 *others.entry(name).or_default() += 1;
             }
         }

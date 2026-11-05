@@ -380,7 +380,7 @@ pub fn compile(prog: &Program) -> Option<Code> {
         let dest = a.at[t.min(code.len())];
         a.e.code[p..p + 4].copy_from_slice(&((dest as i64 - (p as i64 + 4)) as i32).to_le_bytes());
     }
-    let mut mem = ExecMem::new(a.e.code.len().next_multiple_of(4096))?;
+    let mut mem = ExecMem::named(a.e.code.len().next_multiple_of(4096), "shader JIT")?;
     let ptr = mem.push(&a.e.code)?;
     // SAFETY: freshly generated code with this signature.
     let entry = unsafe { std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut Thread, *mut Ctx) -> u32>(ptr) };

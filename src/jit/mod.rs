@@ -62,7 +62,7 @@ mod imp {
         pub fn new() -> Option<Jit> {
             let empty = CacheEntry { key: CACHE_EMPTY, _pad: 0, body: 0 };
             Some(Jit {
-                mem: ExecMem::new(CODE_SIZE)?,
+                mem: ExecMem::named(CODE_SIZE, "BPMP JIT")?,
                 blocks: IntMap::default(),
                 page_blocks: IntMap::default(),
                 cache: vec![empty; 1 << CACHE_BITS].into_boxed_slice(),
@@ -255,7 +255,7 @@ mod imp {
     impl A64Jit {
         pub fn new() -> Option<A64Jit> {
             Some(A64Jit {
-                mem: ExecMem::new(CODE_SIZE)?,
+                mem: ExecMem::named(CODE_SIZE, "CPU (A64) JIT")?,
                 blocks: Default::default(),
                 page_blocks: Default::default(),
                 htlb: (0..4).map(|_| (0..HTLB_SETS).map(|_| HostTlb::new()).collect()).collect(),
@@ -602,7 +602,7 @@ mod imp {
     impl A9Jit {
         pub fn new() -> Option<A9Jit> {
             Some(A9Jit {
-                mem: ExecMem::new(16 << 20)?,
+                mem: ExecMem::named(16 << 20, "audio DSP JIT")?,
                 blocks: Default::default(),
                 page_blocks: Default::default(),
                 fast: vec![(u32::MAX, false, 0, 0, 0, std::ptr::null()); A9_FAST],
