@@ -200,6 +200,8 @@ pub enum Action {
     Draw { regs: Vec<u32>, cbufs: HashMap<(u32, u32), (u64, u32)>, instance: u32 },
     /// A copy engine transfer.
     Copy(Copy),
+    /// A compute grid launch: the compute class registers at LAUNCH.
+    Compute { regs: Vec<u32> },
 }
 
 /// The inline-to-memory engine (class A140); the 3D and compute classes
@@ -486,7 +488,7 @@ impl Engines {
             self.inline_to_memory(ch, sub, m, v);
             return;
         }
-        if class != MAXWELL_3D && class != DMA_COPY {
+        if class != MAXWELL_3D && class != DMA_COPY && class != COMPUTE {
             // Methods of engines not emulated yet, once each.
             static SEEN: std::sync::Mutex<Option<HashSet<(u32, usize)>>> = std::sync::Mutex::new(None);
             if SEEN.lock().unwrap().get_or_insert_with(HashSet::new).insert((class, m)) || std::env::var_os("SL_GPU_CLASS_LOG").is_some() {
@@ -511,6 +513,9 @@ impl Engines {
         let regs = self.regs.entry((ch, sub)).or_insert_with(|| vec![0; NUM_REGS]);
         regs[m] = v;
         if !is_3d {
+            if class == COMPUTE && m == super::compute::LAUNCH {
+                self.actions.push(Action::Compute { regs: regs.clone() });
+            }
             if class == DMA_COPY && m == COPY_LAUNCH_DMA {
                 let c = Copy::from_regs(regs, v);
                 crate::debug!("GPU: copy {:x?}", c);

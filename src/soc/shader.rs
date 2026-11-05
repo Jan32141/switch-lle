@@ -28,6 +28,76 @@ pub trait Io {
     fn global(&mut self, _addr: u64, out: &mut [u8]) {
         out.fill(0);
     }
+    /// Global memory write (STG, atomics).
+    fn set_global(&mut self, _addr: u64, _data: &[u8]) {}
+    /// A system register (S2R): thread and block IDs, lane masks, clock.
+    fn sreg(&mut self, _n: u32) -> u32 {
+        0
+    }
+    /// Shared memory of the thread's block (LDS / STS / ATOMS).
+    fn shared(&mut self, _addr: u32, out: &mut [u8]) {
+        out.fill(0);
+    }
+    fn set_shared(&mut self, _addr: u32, _data: &[u8]) {}
+    /// The thread's local memory (LDL / STL).
+    fn local(&mut self, _addr: u32, out: &mut [u8]) {
+        out.fill(0);
+    }
+    fn set_local(&mut self, _addr: u32, _data: &[u8]) {}
+}
+
+/// Bytes moved by a load/store size field (U8, S8, U16, S16, 32, 64, 128).
+fn ls_bytes(size: u64) -> usize {
+    match size {
+        0 | 1 => 1,
+        2 | 3 => 2,
+        4 => 4,
+        5 => 8,
+        _ => 16,
+    }
+}
+
+/// Registers from `d` as the bytes a store of `size` writes.
+fn store_bytes(t: &Thread, d: u64, size: u64) -> ([u8; 16], usize) {
+    let n = ls_bytes(size);
+    let mut buf = [0u8; 16];
+    for k in 0..n.div_ceil(4) {
+        buf[4 * k..4 * k + 4].copy_from_slice(&t.x(d + k as u64).to_le_bytes());
+    }
+    (buf, n)
+}
+
+/// Loaded bytes into registers from `d`, sign- or zero-extending small sizes.
+fn load_regs(t: &mut Thread, d: u64, size: u64, buf: &[u8; 16]) {
+    let w = |k: usize| u32::from_le_bytes(buf[4 * k..4 * k + 4].try_into().unwrap());
+    match size {
+        0 => t.set(d, buf[0] as u32),
+        1 => t.set(d, buf[0] as i8 as i32 as u32),
+        2 => t.set(d, u16::from_le_bytes([buf[0], buf[1]]) as u32),
+        3 => t.set(d, i16::from_le_bytes([buf[0], buf[1]]) as i32 as u32),
+        4 => t.set(d, w(0)),
+        _ => {
+            for k in 0..ls_bytes(size) / 4 {
+                t.set(d + k as u64, w(k));
+            }
+        }
+    }
+}
+
+/// An atomic operation's result (the new memory value) for `op` (ADD, MIN,
+/// MAX, INC, DEC, AND, OR, XOR, EXCH, SAFEADD) on 32-bit `old` and `b`.
+fn atom32(op: u64, signed: bool, old: u32, b: u32) -> u32 {
+    match op {
+        0 | 9 => old.wrapping_add(b),
+        1 => if signed { (old as i32).min(b as i32) as u32 } else { old.min(b) },
+        2 => if signed { (old as i32).max(b as i32) as u32 } else { old.max(b) },
+        3 => if old >= b { 0 } else { old + 1 },
+        4 => if old == 0 || old > b { b } else { old - 1 },
+        5 => old & b,
+        6 => old | b,
+        7 => old ^ b,
+        _ => b, // EXCH
+    }
 }
 
 // repr(C): compiled shaders address the fields directly.
@@ -198,7 +268,7 @@ macro_rules! ops {
         }
     };
 }
-ops!(BFI_reg, BFI_rc, BFI_cr, BFI_imm, LEA_hi_reg, LEA_hi_cbuf, LEA_lo_reg, LEA_lo_cbuf, LEA_lo_imm, LOP3_reg, LOP3_cbuf, LOP3_imm, LDG, ALD, AST, BAR, BFE_cbuf, BFE_imm, BFE_reg, BRA, BRK, BRX, DEPBAR, EXIT, F2F_cbuf, F2F_imm, F2F_reg, F2I_cbuf, F2I_imm, F2I_reg, FADD32I, FADD_cbuf, FADD_imm, FADD_reg, FFMA32I, FFMA_cr, FFMA_imm, FFMA_rc, FFMA_reg, FMNMX_cbuf, FMNMX_imm, FMNMX_reg, FMUL32I, FMUL_cbuf, FMUL_imm, FMUL_reg, FSETP_cbuf, FSETP_imm, FSETP_reg, FSET_cbuf, FSET_imm, FSET_reg, I2F_cbuf, I2F_imm, I2F_reg, IADD32I, IADD3_cbuf, IADD3_imm, IADD3_reg, IADD_cbuf, IADD_imm, IADD_reg, ICMP_cr, ICMP_imm, ICMP_rc, ICMP_reg, IMNMX_cbuf, IMNMX_imm, IMNMX_reg, IPA, ISCADD_cbuf, ISCADD_imm, ISCADD_reg, ISETP_cbuf, ISETP_imm, ISETP_reg, ISET_cbuf, ISET_imm, ISET_reg, KIL, LDC, LOP32I, LOP_cbuf, LOP_imm, LOP_reg, MEMBAR, MOV32I, MOV_cbuf, MOV_imm, MOV_reg, MUFU, NOP, PBK, R2P_cbuf, R2P_imm, R2P_reg, RRO_cbuf, RRO_reg, SEL_cbuf, SEL_imm, SEL_reg, SHL_cbuf, SHL_imm, SHL_reg, SHR_cbuf, SHR_imm, SHR_reg, SSY, SYNC, TEX, TEXS);
+ops!(BFI_reg, BFI_rc, BFI_cr, BFI_imm, LEA_hi_reg, LEA_hi_cbuf, LEA_lo_reg, LEA_lo_cbuf, LEA_lo_imm, LOP3_reg, LOP3_cbuf, LOP3_imm, LDG, ALD, AST, BAR, BFE_cbuf, BFE_imm, BFE_reg, BRA, BRK, BRX, DEPBAR, EXIT, F2F_cbuf, F2F_imm, F2F_reg, F2I_cbuf, F2I_imm, F2I_reg, FADD32I, FADD_cbuf, FADD_imm, FADD_reg, FFMA32I, FFMA_cr, FFMA_imm, FFMA_rc, FFMA_reg, FMNMX_cbuf, FMNMX_imm, FMNMX_reg, FMUL32I, FMUL_cbuf, FMUL_imm, FMUL_reg, FSETP_cbuf, FSETP_imm, FSETP_reg, FSET_cbuf, FSET_imm, FSET_reg, I2F_cbuf, I2F_imm, I2F_reg, IADD32I, IADD3_cbuf, IADD3_imm, IADD3_reg, IADD_cbuf, IADD_imm, IADD_reg, ICMP_cr, ICMP_imm, ICMP_rc, ICMP_reg, IMNMX_cbuf, IMNMX_imm, IMNMX_reg, IPA, ISCADD_cbuf, ISCADD_imm, ISCADD_reg, ISETP_cbuf, ISETP_imm, ISETP_reg, ISET_cbuf, ISET_imm, ISET_reg, KIL, LDC, LOP32I, LOP_cbuf, LOP_imm, LOP_reg, MEMBAR, MOV32I, MOV_cbuf, MOV_imm, MOV_reg, MUFU, NOP, PBK, R2P_cbuf, R2P_imm, R2P_reg, RRO_cbuf, RRO_reg, SEL_cbuf, SEL_imm, SEL_reg, SHL_cbuf, SHL_imm, SHL_reg, SHR_cbuf, SHR_imm, SHR_reg, SSY, SYNC, TEX, TEXS, S2R, STG, LDS, STS, LDL, STL, ATOM, ATOMS, RED, XMAD_reg, XMAD_rc, XMAD_cr, XMAD_imm);
 
 /// A program decoded once: its code words (instructions after the program
 /// header, with control words) and each word's opcode name.
@@ -376,6 +446,73 @@ fn run_steps<I: Io + ?Sized>(t: &mut Thread, prog: &Program, io: &mut I, steps: 
         }
     }
     false
+}
+
+/// Where a compute thread is: its next instruction and branch stacks.
+#[derive(Default)]
+pub struct Cursor {
+    pc: usize,
+    ssy: Stack,
+    pbk: Stack,
+}
+
+/// Why `run_to_barrier` returned.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Stop {
+    Exit,
+    Barrier,
+    /// The step limit was hit.
+    Limit,
+}
+
+/// Run a compute thread from `cur` until it exits or reaches a barrier
+/// (BAR), so a block's threads can be stepped past each barrier together.
+pub fn run_to_barrier<I: Io + ?Sized>(t: &mut Thread, prog: &Program, io: &mut I, cur: &mut Cursor, steps: usize) -> Stop {
+    let code = &prog.code[..];
+    for _ in 0..steps {
+        if cur.pc % 4 == 0 {
+            cur.pc += 1;
+        }
+        let Some(&i) = code.get(cur.pc) else { return Stop::Exit };
+        let here = cur.pc;
+        cur.pc += 1;
+        let op = prog.kinds[here];
+        if op == Op::Other {
+            missing(prog.ops[here].unwrap_or("?"), i);
+            continue;
+        }
+        let target = || {
+            let off = ((bits(i, 20, 24) as u32) << 8) as i32 >> 8;
+            ((here as i64 + 1) * 8 + off as i64) as usize / 8
+        };
+        let g = prog.guards[here];
+        if g != ALWAYS && !t.pred(g as u64 & 7, g & 8 != 0) {
+            continue;
+        }
+        match op {
+            Op::EXIT | Op::KIL => return Stop::Exit,
+            Op::BAR => return Stop::Barrier,
+            Op::NOP | Op::DEPBAR | Op::MEMBAR => {}
+            Op::BRA => cur.pc = target(),
+            Op::SSY => cur.ssy.push(target()),
+            Op::PBK => cur.pbk.push(target()),
+            Op::SYNC => match cur.ssy.pop() {
+                Some(t) => cur.pc = t,
+                None => return Stop::Exit,
+            },
+            Op::BRK => match cur.pbk.pop() {
+                Some(t) => cur.pc = t,
+                None => return Stop::Exit,
+            },
+            Op::BRX => {
+                let off = ((bits(i, 20, 24) as u32) << 8) as i32 >> 8;
+                let tgt = (here as i64 + 1) * 8 + off as i64 + t.reg8(i) as i32 as i64;
+                cur.pc = (tgt / 8) as usize;
+            }
+            _ => exec(t, prog, io, here, i, op),
+        }
+    }
+    Stop::Limit
 }
 
 /// One instruction without control flow, for one thread.
@@ -876,6 +1013,117 @@ fn exec<I: Io + ?Sized>(t: &mut Thread, prog: &Program, io: &mut I, here: usize,
                         }
                     }
                 }
+            }
+            Op::S2R => {
+                let v = io.sreg(bits(i, 20, 8) as u32);
+                t.set(d, v);
+            }
+            Op::STG => {
+                // As LDG: Ra (Ra:Ra+1 with .E) + signed 24-bit offset; data from Rd.
+                let ra = bits(i, 8, 8);
+                let base = if ra as usize == RZ {
+                    0
+                } else if bit(i, 45) {
+                    t.x(ra) as u64 | (t.x(ra + 1) as u64) << 32
+                } else {
+                    t.x(ra) as u64
+                };
+                let off = if ra as usize == RZ { bits(i, 20, 24) } else { ((bits(i, 20, 24) << 40) as i64 >> 40) as u64 };
+                let (buf, n) = store_bytes(t, d, bits(i, 48, 3));
+                io.set_global(base.wrapping_add(off), &buf[..n]);
+            }
+            Op::LDS | Op::STS | Op::LDL | Op::STL => {
+                // Ra + signed 24-bit offset into shared / local memory.
+                let off = ((bits(i, 20, 24) << 40) as i64 >> 40) as i32;
+                let addr = t.reg8(i).wrapping_add(off as u32);
+                let size = bits(i, 48, 3);
+                match op {
+                    Op::STS | Op::STL => {
+                        let (buf, n) = store_bytes(t, d, size);
+                        if op == Op::STS { io.set_shared(addr, &buf[..n]) } else { io.set_local(addr, &buf[..n]) }
+                    }
+                    _ => {
+                        let mut buf = [0u8; 16];
+                        let n = ls_bytes(size);
+                        if op == Op::LDS { io.shared(addr, &mut buf[..n]) } else { io.local(addr, &mut buf[..n]) }
+                        load_regs(t, d, size, &buf);
+                    }
+                }
+            }
+            Op::ATOM | Op::RED => {
+                // Global atomics: [Ra (.E: Ra:Ra+1) + signed 20-bit offset]
+                // op= Rb; ATOM returns the old value in Rd. 32-bit sizes only.
+                let (ra, b, e, size, aop, off) = if op == Op::ATOM {
+                    (bits(i, 8, 8), t.x(bits(i, 20, 8)), bit(i, 48), bits(i, 49, 3), bits(i, 52, 4), bits(i, 28, 20))
+                } else {
+                    (bits(i, 8, 8), t.x(d), bit(i, 48), bits(i, 20, 3), bits(i, 23, 3), bits(i, 28, 20))
+                };
+                let base = if ra as usize == RZ {
+                    0
+                } else if e {
+                    t.x(ra) as u64 | (t.x(ra + 1) as u64) << 32
+                } else {
+                    t.x(ra) as u64
+                };
+                let addr = base.wrapping_add(((off << 44) as i64 >> 44) as u64);
+                let mut w = [0u8; 4];
+                io.global(addr, &mut w);
+                let old = u32::from_le_bytes(w);
+                let new = match size {
+                    3 => {
+                        // F32 add (other float ops do not exist).
+                        (f32::from_bits(old) + f32::from_bits(b)).to_bits()
+                    }
+                    _ => atom32(aop, size == 1, old, b),
+                };
+                io.set_global(addr, &new.to_le_bytes());
+                if op == Op::ATOM {
+                    t.set(d, old);
+                }
+            }
+            Op::ATOMS => {
+                // Shared atomics: [Ra + (signed 22-bit offset << 2)] op= Rb.
+                let off = (((bits(i, 30, 22) << 42) as i64 >> 42) << 2) as i32;
+                let addr = t.reg8(i).wrapping_add(off as u32);
+                let mut w = [0u8; 4];
+                io.shared(addr, &mut w);
+                let old = u32::from_le_bytes(w);
+                let new = atom32(bits(i, 52, 4), bits(i, 28, 2) == 1, old, t.x(bits(i, 20, 8)));
+                io.set_shared(addr, &new.to_le_bytes());
+                t.set(d, old);
+            }
+            Op::XMAD_reg | Op::XMAD_rc | Op::XMAD_cr | Op::XMAD_imm => {
+                // 16x16-bit multiply-add: Rd = (half(a) * half(b) [<< 16])
+                // + c (selected), optionally merging b's low half into the
+                // result's high half.
+                let a = t.reg8(i);
+                let (b, c, half_b, psl, mrg, mode) = match op {
+                    Op::XMAD_reg => (t.reg20(i), t.reg39(i), bit(i, 35), bit(i, 36), bit(i, 37), bits(i, 50, 3)),
+                    Op::XMAD_imm => (bits(i, 20, 16) as u32, t.reg39(i), false, bit(i, 36), bit(i, 37), bits(i, 50, 3)),
+                    Op::XMAD_rc => (t.reg39(i), cbuf(io, i), bit(i, 52), false, false, bits(i, 50, 2)),
+                    _ => (cbuf(io, i), t.reg39(i), bit(i, 52), bit(i, 55), bit(i, 56), bits(i, 50, 2)),
+                };
+                let half = |v: u32, hi: bool, signed: bool| -> u32 {
+                    let h = if hi { v >> 16 } else { v & 0xffff };
+                    if signed { h as u16 as i16 as i32 as u32 } else { h }
+                };
+                let ha = half(a, bit(i, 53), bit(i, 48));
+                let hb = half(b, half_b, bit(i, 49));
+                let mut product = ha.wrapping_mul(hb);
+                if psl {
+                    product <<= 16;
+                }
+                let c = match mode {
+                    1 => c & 0xffff,                    // CLO
+                    2 => c >> 16,                       // CHI
+                    4 => (b << 16).wrapping_add(c),     // CBCC
+                    _ => c,                             // plain (CSFU: as plain)
+                };
+                let mut r = product.wrapping_add(c);
+                if mrg {
+                    r = (r & 0xffff) | (b << 16);
+                }
+                t.set(d, r);
             }
             Op::FSET_reg | Op::FSET_cbuf | Op::FSET_imm => {
                 let b = match op {

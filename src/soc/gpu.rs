@@ -348,6 +348,46 @@ fn copy(ctx: &mut Ctx, inst: u64, c: &super::maxwell3d::Copy) {
     release_copy_semaphore(ctx, inst, c);
 }
 
+/// GPU memory through this channel's page tables, for compute grids.
+struct ChannelMem<'a, 'b> {
+    ctx: &'a mut Ctx<'b>,
+    inst: u64,
+}
+
+impl super::compute::GpuMem for ChannelMem<'_, '_> {
+    fn read(&mut self, va: u64, out: &mut [u8]) {
+        gpu_read(self.ctx, self.inst, va, out);
+    }
+    fn write(&mut self, va: u64, data: &[u8]) {
+        gpu_write(self.ctx, self.inst, va, data);
+    }
+}
+
+/// Run a compute launch (see `compute`).
+fn compute(ctx: &mut Ctx, inst: u64, regs: &[u32]) {
+    use super::compute::{self, Launch};
+    let qmd_va = (regs[compute::LAUNCH_DESC_ADDRESS] as u64) << 8;
+    let mut raw = [0u8; 256];
+    gpu_read(ctx, inst, qmd_va, &mut raw);
+    let qmd: [u32; 64] = std::array::from_fn(|k| u32::from_le_bytes(raw[4 * k..4 * k + 4].try_into().unwrap()));
+    let launch = Launch::new(&qmd, regs);
+    let mut mem = ChannelMem { ctx, inst };
+    let code = compute::read_program(&mut mem, launch.program);
+    let prog = super::shader::Program::new(code);
+    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let k = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if k < 16 || k.is_power_of_two() {
+        let mut names: Vec<&str> = prog.insns().filter_map(|(_, n)| n).collect();
+        names.sort_unstable();
+        names.dedup();
+        crate::info!(
+            "GPU compute #{}: grid {:?} x block {:?}, program {:#x} ({} words: {}), shared {} bytes, cbufs {:x?}",
+            k, launch.grid, launch.block, launch.program, prog.code.len(), names.join(" "), launch.shared_bytes, launch.cbufs
+        );
+    }
+    compute::run(&mut mem, &launch, &prog);
+}
+
 fn release_copy_semaphore(ctx: &mut Ctx, inst: u64, c: &super::maxwell3d::Copy) {
     if let Some((va, payload, four)) = c.semaphore {
         let mut data = payload.to_le_bytes().to_vec();
@@ -370,6 +410,7 @@ impl GpuBack {
                 super::maxwell3d::Action::Fill { va, size, pattern } => gpu_fill(ctx, inst, va, size, &pattern),
                 super::maxwell3d::Action::Draw { regs, cbufs, instance } => self.renderer.draw(ctx, inst, &regs, &cbufs, instance),
                 super::maxwell3d::Action::Copy(c) => copy(ctx, inst, &c),
+                super::maxwell3d::Action::Compute { regs } => compute(ctx, inst, &regs),
             }
         }
         if std::mem::take(&mut self.engines.overlay_drawn) {
