@@ -1067,6 +1067,31 @@ impl Renderer {
         self.page_gens = gens;
     }
 
+    /// A fill just wrote `pattern` over `size` bytes at `va`: a resident
+    /// target it covers whole with one repeated 4-byte pixel (a clear) is
+    /// cleared on the GPU too and stays current; one it touches otherwise
+    /// becomes stale (its pages were written).
+    pub fn after_fill(&mut self, ctx: &mut Ctx, va: u64, size: u64, pattern: &[u8]) {
+        let Some(res) = self.resident.get_mut(&va) else { return };
+        let HostGpu::On(gl) = &mut self.host_gpu else { return };
+        let rt = res.rt;
+        let pixel: Option<[u8; 4]> = match pattern.len() {
+            1 => Some([pattern[0]; 4]),
+            4 => Some([pattern[0], pattern[1], pattern[2], pattern[3]]),
+            n if n % 4 == 0 && pattern.chunks_exact(4).all(|c| c == &pattern[..4]) => Some([pattern[0], pattern[1], pattern[2], pattern[3]]),
+            _ => None,
+        };
+        let (Some(p), true) = (pixel, size >= rt.size() && res.dirty.is_none()) else { return };
+        // Stored bytes are R, G, B, A (B, G, R, A for the BGRA formats).
+        let c = |k: usize| p[k] as f32 / 255.0;
+        let rgba = if matches!(rt.format, 0xcf | 0xd0) { [c(2), c(1), c(0), c(3)] } else { [c(0), c(1), c(2), c(3)] };
+        gl.clear_resident(rt.va, rt.pixels_wide(), rt.height, rgba);
+        let mut gens = std::mem::take(&mut self.page_gens);
+        let pages = phys_pages(ctx, res.inst, rt.va, rt.size());
+        res.watched = gens.watch(ctx, pages);
+        self.page_gens = gens;
+    }
+
     pub fn draw(&mut self, ctx: &mut Ctx, inst: u64, regs: &[u32], cbufs: &HashMap<(u32, u32), (u64, u32)>, instance: u32) {
         let started = std::time::Instant::now();
         self.draw_inner(ctx, inst, regs, cbufs, instance);

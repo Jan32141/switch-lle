@@ -475,7 +475,10 @@ impl GpuBack {
                 // A pattern as long as the fill is data (constant buffer
                 // uploads): write it as is.
                 super::maxwell3d::Action::Fill { va, size, pattern } if pattern.len() as u64 == size => gpu_write(ctx, inst, va, &pattern),
-                super::maxwell3d::Action::Fill { va, size, pattern } => gpu_fill(ctx, inst, va, size, &pattern),
+                super::maxwell3d::Action::Fill { va, size, pattern } => {
+                    gpu_fill(ctx, inst, va, size, &pattern);
+                    self.renderer.after_fill(ctx, va, size, &pattern);
+                }
                 super::maxwell3d::Action::Draw { regs, cbufs, instance } => self.renderer.draw(ctx, inst, &regs, &cbufs, instance),
                 super::maxwell3d::Action::Copy(c) => copy(ctx, inst, &c),
                 super::maxwell3d::Action::Compute { regs } => compute(ctx, inst, &regs),

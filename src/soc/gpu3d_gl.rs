@@ -280,6 +280,18 @@ impl GlRenderer {
         }
     }
 
+    /// Clear the GPU copy of the render target at `va` to `rgba` (0..1).
+    pub fn clear_resident(&mut self, va: u64, w: u32, h: u32, rgba: [f32; 4]) {
+        let (_, fbo) = self.resident_target(va, w, h);
+        let gl = &self.h.gl;
+        unsafe {
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
+            (gl.disable)(GL_SCISSOR_TEST);
+            (gl.clear_color)(rgba[0], rgba[1], rgba[2], rgba[3]);
+            (gl.clear)(0x4000); // GL_COLOR_BUFFER_BIT
+        }
+    }
+
     /// Read a box (x0..x1, y0..y1) of the GPU copy of the render target at
     /// `va` back, linear, 4 bytes a pixel.
     pub fn read_back(&mut self, va: u64, w: u32, h: u32, bgra: bool, b: (u32, u32, u32, u32)) -> Vec<u8> {
