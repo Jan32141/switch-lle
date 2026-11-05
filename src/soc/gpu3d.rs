@@ -208,20 +208,53 @@ fn resident_after_cpu_draw(gl: &mut gl::GlRenderer, res: &mut Resident, in_step:
     if !in_step || res.dirty.is_some() || x0 >= x1 || y0 >= y1 {
         return;
     }
-    let bw = x1 - x0;
     let mut px = vec![0u8; ((x1 - x0) * (y1 - y0) * 4) as usize];
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let o = rt.offset(x, y) as usize;
-            let i = (((y - y0) * bw + (x - x0)) * 4) as usize;
-            if let Some(s) = surf.get(o..o + 4) {
-                px[i..i + 4].copy_from_slice(s);
-            }
-        }
-    }
+    copy_box_from_target(&rt, (x0, x1, y0, y1), surf, &mut px);
     gl.upload_box(rt.va, rt.pixels_wide(), rt.height, matches!(rt.format, 0xcf | 0xd0), (x0, x1, y0, y1), &px);
     let pages = phys_pages(ctx, res.inst, rt.va, rt.size());
     res.watched = gens.watch(ctx, pages);
+}
+
+/// Copy a linear box of 4-byte pixels into a render target's memory
+/// layout: one address per 4 pixels (16-byte runs are contiguous inside a
+/// GOB), a whole row at once when pitch-linear.
+fn copy_box_into_target(rt: &RenderTarget, (x0, x1, y0, y1): (u32, u32, u32, u32), px: &[u8], buf: &mut [u8]) {
+    let bw = (x1 - x0) as usize;
+    let step = if rt.pitch_linear() { x1 - x0 } else { 4 };
+    for y in y0..y1 {
+        let row = (y - y0) as usize * bw * 4;
+        let mut x = x0;
+        while x < x1 {
+            let end = if rt.pitch_linear() { x1 } else { ((x / step) + 1) * step }.min(x1);
+            let n = (end - x) as usize * 4;
+            let o = rt.offset(x, y) as usize;
+            let i = row + (x - x0) as usize * 4;
+            if let (Some(d), Some(s)) = (buf.get_mut(o..o + n), px.get(i..i + n)) {
+                d.copy_from_slice(s);
+            }
+            x = end;
+        }
+    }
+}
+
+/// The reverse: a box of a render target's memory as linear pixels.
+fn copy_box_from_target(rt: &RenderTarget, (x0, x1, y0, y1): (u32, u32, u32, u32), mem: &[u8], px: &mut [u8]) {
+    let bw = (x1 - x0) as usize;
+    let step = if rt.pitch_linear() { x1 - x0 } else { 4 };
+    for y in y0..y1 {
+        let row = (y - y0) as usize * bw * 4;
+        let mut x = x0;
+        while x < x1 {
+            let end = if rt.pitch_linear() { x1 } else { ((x / step) + 1) * step }.min(x1);
+            let n = (end - x) as usize * 4;
+            let o = rt.offset(x, y) as usize;
+            let i = row + (x - x0) as usize * 4;
+            if let (Some(s), Some(d)) = (mem.get(o..o + n), px.get_mut(i..i + n)) {
+                d.copy_from_slice(s);
+            }
+            x = end;
+        }
+    }
 }
 
 /// Write a resident target's dirty box back to guest memory.
@@ -235,19 +268,14 @@ fn flush_one(gl: &mut gl::GlRenderer, res: &mut Resident, ctx: &mut Ctx, gens: &
     let size = rt.size() as usize;
     let spans = rt_spans(&rt, (x0 as i32, x1 as i32, y0 as i32, y1 as i32), size);
     let mut buf = vec![0u8; size];
-    for &(o, n) in &spans {
-        gpu_read(ctx, res.inst, rt.va + o as u64, &mut buf[o..o + n]);
-    }
-    let bw = x1 - x0;
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let o = rt.offset(x, y) as usize;
-            let i = (((y - y0) * bw + (x - x0)) * 4) as usize;
-            if let (Some(d), Some(s)) = (buf.get_mut(o..o + 4), px.get(i..i + 4)) {
-                d.copy_from_slice(s);
-            }
+    // Bytes of the touched GOBs / rows outside the box are kept (read
+    // first) unless the box is the whole target.
+    if (x0, x1, y0, y1) != (0, w, 0, h) {
+        for &(o, n) in &spans {
+            gpu_read(ctx, res.inst, rt.va + o as u64, &mut buf[o..o + n]);
         }
     }
+    copy_box_into_target(&rt, (x0, x1, y0, y1), &px, &mut buf);
     for &(o, n) in &spans {
         gpu_write(ctx, res.inst, rt.va + o as u64, &buf[o..o + n]);
     }
@@ -1472,15 +1500,7 @@ impl Renderer {
                         let mut raw = vec![0u8; size];
                         gpu_read(io.ctx, inst, rt.va, &mut raw);
                         let mut px = vec![0u8; (w * h * 4) as usize];
-                        for y in 0..h {
-                            for x in 0..w {
-                                let o = rt.offset(x, y) as usize;
-                                let i = ((y * w + x) * 4) as usize;
-                                if let Some(src) = raw.get(o..o + 4) {
-                                    px[i..i + 4].copy_from_slice(src);
-                                }
-                            }
-                        }
+                        copy_box_from_target(&rt, (0, w, 0, h), &raw, &mut px);
                         gl.upload(rt.va, w, h, bgra, &px);
                         let pages = phys_pages(io.ctx, inst, rt.va, size as u64);
                         res.watched = io.gens.watch(io.ctx, pages);
@@ -1539,8 +1559,16 @@ impl Renderer {
                 }
             }
         }
+        if resident_enabled() && self.host_gpu.keeps_targets() && self.resident.contains_key(&rt.va) && xlo < xhi && ylo < yhi {
+            let ps_hash = data_hash(as_bytes(&ps.code));
+            note_skip(format!(
+                "(not a skip) draw into a GPU-resident target done on the CPU: pixel shader {:016x} ({} instructions), {} bytes per pixel, box {}..{} x {}..{}",
+                ps_hash, ps.code.len(), rt.bytes_per_pixel(), xlo, xhi, ylo, yhi
+            ));
+        }
         // Drawn on the CPU (or not at all): the GPU copy goes to memory first.
-        if let (Some(res), HostGpu::On(gl)) = (self.resident.get_mut(&rt.va), &mut self.host_gpu) {
+        // (A draw covering nothing writes nothing: no need.)
+        if let (Some(res), HostGpu::On(gl), true) = (self.resident.get_mut(&rt.va), &mut self.host_gpu, xlo < xhi && ylo < yhi) {
             if res.dirty.is_some() {
                 self.res_stats[7] += flush_one(gl, res, io.ctx, io.gens);
                 self.res_stats[5] += 1;
