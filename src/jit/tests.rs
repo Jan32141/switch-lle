@@ -634,3 +634,30 @@ fn a64_fused_aes_rounds_match_interpreter() {
         a64_compare(&code, seed, false);
     }
 }
+
+/// SQRSHRN / SQRSHRN2 (64 -> 32 bits, every shift; saturating cases go
+/// to the interpreter) and RBIT (32 and 64 bit).
+#[test]
+fn a64_sqrshrn_and_rbit_match_interpreter() {
+    for seed in 1..600u64 {
+        let mut rng = Rng(seed.wrapping_mul(0xd134_2543_de82_ef95).wrapping_add(11));
+        let mut code = Vec::new();
+        for _ in 0..2 + rng.below(10) {
+            let (d, n) = (rng.below(32), rng.below(32));
+            if rng.below(3) == 0 {
+                // MOVI Vn.2D, #imm (bytes 00 / ff): small values that do not
+                // saturate when narrowed.
+                let imm = rng.below(256);
+                code.push(0x6f00_e400 | (imm >> 5) << 16 | (imm & 31) << 5 | n);
+            }
+            if rng.below(3) == 0 {
+                code.push(0x5ac0_0000 | (rng.below(2) << 31) | (n << 5) | d);
+            } else {
+                let imm7 = 32 + rng.below(32);
+                code.push(0x0f00_9c00 | (rng.below(2) << 30) | (imm7 << 16) | (n << 5) | d);
+            }
+        }
+        code.push(A64_HLT);
+        a64_compare(&code, seed, false);
+    }
+}

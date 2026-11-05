@@ -1170,6 +1170,50 @@ impl Translator<'_> {
             Umov,
             Rev32,
         }
+        // SQRSHRN / SQRSHRN2 Vd.2S/4S, Vn.2D, #shift: each 64-bit element
+        // shifted right with rounding, narrowed to 32 bits. Only when
+        // neither element saturates (else the interpreter, which also sets
+        // FPSR.QC).
+        if i & 0xbfe0_fc00 == 0x0f20_9c00 {
+            let sh = (64 - bits(i, 22, 16)) as u8; // 1..=32
+            let slow = self.fp_guard();
+            let e = &mut self.e;
+            let mut sat = Vec::new();
+            for lane in 0..2 {
+                e.load64(RAX, RBX, v(rn) + 8 * lane);
+                // (x >> (sh - 1) + 1) >> 1 without overflowing.
+                if sh > 1 {
+                    e.shift_ri64(Shift::Sar, RAX, sh - 1);
+                }
+                e.mov_rr(RCX, RAX);
+                e.alu_ri(Alu::And, RCX, 1);
+                e.shift_ri64(Shift::Sar, RAX, 1);
+                e.alu_rr64(Alu::Add, RAX, RCX);
+                e.movsxd_rr(RCX, RAX);
+                e.alu_rr64(Alu::Cmp, RCX, RAX);
+                sat.push(e.jcc_fwd(cc::NE));
+                if lane == 0 {
+                    e.mov_rr(RDX, RAX);
+                }
+            }
+            e.shift_ri64(Shift::Shl, RAX, 32);
+            e.alu_rr64(Alu::Or, RAX, RDX);
+            if q {
+                e.store64(RBX, v(rd) + 8, RAX);
+            } else {
+                e.store64(RBX, v(rd), RAX);
+                e.alu_rr(Alu::Xor, RCX, RCX);
+                e.store64(RBX, v(rd) + 8, RCX);
+            }
+            let done = e.jmp_fwd();
+            e.bind(slow);
+            for l in sat {
+                e.bind(l);
+            }
+            self.interp(i, pc, idx, false);
+            self.e.bind(done);
+            return Some(Flow::Continue);
+        }
         // SMULL / UMULL (2) by element, 32-bit elements: Vd.2D = Vn.2S
         // (upper half for the 2 form) * Vm.S[index] (pmuldq / pmuludq on
         // the dwords at positions 0 and 2).
@@ -1534,7 +1578,7 @@ impl Translator<'_> {
             self.st(rd, RAX, false, sf);
             return Some(Flow::Continue);
         }
-        // REV16 is left to the interpreter; REV (32/64), REV32 (64), CLZ
+        // REV16 is left to the interpreter; RBIT, REV (32/64), REV32 (64), CLZ
         if i & 0x7fff_e000 == 0x5ac0_0000 {
             let (rn, rd) = (bits(i, 9, 5), bits(i, 4, 0));
             let opc = bits(i, 12, 10);
@@ -1547,6 +1591,21 @@ impl Translator<'_> {
                     self.ld(RAX, rn, false);
                     self.e.bswap(RAX, true);
                     self.e.shift_ri64(Shift::Ror, RAX, 32);
+                }
+                (_, 0) => {
+                    // RBIT: bytes reversed, then the bits of each byte.
+                    self.ld(RAX, rn, false);
+                    let e = &mut self.e;
+                    e.bswap(RAX, sf);
+                    for (k, m) in [(4u8, 0x0f0f_0f0f_0f0f_0f0fu64), (2, 0x3333_3333_3333_3333), (1, 0x5555_5555_5555_5555)] {
+                        e.mov_ri64(RDX, m);
+                        e.mov_rr64(RCX, RAX);
+                        e.shift_ri64(Shift::Shr, RCX, k);
+                        e.alu_rr64(Alu::And, RCX, RDX);
+                        e.alu_rr64(Alu::And, RAX, RDX);
+                        e.shift_ri64(Shift::Shl, RAX, k);
+                        e.alu_rr64(Alu::Or, RAX, RCX);
+                    }
                 }
                 (_, 4) if host_lzcnt() => {
                     self.ld(RCX, rn, false);

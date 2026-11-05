@@ -74,6 +74,14 @@ pub struct Machine {
     adsp_left: u64,
 }
 
+/// Instructions the DSP thread runs between looks at its stop flag
+/// (SL_ADSP_CHUNK, default 128): the CPUs wait up to this long for it at
+/// the end of each quantum.
+fn adsp_chunk() -> u64 {
+    static C: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("SL_ADSP_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(128))
+}
+
 impl Machine {
     pub fn new(mariko: bool, dram_size: u64) -> Machine {
         let mut bpmp = Arm7::new();
@@ -280,9 +288,9 @@ impl Machine {
             w.view.pd = self.bus.dev.mc.smmu_client_pd(crate::soc::mc::MC_SMMU_APE_ASID).map(|p| p[0]);
             w.view.gen = self.bus.dev.mc.smmu_gen;
             #[cfg(all(target_arch = "x86_64", unix))]
-            w.start(&mut self.adsp, &mut self.a9_jit, budget, self.slice);
+            w.start(&mut self.adsp, &mut self.a9_jit, budget, adsp_chunk());
             #[cfg(not(all(target_arch = "x86_64", unix)))]
-            w.start(&mut self.adsp, budget, self.slice);
+            w.start(&mut self.adsp, budget, adsp_chunk());
             self.adsp_left = quantum;
         }
 
