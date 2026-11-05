@@ -1131,6 +1131,45 @@ impl Translator<'_> {
             self.e.bind(done);
             return Some(Flow::Continue);
         }
+        // FCMP / FCMPE (with a register or #0.0), single and double: ucomisd
+        // (singles widened exactly first), NZCV as the interpreter sets
+        // them: equal 0110, less 1000, greater 0010, unordered 0011.
+        if i & 0xff20_fc07 == 0x1e20_2000 && ftype <= 1 {
+            let slow = self.fp_guard();
+            let e = &mut self.e;
+            if ftype == 0 {
+                e.movd_load(XMM0, RBX, v(rn));
+                e.sse_rr(0xf3, 0x5a, XMM0, XMM0); // cvtss2sd
+            } else {
+                e.movq_load(XMM0, RBX, v(rn));
+            }
+            if bit(i, 3) {
+                e.pop_rr(0xef, XMM1, XMM1); // pxor: 0.0
+            } else if ftype == 0 {
+                e.movd_load(XMM1, RBX, v(rm));
+                e.sse_rr(0xf3, 0x5a, XMM1, XMM1);
+            } else {
+                e.movq_load(XMM1, RBX, v(rm));
+            }
+            e.pop_rr(0x2e, XMM0, XMM1); // ucomisd xmm0, xmm1
+            e.setcc(cc::B, R8); // less or unordered
+            e.setcc(cc::E, R9); // equal or unordered
+            e.setcc(cc::AE, R10); // greater or equal
+            e.setcc(cc::P, R11); // unordered
+            e.setcc(cc::NP, RCX);
+            e.alu_rr(Alu::And, R8, RCX); // N: less
+            e.alu_rr(Alu::And, R9, RCX); // Z: equal
+            e.alu_rr(Alu::Or, R10, R11); // C: not less
+            e.store8(RBX, OFF_N, R8);
+            e.store8(RBX, OFF_Z, R9);
+            e.store8(RBX, OFF_C, R10);
+            e.store8(RBX, OFF_V, R11);
+            let done = self.e.jmp_fwd();
+            self.e.bind(slow);
+            self.interp(i, pc, idx, false);
+            self.e.bind(done);
+            return Some(Flow::Continue);
+        }
         let op = if i & 0x9f20_fc00 == 0x0e20_1c00 && !(bit(i, 29) && bits(i, 23, 22) != 0) {
             Op::Logic(bit(i, 29), bits(i, 23, 22))
         } else if i & 0x9f20_fc00 == 0x0e20_8400 && (q || bits(i, 23, 22) != 3) {

@@ -30,6 +30,8 @@ pub mod cc {
     pub const BE: u8 = 0x6;
     pub const A: u8 = 0x7;
     pub const S: u8 = 0x8;
+    pub const P: u8 = 0xa; // PF = 1 (unordered after ucomis*)
+    pub const NP: u8 = 0xb;
     pub const NS: u8 = 0x9;
     pub const L: u8 = 0xc;
     pub const GE: u8 = 0xd;
