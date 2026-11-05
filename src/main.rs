@@ -626,7 +626,7 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
     let gpu_stats = |m: &switch_lle::machine::Machine| {
         let b = m.bus.dev.gpu.back();
         let r = &b.renderer;
-        (r.draws, r.pixels, r.draw_ns, r.memo_hits, r.stage_ns, r.setup_ns)
+        (r.draws, r.pixels, r.draw_ns, r.memo_hits, r.stage_ns, r.setup_ns, r.res_stats)
     };
     let mut last_gpu = gpu_stats(&m);
     loop {
@@ -659,6 +659,13 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                 switch_lle::soc::gpu::GMMU_INVALIDATES.load(std::sync::atomic::Ordering::Relaxed),
                 switch_lle::soc::gpu::WAIT_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9 / dt * 100.0
             );
+            let rs = (0..8).map(|k| g.6[k] - last_gpu.6[k]).collect::<Vec<_>>();
+            if rs[0] + rs[1] + rs[4] + rs[5] + rs[6] > 0 {
+                eprintln!(
+                    "[gpu  ] on the graphics card: {} draws ({:.0}% of host time in GL draw calls), {} uploads ({:.0}%), write-backs {} for textures + {} for CPU draws + {} at kicks ({:.0}%)",
+                    rs[0], rs[3] as f64 / 1e9 / dt * 100.0, rs[1], rs[2] as f64 / 1e9 / dt * 100.0, rs[4], rs[5], rs[6], rs[7] as f64 / 1e9 / dt * 100.0
+                );
+            }
             last_gpu = g;
             // Buffered [info] lines would otherwise lag behind this line.
             switch_lle::log::flush();

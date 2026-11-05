@@ -268,6 +268,18 @@ impl GlRenderer {
         }
     }
 
+    /// Replace a box (x0..x1, y0..y1) of the GPU copy of the render target
+    /// at `va` with `pixels` (linear, the box's size, 4 bytes each).
+    pub fn upload_box(&mut self, va: u64, w: u32, h: u32, bgra: bool, b: (u32, u32, u32, u32), pixels: &[u8]) {
+        let (tex, _) = self.resident_target(va, w, h);
+        let (x0, x1, y0, y1) = b;
+        let gl = &self.h.gl;
+        unsafe {
+            (gl.bind_texture)(GL_TEXTURE_2D, tex);
+            (gl.tex_sub_image_2d)(GL_TEXTURE_2D, 0, x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32, if bgra { GL_BGRA } else { GL_RGBA }, GL_UNSIGNED_BYTE, pixels.as_ptr() as *const c_void);
+        }
+    }
+
     /// Read a box (x0..x1, y0..y1) of the GPU copy of the render target at
     /// `va` back, linear, 4 bytes a pixel.
     pub fn read_back(&mut self, va: u64, w: u32, h: u32, bgra: bool, b: (u32, u32, u32, u32)) -> Vec<u8> {
