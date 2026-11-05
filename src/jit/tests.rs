@@ -364,6 +364,20 @@ fn a64_setup(code: &[u32], seed: u64, jit: bool, mem: bool) -> Machine {
     }
     c.sp_el[3] = ((rng.next() as u64) << 32) | rng.next() as u64;
     c.set_nzcv((rng.next() as u64) << 28);
+    // Vector registers: random, with some small and some special floats.
+    for v in c.vreg.iter_mut() {
+        let w = |r: &mut Rng| -> u32 {
+            match r.below(8) {
+                0 => f32::NAN.to_bits(),
+                1 => 0x8000_0000,
+                2 => (r.below(200) as f32 - 100.0).to_bits(),
+                _ => r.next(),
+            }
+        };
+        *v = (0..4).fold(0u128, |a, k| a | (w(&mut rng) as u128) << (32 * k));
+    }
+    // FP/SIMD enabled at every EL (CPACR_EL1.FPEN = 3, no CPTR traps).
+    c.cpacr_el1 = 3 << 20;
     if mem {
         for n in 0..4 {
             c.x[n] = A64_DATA + (rng.below(0x400) as u64) * 8 + n as u64 * 0x1ff8;
@@ -392,6 +406,9 @@ fn a64_compare(code: &[u32], seed: u64, mem: bool) {
     }
     assert_eq!(ca.sp_el, cb.sp_el, "seed {}: sp differs", seed);
     assert_eq!(ca.nzcv(), cb.nzcv(), "seed {}: nzcv differs\ncode {:08x?}", seed, code);
+    for n in 0..32 {
+        assert_eq!(ca.vreg[n], cb.vreg[n], "seed {}: v{} differs\ncode {:08x?}", seed, n, code);
+    }
     assert_eq!(ca.pc, cb.pc, "seed {}: pc differs", seed);
     assert_eq!(ca.instructions, cb.instructions, "seed {}: instruction count differs", seed);
     assert!(b.a64_jit.as_ref().unwrap().blocks_compiled > 0, "seed {}: nothing was translated", seed);
@@ -463,6 +480,76 @@ fn a64_stores_with_a_reservation_armed() {
     // stxr w7, x8, [x1] (succeeds); ldxr x9, [x1]; str x10, [x1] (the
     // reserved granule); stxr w11, x12, [x1]; hlt #0
     let code = [0xc85f_7c25, 0xf900_0046, 0xc807_7c28, 0xc85f_7c29, 0xf900_002a, 0xc80b_7c2c, 0xd440_0000];
+    for seed in 0..16 {
+        a64_compare(&code, seed, true);
+    }
+}
+
+/// Instructions the JIT compiles natively since the HOME-menu profile
+/// (vector constants, scalar FP, FCMP, long multiply by element, BFM,
+/// plain system registers, PRFM), with random registers and fields.
+fn random_new_native(rng: &mut Rng) -> u32 {
+    let r = |rng: &mut Rng| rng.below(31);
+    let v = |rng: &mut Rng| rng.below(32);
+    match rng.below(9) {
+        // MOVI / MVNI / FMOV (vector, immediate)
+        0 => loop {
+            let i = 0x0f00_0400 | rng.below(2) << 30 | rng.below(2) << 29 | rng.below(8) << 16 | rng.below(16) << 12 | rng.below(32) << 5 | v(rng);
+            // Only defined encodings (MOVI/MVNI/FMOV and the ORR/BIC forms).
+            let (q, op, cmode) = (i >> 30 & 1, i >> 29 & 1, i >> 12 & 15);
+            if !(cmode == 15 && op == 1 && q == 0) {
+                break i;
+            }
+        },
+        // FMUL / FDIV / FADD / FSUB / FMOV (scalar, S or D)
+        1 => {
+            let op = [0x0800, 0x1800, 0x2800, 0x3800, 0x4000][rng.below(5) as usize];
+            let rm = if op == 0x4000 { 0 } else { v(rng) };
+            0x1e20_0000 | rng.below(2) << 22 | rm << 16 | op | v(rng) << 5 | v(rng)
+        }
+        // FCMP / FCMPE (register or #0.0)
+        2 => {
+            let zero = rng.below(2);
+            0x1e20_2000 | rng.below(2) << 22 | if zero == 1 { 0 } else { v(rng) << 16 } | v(rng) << 5 | (zero << 3 | rng.below(2) << 4)
+        }
+        // SMULL / UMULL (2) by element, 32-bit elements
+        3 => 0x0f80_a000 | rng.below(2) << 30 | rng.below(2) << 29 | rng.below(2) << 21 | v(rng) << 16 | rng.below(2) << 11 | v(rng) << 5 | v(rng),
+        // BFM, 32 or 64 bits
+        4 => {
+            let sf = rng.below(2);
+            let lim = if sf == 1 { 64 } else { 32 };
+            (sf << 31) | 0x3300_0000 | (sf << 22) | rng.below(lim) << 16 | rng.below(lim) << 10 | r(rng) << 5 | r(rng)
+        }
+        // MRS / MSR NZCV
+        5 => if rng.below(2) == 0 { 0xd53b_4200 | r(rng) } else { 0xd51b_4200 | r(rng) },
+        // MRS / MSR ELR_EL1, SPSR_EL1, ELR_EL3, SPSR_EL3 (the tests run at EL3)
+        6 => {
+            let reg = [0x4020, 0x4000, 0x6_4020 , 0x6_4000][rng.below(4) as usize];
+            (if rng.below(2) == 0 { 0xd538_0000 } else { 0xd518_0000 }) | reg << 0 | r(rng)
+        }
+        // PRFM (immediate)
+        7 => 0xf980_0000 | rng.below(4096) << 10 | r(rng) << 5 | rng.below(32),
+        // plain ALU filler so the block is more than the new instructions
+        _ => 0x8b00_0000 | r(rng) << 16 | r(rng) << 5 | r(rng),
+    }
+}
+
+#[test]
+fn a64_new_native_instructions_match_interpreter() {
+    for seed in 1..3000u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d).wrapping_add(17));
+        let n = 2 + rng.below(30);
+        let mut code: Vec<u32> = (0..n).map(|_| random_new_native(&mut rng)).collect();
+        code.push(A64_HLT);
+        a64_compare(&code, seed, false);
+    }
+}
+
+#[test]
+fn a64_byte_and_halfword_exclusives_compiled() {
+    // ldaxrh w5, [x1]; add w5, w5, #1; stlxrh w7, w5, [x1];
+    // ldxrb w9, [x2]; stxrb w11, w9, [x2]; hlt #0
+    let code = [0x485f_fc25, 0x1100_04a5, 0x4807_fc25, 0x085f_7c49, 0x080b_7c49, 0xd440_0000];
     for seed in 0..16 {
         a64_compare(&code, seed, true);
     }

@@ -827,7 +827,7 @@ impl Translator<'_> {
     }
 
     fn load_exclusive(&mut self, i: u32, pc: u64, idx: u32) -> Flow {
-        let size = if bit(i, 30) { 8 } else { 4 };
+        let size = 1u32 << bits(i, 31, 30);
         let mut slow = self.excl_address(i, size);
         slow.extend(self.fast_access(size, false));
         self.excl_granule(0);
@@ -845,7 +845,7 @@ impl Translator<'_> {
     }
 
     fn store_exclusive(&mut self, i: u32, pc: u64, idx: u32) -> Flow {
-        let size = if bit(i, 30) { 8 } else { 4 };
+        let size = 1u32 << bits(i, 31, 30);
         let mut slow = self.excl_address(i, size);
         slow.extend(self.fast_access_with(size, true, false));
         self.excl_granule(OFF_HTLB_W);
@@ -1127,6 +1127,29 @@ impl Translator<'_> {
             Umov,
             Rev32,
         }
+        // SMULL / UMULL (2) by element, 32-bit elements: Vd.2D = Vn.2S
+        // (upper half for the 2 form) * Vm.S[index] (pmuldq / pmuludq on
+        // the dwords at positions 0 and 2).
+        if i & 0x9fc0_f400 == 0x0f80_a000 && (bit(i, 29) || host_sse41()) {
+            let (u, index) = (bit(i, 29), (bits(i, 11, 11) << 1) | bits(i, 21, 21));
+            let slow = self.fp_guard();
+            let e = &mut self.e;
+            e.movdqu_load(XMM0, RBX, v(rn));
+            e.pshufd(XMM0, XMM0, if q { 0xfa } else { 0x50 }); // [a, _, b, _]
+            e.movdqu_load(XMM1, RBX, v(rm));
+            e.pshufd(XMM1, XMM1, (index * 0x55) as u8); // broadcast Vm.S[index]
+            if u {
+                e.pop_rr(0xf4, XMM0, XMM1); // pmuludq
+            } else {
+                e.sse38_rr(0x28, XMM0, XMM1); // pmuldq
+            }
+            e.movdqu_store(RBX, v(rd), XMM0);
+            let done = self.e.jmp_fwd();
+            self.e.bind(slow);
+            self.interp(i, pc, idx, false);
+            self.e.bind(done);
+            return Some(Flow::Continue);
+        }
         // MOVI / MVNI / FMOV (vector, immediate): a constant.
         if let Some(val) = crate::cpu::a64::movi_value(i) {
             let slow = self.fp_guard();
@@ -1153,13 +1176,26 @@ impl Translator<'_> {
             let e = &mut self.e;
             let load = |e: &mut Emitter, x: u8, r: u32| if ftype == 0 { e.movd_load(x, RBX, v(r)) } else { e.movq_load(x, RBX, v(r)) };
             load(e, XMM0, rn);
+            let mut nan = None;
             if fp2 {
                 load(e, XMM1, rm);
                 let op = [0x59, 0x5e, 0x58, 0x5c][bits(i, 13, 12) as usize]; // mul, div, add, sub
                 e.sse_rr(if ftype == 0 { 0xf3 } else { 0xf2 }, op, XMM0, XMM1);
+                // A NaN result: which NaN comes out is the interpreter's
+                // call (operand order, default NaN): take its path.
+                if ftype == 0 {
+                    e.sse_rr(0xf3, 0x5a, 2, XMM0); // cvtss2sd xmm2, xmm0
+                    e.pop_rr(0x2e, 2, 2);
+                } else {
+                    e.pop_rr(0x2e, XMM0, XMM0);
+                }
+                nan = Some(e.jcc_fwd(cc::P));
             }
             e.movdqu_store(RBX, v(rd), XMM0);
             let done = self.e.jmp_fwd();
+            if let Some(l) = nan {
+                self.e.bind(l);
+            }
             self.e.bind(slow);
             self.interp(i, pc, idx, false);
             self.e.bind(done);
@@ -1347,11 +1383,11 @@ impl Translator<'_> {
             let ldr = (i & 0xc000_0000) | 0x3900_0000 | (i & 0x0040_0000) | (i & 0x3ff);
             return self.ldst(ldr, pc, idx);
         }
-        // LDXR / LDAXR, STXR / STLXR (32 and 64 bits, one register).
-        if i & 0x3fff_7c00 == 0x085f_7c00 && bit(i, 31) {
+        // LDXR / LDAXR, STXR / STLXR (8, 16, 32 and 64 bits, one register).
+        if i & 0x3fff_7c00 == 0x085f_7c00 {
             return Some(self.load_exclusive(i, pc, idx));
         }
-        if i & 0x3fe0_7c00 == 0x0800_7c00 && bit(i, 31) {
+        if i & 0x3fe0_7c00 == 0x0800_7c00 {
             let (rs, rn, rt) = (bits(i, 20, 16), bits(i, 9, 5), bits(i, 4, 0));
             if rs != rt && (rs != rn || rn == 31) {
                 return Some(self.store_exclusive(i, pc, idx));
@@ -2024,6 +2060,11 @@ fn simd_enabled() -> bool {
 fn host_sha() -> bool {
     static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *HAS.get_or_init(|| std::arch::is_x86_feature_detected!("sha") && std::arch::is_x86_feature_detected!("ssse3"))
+}
+
+fn host_sse41() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| std::arch::is_x86_feature_detected!("sse4.1"))
 }
 
 fn host_ssse3() -> bool {
