@@ -802,8 +802,9 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                 eprintln!("[cores] {}", cores.join(" | "));
             }
             eprintln!(
-                "[snap ] t={} ms bpmp pc {:#010x} -> {}",
+                "[snap ] t={} ms (host {:.3} s) bpmp pc {:#010x} -> {}",
                 m.bus.clock.us() / 1000,
+                t0.elapsed().as_secs_f64(),
                 m.bpmp.pc(),
                 if shot.is_some() {
                     std::fs::canonicalize(&path).unwrap_or(path.clone()).display().to_string()
