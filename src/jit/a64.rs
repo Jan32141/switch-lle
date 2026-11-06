@@ -156,13 +156,17 @@ fn htlb_tag(va: u64, el: u8) -> u64 {
 extern "C" fn h_fill(ctx: *mut A64Ctx, va: u64, write: u32) {
     // SAFETY: the dispatcher passes valid, exclusively owned pointers.
     let (core, bus, t) = unsafe { (&mut *(*ctx).core, &mut *(*ctx).bus, &mut *(*ctx).htlb) };
+    // Bit 1: an unprivileged access (LDTR / STTR at EL1), checked and
+    // entered as EL0's.
+    let el = if write & 2 != 0 { 0 } else { core.el };
+    let write = write & 1;
     // SL_HTLB=0: no host TLB (every access takes the full path; debugging).
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *OFF.get_or_init(|| std::env::var("SL_HTLB").is_ok_and(|v| v == "0")) {
         return;
     }
     let acc = if write != 0 { Access::Write } else { Access::Read };
-    let res = core.translate_raw(bus, va, acc, core.el);
+    let res = core.translate_raw(bus, va, acc, el);
     let Ok(pa) = res else {
         fill_stat(0, 0);
         return;
@@ -177,7 +181,7 @@ extern "C" fn h_fill(ctx: *mut A64Ctx, va: u64, write: u32) {
         return;
     }
     let host = bus.mem.dram.host_ptr(page - DRAM_BASE) as u64;
-    let e = HEntry { tag: htlb_tag(va, core.el), host, pa: page, _pad: 0 };
+    let e = HEntry { tag: htlb_tag(va, el), host, pa: page, _pad: 0 };
     let idx = ((va >> 12) as usize) & (HTLB_ENTRIES - 1);
     if write != 0 {
         t.w[idx] = e;
@@ -208,6 +212,14 @@ pub fn fill_report() -> String {
         out += &if *kind == 0 { format!("; translation fault {}", n) } else { format!("; PA {:#x} {}", page, n) };
     }
     out + "\n"
+}
+
+/// MRS CNTPCT_EL0 (`virt` = 0) / CNTVCT_EL0.
+extern "C" fn h_counter(ctx: *mut A64Ctx, virt: u32) -> u64 {
+    // SAFETY: the dispatcher passes valid, exclusively owned pointers.
+    let (core, bus) = unsafe { (&*(*ctx).core, &*(*ctx).bus) };
+    let count = bus.clock.cntpct();
+    if virt != 0 { count.wrapping_sub(core.cntvoff_el2) } else { count }
 }
 
 /// LDXR's reservation: core `ctx.core` now holds `granule`.
@@ -354,6 +366,9 @@ struct Translator<'a> {
     e: Emitter,
     /// An FP access check was made earlier in the block (see `fp_guard`).
     fp_ok: bool,
+    /// The exception level the current load / store accesses memory as
+    /// (LDTR / STTR at EL1: 0), when not the block's.
+    acc_el: Option<u8>,
     /// The instruction after the one being translated, if in the block.
     next_op: Option<u32>,
     /// The current translation covered `next_op` too.
@@ -676,7 +691,7 @@ impl Translator<'_> {
         e.alu_rr64(Alu::Add, RCX, RDX);
         e.mov_ri64(RDX, (1u64 << 52) - 1);
         e.alu_rr64(Alu::And, RAX, RDX);
-        e.mov_ri64(RDX, (self.el as u64) << 56 | 1 << 63);
+        e.mov_ri64(RDX, (self.acc_el.unwrap_or(self.el) as u64) << 56 | 1 << 63);
         e.alu_rr64(Alu::Or, RAX, RDX);
         let table = if write { OFF_HTLB_W } else { 0 };
         e.cmp_rm64(RAX, RCX, table);
@@ -936,6 +951,7 @@ impl Translator<'_> {
         }
         let rt = bits(i, 4, 0);
         let rn = bits(i, 9, 5);
+        let mut unpriv = false;
         // (bytes per register, pair, load, sign extension, offset, writeback mode)
         // writeback: 0 none, 1 post-index, 2 pre-index
         let (size, pair, load, sx, wbmode, rt2);
@@ -989,7 +1005,13 @@ impl Translator<'_> {
                     0 => 0,
                     1 => 1,
                     3 => 2,
-                    _ => return None, // LDTR/STTR
+                    // LDTR / STTR: as EL0 from EL1.
+                    _ => {
+                        if self.el == 1 {
+                            unpriv = true;
+                        }
+                        0
+                    }
                 };
             } else if i & 0x3b20_0c00 == 0x3820_0800 {
                 let option = bits(i, 15, 13);
@@ -1027,7 +1049,9 @@ impl Translator<'_> {
             }
         }
         let span = if pair { 2 * size } else { size };
+        self.acc_el = unpriv.then_some(0);
         let slow = self.fast_access(span, !load);
+        self.acc_el = None;
         let sz = size as u8;
         if load {
             self.e.load_sized(RCX, RAX, 0, sz, sx);
@@ -1059,7 +1083,7 @@ impl Translator<'_> {
         let e = &mut self.e;
         e.mov_rr64(RDI, R12);
         // rsi = VA already
-        e.mov_ri(RDX, !load as u32);
+        e.mov_ri(RDX, !load as u32 | (unpriv as u32) << 1);
         e.call_abs(h_fill as *const () as u64);
         self.interp(i, pc, idx, false);
         self.e.bind(done);
@@ -1550,6 +1574,19 @@ impl Translator<'_> {
                 }
                 return Some(Flow::Continue);
             }
+        }
+        // MRS CNTPCT_EL0 / CNTVCT_EL0 (readable at any EL here, as in the
+        // interpreter)
+        if i & 0xffff_ffc0 == 0xd53b_e000 && matches!(bits(i, 7, 5), 1 | 2) {
+            let virt = bits(i, 7, 5) == 2;
+            self.writeback();
+            let e = &mut self.e;
+            e.mov_rr64(RDI, R12);
+            e.mov_ri(RSI, virt as u32);
+            e.call_abs(h_counter as *const () as u64);
+            self.reload();
+            self.st(bits(i, 4, 0), RAX, false, true);
+            return Some(Flow::Continue);
         }
         // MRS TPIDR_EL0 / TPIDRRO_EL0, MSR TPIDR_EL0
         if i & 0xffff_ffe0 == 0xd53b_d040 || i & 0xffff_ffe0 == 0xd53b_d060 {
@@ -2123,7 +2160,7 @@ impl Translator<'_> {
 /// current EL/SPSel.
 pub fn compile(core: &Core, bus: &mut Bus, pc: u64, pa: u64, cells: &mut LinkCells) -> Compiled {
     let sp_index = if core.spsel { core.el as i32 } else { 0 };
-    let mut t = Translator { e: Emitter::new(), cells, start: pc, exits: Vec::new(), sp_off: OFF_SP + 8 * sp_index, el: core.el, cached: Vec::new(), dirty: 0, flags_next: None, flags_now: None, fp_ok: false, next_op: None, skip_next: false };
+    let mut t = Translator { e: Emitter::new(), cells, start: pc, exits: Vec::new(), sp_off: OFF_SP + 8 * sp_index, el: core.el, cached: Vec::new(), dirty: 0, flags_next: None, flags_now: None, fp_ok: false, acc_el: None, next_op: None, skip_next: false };
     t.prologue();
     let page_left = ((0x1000 - (pc & 0xfff)) / 4) as usize;
     let max = MAX_BLOCK.min(page_left);
@@ -2247,7 +2284,7 @@ fn fused_cc(op: FlagOp, cond: u32) -> Option<u8> {
 /// Offset of a block's chain entry: just past the prologue.
 pub fn chain_offset() -> usize {
     let mut cells = LinkCells::new(0);
-    let mut t = Translator { e: Emitter::new(), cells: &mut cells, start: 0, exits: Vec::new(), sp_off: 0, el: 0, cached: Vec::new(), dirty: 0, flags_next: None, flags_now: None, fp_ok: false, next_op: None, skip_next: false };
+    let mut t = Translator { e: Emitter::new(), cells: &mut cells, start: 0, exits: Vec::new(), sp_off: 0, el: 0, cached: Vec::new(), dirty: 0, flags_next: None, flags_now: None, fp_ok: false, acc_el: None, next_op: None, skip_next: false };
     t.prologue();
     t.e.code.len()
 }
