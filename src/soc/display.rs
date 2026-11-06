@@ -213,6 +213,35 @@ impl Display {
         self.win[w].get(WIN_OPTIONS) & WIN_OPTIONS_ENABLE != 0
     }
 
+    /// Horizon's full-screen layers and their pixels, read now, to be
+    /// composed elsewhere (`compose_layers`, e.g. on another thread). None
+    /// unless every layer is of that kind.
+    pub fn capture_layers(&self, read: impl Fn(u64, &mut [u8])) -> Option<Vec<(FbInfo, Vec<u8>)>> {
+        let wins: Vec<FbInfo> = (0..NUM_WINDOWS).filter(|&w| self.window_enabled(w)).filter_map(|w| self.framebuffer(w)).collect();
+        if wins.is_empty() || !wins.iter().any(|f| f.scan_column) {
+            return None;
+        }
+        Some(
+            wins.into_iter()
+                .map(|fb| {
+                    let mut src = vec![0u8; fb.source_size() as usize];
+                    read(fb.addr, &mut src);
+                    (fb, src)
+                })
+                .collect(),
+        )
+    }
+
+    /// The landscape picture of layers from `capture_layers`.
+    pub fn compose_layers(layers: &[(FbInfo, Vec<u8>)]) -> (u32, u32, Vec<u8>) {
+        let read = |addr: u64, out: &mut [u8]| {
+            if let Some((_, src)) = layers.iter().find(|(f, s)| f.addr == addr && s.len() == out.len()) {
+                out.copy_from_slice(src);
+            }
+        };
+        Self::composite_landscape(layers.iter().map(|l| l.0).collect(), read)
+    }
+
     /// Composite all enabled windows (A at the bottom, D on top, alpha
     /// blended) into an RGB image of the size of the largest extent.
     pub fn composite(&self, read: impl Fn(u64, &mut [u8])) -> Option<(u32, u32, Vec<u8>)> {

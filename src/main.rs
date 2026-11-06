@@ -584,13 +584,115 @@ fn reboot(m: &mut switch_lle::machine::Machine, o: &Options) -> Result<(), Strin
     Ok(())
 }
 
+/// What the window shows next: the display layers (composed on the
+/// presenter thread) or a finished picture.
+enum Pic {
+    Layers(Vec<(switch_lle::soc::display::FbInfo, Vec<u8>)>),
+    Rgb(Option<(u32, u32, Vec<u8>)>),
+}
+
+struct Shot {
+    pic: Pic,
+    menu_open: bool,
+    toggles: [(&'static str, bool); 2],
+}
+
+/// Draws the window on its own thread: composing Horizon's layers, the
+/// menu bar and the X11 upload took 10-30% of the emulation thread.
+struct Presenter {
+    win: std::sync::Arc<std::sync::Mutex<switch_lle::window::Window>>,
+    tx: Option<std::sync::mpsc::SyncSender<Shot>>,
+    failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Presenter {
+    fn start(w: switch_lle::window::Window) -> Presenter {
+        use switch_lle::menubar::{self, Toggle};
+        let win = std::sync::Arc::new(std::sync::Mutex::new(w));
+        let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Shot>(1);
+        let (w2, f2) = (win.clone(), failed.clone());
+        let thread = std::thread::Builder::new()
+            .name("window".into())
+            .spawn(move || {
+                for shot in rx {
+                    let mut frame = vec![0u8; 1280 * (720 + menubar::HEIGHT) * 3];
+                    let rgb = match shot.pic {
+                        Pic::Layers(l) => Some(switch_lle::soc::display::Display::compose_layers(&l)),
+                        Pic::Rgb(r) => r,
+                    };
+                    // No picture yet (or not landscape) leaves the screen black.
+                    if let Some((1280, 720, rgb)) = rgb {
+                        frame[1280 * menubar::HEIGHT * 3..].copy_from_slice(&rgb);
+                    }
+                    let t = shot.toggles.map(|(label, on)| Toggle { label, on });
+                    menubar::draw(&mut frame, 1280, shot.menu_open, &t);
+                    if let Err(e) = w2.lock().unwrap().present(&frame) {
+                        eprintln!("[warn ] window: {}", e);
+                        f2.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                }
+            })
+            .expect("window thread");
+        Presenter { win, tx: Some(tx), failed, thread: Some(thread) }
+    }
+}
+
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Horizon's display layers, copied out of guest memory (see
+/// `Display::capture_layers`), when its compositor drives the screen.
+fn capture_screen(m: &switch_lle::machine::Machine) -> Option<Vec<(switch_lle::soc::display::FbInfo, Vec<u8>)>> {
+    if !m.bus.dev.display.iter().any(|d| d.composited()) {
+        return None;
+    }
+    let read = |d: usize| {
+        let pds = m.bus.dev.mc.smmu_client_pd([0x240, 0x244][d]);
+        move |a: u64, out: &mut [u8]| {
+            let Some(pds) = pds else { return m.bus.read_bytes(a, out) };
+            let mut done = 0;
+            while done < out.len() {
+                let va = a + done as u64;
+                let n = ((0x1000 - (va & 0xfff)) as usize).min(out.len() - done);
+                match switch_lle::soc::mc::smmu_translate(&m.bus.mem, pds[(va >> 32) as usize & 3], va & 0xffff_ffff) {
+                    Some(pa) => m.bus.read_bytes(pa, &mut out[done..done + n]),
+                    None => out[done..done + n].fill(0),
+                }
+                done += n;
+            }
+        }
+    };
+    m.bus.dev.display[0].capture_layers(read(0)).or_else(|| m.bus.dev.display[1].capture_layers(read(1)))
+}
+
+/// Host time spent drawing the window (shown in the progress line).
+static WINDOW_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Runs a closure when dropped.
+struct Defer<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for Defer<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 /// Run, saving a numbered framebuffer snapshot every `fb_every_ms` of
 /// emulated time (`<fb-dump stem>-NNNN.ppm`).
 fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> StopReason {
     let mut window = None;
     if o.window {
         match switch_lle::window::Window::open("switch-lle", 1280, 720 + switch_lle::menubar::HEIGHT as u32) {
-            Ok(w) => window = Some(w),
+            Ok(w) => window = Some(Presenter::start(w)),
             Err(e) => eprintln!("[warn ] cannot open a window ({}); continuing without one", e),
         }
     }
@@ -670,14 +772,18 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
             // Buffered [info] lines would otherwise lag behind this line.
             switch_lle::log::flush();
             eprintln!(
-                "[prog ] {:.0}s: {:.2}e9 instr{}, {:.1} MIPS (adsp {:.1}, {:.0}% of host time), emulated {} ms",
+                "[prog ] {:.0}s: {:.2}e9 instr{}, {:.1} MIPS (adsp {:.1}, {:.0}% of host time), emulated {} ms{}",
                 t0.elapsed().as_secs_f64(),
                 total as f64 / 1e9,
                 o.max_instr.map_or(String::new(), |m| format!(" of {:.1}e9", m as f64 / 1e9)),
                 (total - last.1) as f64 / dt / 1e6,
                 (adsp - last.2) as f64 / dt / 1e6,
                 (m.adsp_ns - last.3) as f64 / 1e9 / dt * 100.0,
-                m.bus.clock.us() / 1000
+                m.bus.clock.us() / 1000,
+                {
+                    let w = WINDOW_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
+                    if w == 0 { String::new() } else { format!(", window {:.0}% of host time", w as f64 / 1e9 / dt * 100.0) }
+                }
             );
             last = (now, total, adsp, m.adsp_ns);
         }
@@ -715,7 +821,11 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
             joycon_script.remove(0);
             menu_dirty = true;
         }
-        if let Some(win) = window.as_mut() {
+        if window.as_ref().is_some_and(|p| p.failed.load(std::sync::atomic::Ordering::Relaxed)) {
+            eprintln!("[warn ] window: drawing failed; closing it");
+            window = None;
+        }
+        if let Some(pres) = window.as_mut() {
             use switch_lle::loader::{attach_joycon, joycon_attached};
             use switch_lle::menubar::{self, Hit, Toggle};
             use switch_lle::window::Event;
@@ -725,7 +835,9 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                 [Toggle { label: labels[0], on: joycon_attached(m, false) }, Toggle { label: labels[1], on: joycon_attached(m, true) }]
             };
             let bar = menubar::HEIGHT as i32;
-            for ev in win.poll_events() {
+            // (While the presenter thread draws, events wait for the next look.)
+            let events = pres.win.try_lock().map(|mut w| w.poll_events()).unwrap_or_default();
+            for ev in events {
                 match ev {
                     Event::Close => return StopReason::Interrupted,
                     // While the menu is open, clicks go to it (any click
@@ -776,15 +888,20 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
             if menu_dirty || last_present.elapsed() >= std::time::Duration::from_millis(33) {
                 menu_dirty = false;
                 last_present = std::time::Instant::now();
-                let mut frame = vec![0u8; 1280 * (720 + menubar::HEIGHT) * 3];
-                // No picture yet (or not landscape) leaves the screen black.
-                if let Some((1280, 720, rgb)) = shown_frame(m) {
-                    frame[1280 * menubar::HEIGHT * 3..].copy_from_slice(&rgb);
-                }
-                menubar::draw(&mut frame, 1280, menu_open, &toggles(m));
-                if let Err(e) = win.present(&frame) {
-                    eprintln!("[warn ] window: {}; closing it", e);
-                    window = None;
+                let _time = Defer(|| {
+                    WINDOW_NS.fetch_add(last_present.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                });
+                // Here only the layers are copied out of guest memory; the
+                // presenter thread composes and draws them.
+                let pic = match capture_screen(m) {
+                    Some(layers) => Pic::Layers(layers),
+                    None => Pic::Rgb(shown_frame(m)),
+                };
+                let t = toggles(m);
+                let shot = Shot { pic, menu_open, toggles: [(labels[0], t[0].on), (labels[1], t[1].on)] };
+                if pres.tx.as_ref().is_some_and(|tx| tx.try_send(shot).is_err()) {
+                    // Still drawing the last one: try again next time.
+                    menu_dirty = true;
                 }
             }
         }
