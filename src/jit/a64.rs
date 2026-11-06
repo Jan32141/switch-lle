@@ -1258,6 +1258,26 @@ impl Translator<'_> {
             self.fp_tail(slow, i, pc, idx);
             return Some(Flow::Continue);
         }
+        // FMOV Wd, Sn / Sd, Wn / Xd, Dn / Dd, Xn: a move (writing Vd clears
+        // the rest of it).
+        if matches!(i & 0xffff_fc00, 0x1e26_0000 | 0x1e27_0000 | 0x9e66_0000 | 0x9e67_0000) {
+            let (to_v, sf) = (bit(i, 16), bit(i, 31));
+            let slow = self.fp_guard();
+            if to_v {
+                self.ld(RAX, rn, false);
+                if !sf {
+                    self.e.mov_rr(RAX, RAX);
+                }
+                self.e.store64(RBX, v(rd), RAX);
+                self.e.alu_rr(Alu::Xor, RCX, RCX);
+                self.e.store64(RBX, v(rd) + 8, RCX);
+            } else {
+                self.e.load_sized(RAX, RBX, v(rn), if sf { 8 } else { 4 }, 0);
+                self.st(rd, RAX, false, sf);
+            }
+            self.fp_tail(slow, i, pc, idx);
+            return Some(Flow::Continue);
+        }
         // MOVI / MVNI / FMOV (vector, immediate): a constant.
         if let Some(val) = crate::cpu::a64::movi_value(i) {
             let slow = self.fp_guard();

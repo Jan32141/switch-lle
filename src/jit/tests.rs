@@ -661,3 +661,15 @@ fn a64_sqrshrn_and_rbit_match_interpreter() {
         a64_compare(&code, seed, false);
     }
 }
+
+/// FMOV between general and FP registers (all four forms).
+#[test]
+fn a64_fmov_general_match_interpreter() {
+    let forms = [0x1e26_0000u32, 0x1e27_0000, 0x9e66_0000, 0x9e67_0000];
+    for seed in 1..300u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(3));
+        let mut code: Vec<u32> = (0..2 + rng.below(12)).map(|_| forms[rng.below(4) as usize] | rng.below(32) << 5 | rng.below(31)).collect();
+        code.push(A64_HLT);
+        a64_compare(&code, seed, false);
+    }
+}
