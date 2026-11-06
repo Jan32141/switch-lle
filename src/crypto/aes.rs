@@ -112,6 +112,29 @@ mod ni {
         _mm_storeu_si128(block.as_mut_ptr() as *mut __m128i, x);
     }
 
+    /// Encrypt up to 8 blocks at once (interleaved: AES-NI rounds of
+    /// independent blocks overlap).
+    #[target_feature(enable = "aes,sse2")]
+    pub unsafe fn encrypt8(keys: &[[u8; 16]; 15], rounds: usize, blocks: &mut [[u8; 16]]) {
+        let n = blocks.len().min(8);
+        let k = |r: usize| _mm_loadu_si128(keys[r].as_ptr() as *const __m128i);
+        let mut x = [_mm_setzero_si128(); 8];
+        let k0 = k(0);
+        for i in 0..n {
+            x[i] = _mm_xor_si128(_mm_loadu_si128(blocks[i].as_ptr() as *const __m128i), k0);
+        }
+        for r in 1..rounds {
+            let kr = k(r);
+            for xi in x.iter_mut() {
+                *xi = _mm_aesenc_si128(*xi, kr);
+            }
+        }
+        let kl = k(rounds);
+        for i in 0..n {
+            _mm_storeu_si128(blocks[i].as_mut_ptr() as *mut __m128i, _mm_aesenclast_si128(x[i], kl));
+        }
+    }
+
     /// The equivalent inverse cipher's round keys.
     #[target_feature(enable = "aes,sse2")]
     pub unsafe fn dec_keys(enc: &[[u8; 16]; 15], rounds: usize) -> [[u8; 16]; 15] {
@@ -182,6 +205,21 @@ impl Aes {
             return;
         }
         self.encrypt_block_soft(block);
+    }
+
+    /// Encrypt independent blocks (ECB) in place.
+    pub fn encrypt_blocks(&self, blocks: &mut [[u8; 16]]) {
+        #[cfg(target_arch = "x86_64")]
+        if self.dec_keys.is_some() {
+            for c in blocks.chunks_mut(8) {
+                // SAFETY: dec_keys is only set when the host has AES-NI.
+                unsafe { ni::encrypt8(&self.round_keys, self.rounds, c) };
+            }
+            return;
+        }
+        for b in blocks.iter_mut() {
+            self.encrypt_block_soft(b);
+        }
     }
 
     fn encrypt_block_soft(&self, block: &mut [u8; 16]) {

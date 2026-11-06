@@ -264,7 +264,14 @@ impl Storage {
     /// to tell one generated image from another.
     pub fn fingerprint(&mut self) -> u64 {
         let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
-        let words = |h: u64, b: &[u8]| b.chunks(8).fold(h, |h, c| mix(h, c.iter().fold(0u64, |a, &x| a << 8 | x as u64)));
+        // Each 8-byte group as a big-endian number (a shorter last group
+        // likewise, without padding).
+        let words = |h: u64, b: &[u8]| {
+            let it = b.chunks_exact(8);
+            let rest = it.remainder();
+            let h = it.fold(h, |h, c| mix(h, u64::from_be_bytes(c.try_into().unwrap())));
+            if rest.is_empty() { h } else { mix(h, rest.iter().fold(0u64, |a, &x| a << 8 | x as u64)) }
+        };
         match self {
             Storage::Memory(v) => words(v.len() as u64, v),
             Storage::Sparse { len, chunks } => {

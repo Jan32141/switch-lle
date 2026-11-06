@@ -30,19 +30,26 @@ impl Xts {
         t[0] = (t[0] << 1) ^ if carry != 0 { 0x87 } else { 0 };
     }
 
-    /// Encrypt one sector in place (length a multiple of 16).
+    /// Encrypt one sector in place (length a multiple of 16): 8 blocks at
+    /// a time (they are independent once their tweaks are known).
     pub fn encrypt_sector(&self, sector: u64, data: &mut [u8]) {
-        let mut t = self.initial_tweak(sector);
-        for chunk in data.chunks_exact_mut(16) {
-            let b: &mut [u8; 16] = chunk.try_into().unwrap();
-            for i in 0..16 {
-                b[i] ^= t[i];
+        // The tweak as a little-endian 128-bit number: times x is a shift.
+        let mut t = u128::from_le_bytes(self.initial_tweak(sector));
+        for group in data.chunks_mut(128) {
+            let n = group.len() / 16;
+            let mut blocks = [[0u8; 16]; 8];
+            let mut tweaks = [0u128; 8];
+            for i in 0..n {
+                tweaks[i] = t;
+                let v = u128::from_le_bytes(group[16 * i..16 * i + 16].try_into().unwrap()) ^ t;
+                blocks[i] = v.to_le_bytes();
+                t = (t << 1) ^ if t >> 127 != 0 { 0x87 } else { 0 };
             }
-            self.data.encrypt_block(b);
-            for i in 0..16 {
-                b[i] ^= t[i];
+            self.data.encrypt_blocks(&mut blocks[..n]);
+            for i in 0..n {
+                let v = u128::from_le_bytes(blocks[i]) ^ tweaks[i];
+                group[16 * i..16 * i + 16].copy_from_slice(&v.to_le_bytes());
             }
-            Self::next_tweak(&mut t);
         }
     }
 
@@ -93,5 +100,36 @@ mod tests {
         );
         x.decrypt_sector(0x1234, &mut buf);
         assert_eq!(buf, plain);
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    /// The batched encryption matches block-by-block XTS.
+    #[test]
+    fn batched_matches_block_by_block() {
+        let key: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(37).wrapping_add(5)).collect();
+        let x = Xts::new(&key);
+        for (sector, len) in [(0u64, 512usize), (7, 16384), (0x1234_5678, 48), (u64::MAX, 4096)] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 131 % 251) as u8).collect();
+            let mut fast = data.clone();
+            x.encrypt_sector(sector, &mut fast);
+            let mut slow = data.clone();
+            let mut t = x.initial_tweak(sector);
+            for chunk in slow.chunks_exact_mut(16) {
+                let b: &mut [u8; 16] = chunk.try_into().unwrap();
+                for i in 0..16 {
+                    b[i] ^= t[i];
+                }
+                x.data.encrypt_block(b);
+                for i in 0..16 {
+                    b[i] ^= t[i];
+                }
+                Xts::next_tweak(&mut t);
+            }
+            assert!(fast == slow, "sector {:#x} len {}", sector, len);
+        }
     }
 }

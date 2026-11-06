@@ -689,8 +689,7 @@ impl Translator<'_> {
         e.shift_ri(Shift::Shl, RDX, 5);
         e.mov_rr64(RCX, R14);
         e.alu_rr64(Alu::Add, RCX, RDX);
-        e.mov_ri64(RDX, (1u64 << 52) - 1);
-        e.alu_rr64(Alu::And, RAX, RDX);
+        // (va >> 12 already fits the tag's 52 bits.)
         e.mov_ri64(RDX, (self.acc_el.unwrap_or(self.el) as u64) << 56 | 1 << 63);
         e.alu_rr64(Alu::Or, RAX, RDX);
         let table = if write { OFF_HTLB_W } else { 0 };
