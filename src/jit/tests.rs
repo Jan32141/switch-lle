@@ -673,3 +673,17 @@ fn a64_fmov_general_match_interpreter() {
         a64_compare(&code, seed, false);
     }
 }
+
+/// SL_DUMP_WORDS=<hex words,...>: translate that block and write the x86
+/// code to SL_DUMP_OUT (for `objdump -D -b binary -mi386:x86-64`).
+#[test]
+#[ignore]
+fn a64_dump_block() {
+    let words: Vec<u32> = std::env::var("SL_DUMP_WORDS").unwrap().split(',').map(|w| u32::from_str_radix(w.trim().trim_start_matches("0x"), 16).unwrap()).collect();
+    let mut m = a64_setup(&words, 1, false, false);
+    m.cores[0].el = 0;
+    let mut cells = crate::jit::a64::LinkCells::new(64);
+    let c = crate::jit::a64::compile(&m.cores[0], &mut m.bus, A64_BASE, A64_BASE, &mut cells);
+    std::fs::write(std::env::var("SL_DUMP_OUT").unwrap(), &c.code).unwrap();
+    eprintln!("{} guest instructions -> {} bytes", c.len, c.code.len());
+}

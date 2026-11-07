@@ -414,6 +414,15 @@ impl Translator<'_> {
         e.alu_rr(Alu::Xor, R15, R15);
     }
 
+    /// At block entry (after the prologue or a chained jump): rbp holds
+    /// the host-TLB tag bits of this block's EL, unless rbp caches a guest
+    /// register.
+    fn load_tag(&mut self) {
+        if self.cached.is_empty() {
+            self.e.mov_ri64(RBP, (self.el as u64) << 56 | 1 << 63);
+        }
+    }
+
     fn cache_off(&self, g: u32) -> i32 {
         OFF_X + 8 * g as i32
     }
@@ -680,25 +689,33 @@ impl Translator<'_> {
     /// `fast_access`; `check_resv` = false skips the exclusive reservation
     /// check of stores (STXR does its own).
     fn fast_access_with(&mut self, span: u32, write: bool, check_resv: bool) -> Vec<Label> {
+        let tag_in_rbp = self.acc_el.is_none() && self.cached.is_empty();
         let e = &mut self.e;
         let mut slow = Vec::new();
+        // Entry: rcx = htlb + ((va >> 12) % entries) * 32, straight from va.
+        e.mov_rr(RDX, RSI);
+        e.shift_ri(Shift::Shr, RDX, 7);
+        e.alu_ri(Alu::And, RDX, ((HTLB_ENTRIES - 1) << 5) as u32);
+        e.lea_rr64(RCX, R14, RDX);
+        // Tag: va >> 12 (it fits the 52 bits) | EL | valid.
         e.mov_rr64(RAX, RSI);
         e.shift_ri64(Shift::Shr, RAX, 12);
-        e.mov_rr(RDX, RAX);
-        e.alu_ri(Alu::And, RDX, (HTLB_ENTRIES - 1) as u32);
-        e.shift_ri(Shift::Shl, RDX, 5);
-        e.mov_rr64(RCX, R14);
-        e.alu_rr64(Alu::Add, RCX, RDX);
-        // (va >> 12 already fits the tag's 52 bits.)
-        e.mov_ri64(RDX, (self.acc_el.unwrap_or(self.el) as u64) << 56 | 1 << 63);
-        e.alu_rr64(Alu::Or, RAX, RDX);
+        if tag_in_rbp {
+            e.alu_rr64(Alu::Or, RAX, RBP);
+        } else {
+            e.mov_ri64(RDX, (self.acc_el.unwrap_or(self.el) as u64) << 56 | 1 << 63);
+            e.alu_rr64(Alu::Or, RAX, RDX);
+        }
         let table = if write { OFF_HTLB_W } else { 0 };
         e.cmp_rm64(RAX, RCX, table);
         slow.push(e.jcc_fwd(cc::NE));
         e.mov_rr(RDX, RSI);
         e.alu_ri(Alu::And, RDX, 0xfff);
-        e.alu_ri(Alu::Cmp, RDX, 0x1000 - span);
-        slow.push(e.jcc_fwd(cc::A));
+        // A single byte never crosses into the next page.
+        if span > 1 {
+            e.alu_ri(Alu::Cmp, RDX, 0x1000 - span);
+            slow.push(e.jcc_fwd(cc::A));
+        }
         if write && check_resv {
             // A store to a granule some core has reserved (exclusive
             // monitor) must clear the reservation: leave those to the bus.
@@ -2200,6 +2217,7 @@ pub fn compile(core: &Core, bus: &mut Bus, pc: u64, pa: u64, cells: &mut LinkCel
         t.cached = order.into_iter().take(CACHE_REGS.len()).zip(CACHE_REGS).collect();
     }
     t.reload();
+    t.load_tag();
     let mut n = 0u32;
     loop {
         let ipc = pc.wrapping_add(4 * n as u64);

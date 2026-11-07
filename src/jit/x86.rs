@@ -620,6 +620,13 @@ impl Emitter {
     }
 
     /// cmp r64, [base + disp]
+    /// lea r64, [base + index] (base not rbp / r13)
+    pub fn lea_rr64(&mut self, dst: u8, base: u8, index: u8) {
+        self.rex(true, dst, index, base, false);
+        self.b(0x8d);
+        self.sib(dst, base, index, 0);
+    }
+
     pub fn cmp_rm64(&mut self, r: u8, base: u8, disp: i32) {
         self.rex(true, r, 0, base, false);
         self.b(0x3b);

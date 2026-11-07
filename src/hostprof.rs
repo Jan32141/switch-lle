@@ -61,6 +61,21 @@ pub fn name_region(start: usize, len: usize, name: &'static str) {
     }
 }
 
+/// Translated A64 blocks: (host code start, end, guest pc, guest words).
+static BLOCKS: std::sync::Mutex<Vec<(usize, usize, u64, Vec<u32>)>> = std::sync::Mutex::new(Vec::new());
+static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Is the profiler sampling?
+pub fn enabled() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+/// Note a translated A64 block, so samples in it can be told apart
+/// (hostprof_blocks.txt).
+pub fn note_block(start: usize, len: usize, pc: u64, words: Vec<u32>) {
+    BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).push((start, start + len, pc, words));
+}
+
 /// Start sampling (about every millisecond of CPU time) if SL_HOST_PROFILE=1.
 pub fn start() {
     if !cfg!(all(target_arch = "x86_64", target_os = "linux")) || std::env::var("SL_HOST_PROFILE").map_or(true, |v| v != "1") {
@@ -73,6 +88,7 @@ pub fn start() {
         sigaction(SIGPROF, &act, std::ptr::null_mut());
         setitimer(ITIMER_PROF, &t, std::ptr::null_mut());
     }
+    ON.store(true, Ordering::Relaxed);
     crate::info!("host profile: sampling (written to hostprof.txt at exit)");
 }
 
@@ -140,5 +156,36 @@ pub fn finish() {
         out += &format!("{:#x} {}\n", o, c);
     }
     let _ = std::fs::write("hostprof.txt", out);
+    // Samples in translated A64 code, by guest block (the newest block at
+    // an address wins: code memory is reused after a flush).
+    let mut blocks = std::mem::take(&mut *BLOCKS.lock().unwrap_or_else(|e| e.into_inner()));
+    if !blocks.is_empty() {
+        let order: Vec<usize> = {
+            let mut o: Vec<usize> = (0..blocks.len()).collect();
+            o.sort_by_key(|&i| (blocks[i].0, std::cmp::Reverse(i)));
+            o
+        };
+        let mut per: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        let mut jit_total = 0;
+        for smp in SAMPLES.iter().take(n) {
+            let rip = smp.load(Ordering::Relaxed);
+            let k = order.partition_point(|&i| blocks[i].0 <= rip);
+            // The block starting at or before rip that contains it.
+            let hit = order[..k].iter().rev().take(64).find(|&&i| rip < blocks[i].1);
+            if let Some(&i) = hit {
+                *per.entry(i).or_default() += 1;
+                jit_total += 1;
+            }
+        }
+        let mut v: Vec<(usize, usize)> = per.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut out = format!("# {} blocks translated\n# {} samples in translated blocks\n", blocks.len(), jit_total) + &format!("# samples, % of those, guest pc, guest instructions, x86 bytes, guest words\n");
+        for (i, c) in v.iter().take(60) {
+            let b = &mut blocks[*i];
+            let words: Vec<String> = b.3.iter().map(|w| format!("{:08x}", w)).collect();
+            out += &format!("{} {:.1}% {:#x} {} {} {}\n", c, *c as f64 * 100.0 / jit_total.max(1) as f64, b.2, b.3.len(), b.1 - b.0, words.join(","));
+        }
+        let _ = std::fs::write("hostprof_blocks.txt", out);
+    }
     crate::info!("host profile: {} samples written to hostprof.txt ({} outside the executable)", n, elsewhere);
 }

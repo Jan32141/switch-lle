@@ -37,6 +37,11 @@ mod imp {
     use crate::soc::IntMap;
 
     const CODE_SIZE: usize = 64 << 20;
+    /// A64 code memory (reserved; pages are only backed once written).
+    /// A full system boot translates ~260k distinct blocks (~700 bytes
+    /// each): with 64 MiB the cache filled and was thrown away five times
+    /// before the HOME menu, every hot block translated again each time.
+    const A64_CODE_SIZE: usize = 512 << 20;
 
     #[derive(Clone, Copy)]
     struct Block {
@@ -255,7 +260,7 @@ mod imp {
     impl A64Jit {
         pub fn new() -> Option<A64Jit> {
             Some(A64Jit {
-                mem: ExecMem::named(CODE_SIZE, "CPU (A64) JIT")?,
+                mem: ExecMem::named(A64_CODE_SIZE, "CPU (A64) JIT")?,
                 blocks: Default::default(),
                 page_blocks: Default::default(),
                 htlb: (0..4).map(|_| (0..HTLB_SETS).map(|_| HostTlb::new()).collect()).collect(),
@@ -395,11 +400,29 @@ mod imp {
                     let code = match self.mem.push(&c.code) {
                         Some(p) => p,
                         None => {
+                            crate::info!("A64 JIT: code memory full after {} blocks; starting over", self.blocks_compiled);
                             self.flush(bus);
                             c = a64::compile(core, bus, pc, pa, &mut self.cells);
                             self.mem.push(&c.code)?
                         }
                     };
+                    if stats_enabled() {
+                        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+                        static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(u64, u64, u8)>>> = std::sync::Mutex::new(None);
+                        static AGAIN: AtomicU64 = AtomicU64::new(0);
+                        let mut g = SEEN.lock().unwrap();
+                        let set = g.get_or_insert_with(Default::default);
+                        if !set.insert(key) {
+                            AGAIN.fetch_add(1, Relaxed);
+                        }
+                        if self.blocks_compiled % 50000 == 0 {
+                            eprintln!("JITSTAT compiled {} distinct {} again {}", self.blocks_compiled, set.len(), AGAIN.load(Relaxed));
+                        }
+                    }
+                    if crate::hostprof::enabled() {
+                        let words = (0..c.len as u64).map(|k| bus.read(pa + 4 * k, 4, core.id) as u32).collect();
+                        crate::hostprof::note_block(code as usize, c.code.len(), pc, words);
+                    }
                     self.blocks.insert(key, code);
                     self.page_blocks.entry(pa >> 12).or_default().push(key);
                     bus.mem.code_pages_a64.mark((pa >> 12) as u32);
