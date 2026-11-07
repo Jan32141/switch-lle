@@ -165,6 +165,14 @@ impl Nca {
         Err(format!("no master key {:02x} (not derivable from the payload either)", self.key_gen))
     }
 
+    /// All of section `i`, decrypted (AES-CTR sections); None if absent.
+    pub fn section_data(&self, keys: &mut Keys, i: usize) -> Result<Option<Vec<u8>>, String> {
+        let Some((start, end)) = self.section(i) else { return Ok(None) };
+        let mk = self.master_key(keys)?;
+        let key = self.ctr_key(keys, &mk)?;
+        self.read_section(i, &key, 0, end - start).map(Some)
+    }
+
     /// Files of the PFS0 in section 0: (name, data).
     pub fn pfs0_files(&self, keys: &mut Keys) -> Result<Vec<(String, Vec<u8>)>, String> {
         let mk = self.master_key(keys)?;
@@ -222,4 +230,150 @@ impl Nca {
         }
         Ok(None)
     }
+}
+
+/// SL_FW_DIR=<firmware dir> SL_FW_KEYS=<prod.keys> SL_FW_FIND=<text,...>:
+/// search every NCA's decrypted sections for the texts (any case) and print
+/// each hit with its surroundings. No key is printed.
+#[test]
+#[ignore]
+fn search_firmware() {
+    let dir = std::env::var("SL_FW_DIR").unwrap();
+    let keys_txt = std::fs::read_to_string(std::env::var("SL_FW_KEYS").unwrap()).unwrap();
+    let map = crate::loader::parse_key_file(&keys_txt);
+    // SL_FW_SEARCH=<payload>: where to look for the newest master KEK
+    // source (as the emulator does with the RCM payload).
+    let search = std::env::var("SL_FW_SEARCH").ok().and_then(|p| std::fs::read(p).ok());
+    let mut keys = Keys::new(&map, search.as_deref());
+    let needles: Vec<Vec<u8>> = std::env::var("SL_FW_FIND").unwrap().split(',').map(|n| n.to_lowercase().into_bytes()).collect();
+    let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).collect();
+    names.sort();
+    for path in names {
+        let Ok(data) = std::fs::read(&path) else { continue };
+        let nca = match Nca::open(data, &keys) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("{}: {}", path.display(), e);
+                continue;
+            }
+        };
+        // Programs: the NSOs of the ExeFS, decompressed (their strings are
+        // LZ4-compressed in the file).
+        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+        if let Ok(files) = nca.pfs0_files(&mut keys) {
+            for (name, f) in files {
+                if f.len() >= 0x100 && &f[..4] == b"NSO0" {
+                    let flags = u32::from_le_bytes(f[0xc..0x10].try_into().unwrap());
+                    let mut out = Vec::new();
+                    for seg in 0..3 {
+                        let h = 0x10 + 0x10 * seg;
+                        let off = u32::from_le_bytes(f[h..h + 4].try_into().unwrap()) as usize;
+                        let size = u32::from_le_bytes(f[h + 8..h + 12].try_into().unwrap()) as usize;
+                        let csize = u32::from_le_bytes(f[0x60 + 4 * seg..0x64 + 4 * seg].try_into().unwrap()) as usize;
+                        let Some(src) = f.get(off..off + if flags & (1 << seg) != 0 { csize } else { size }) else { continue };
+                        if flags & (1 << seg) != 0 {
+                            out.extend(lz4_block(src, size));
+                        } else {
+                            out.extend_from_slice(src);
+                        }
+                    }
+                    blobs.push((format!("exefs/{}", name), out));
+                }
+            }
+        }
+        for (name, d) in &blobs {
+            let low: Vec<u8> = d.iter().map(|b| b.to_ascii_lowercase()).collect();
+            for n in &needles {
+                let mut at = 0;
+                let mut shown = 0;
+                while let Some(p) = low[at..].windows(n.len()).position(|w| w == &n[..]) {
+                    let p = at + p;
+                    let ctx: String = d[p.saturating_sub(48)..(p + n.len() + 48).min(d.len())].iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect();
+                    println!("{:016x} {} +{:#x} [{}]: {}", nca.program_id, name, p, String::from_utf8_lossy(n), ctx);
+                    at = p + 1;
+                    shown += 1;
+                    if shown >= 40 {
+                        break;
+                    }
+                }
+            }
+        }
+        for sec in 0..4 {
+            let d = match nca.section_data(&mut keys, sec) {
+                Ok(Some(d)) => d,
+                Ok(None) => continue,
+                Err(e) => {
+                    eprintln!("{} section {}: {}", path.display(), sec, e);
+                    continue;
+                }
+            };
+            let low: Vec<u8> = d.iter().map(|b| b.to_ascii_lowercase()).collect();
+            for n in &needles {
+                let mut shown = 0;
+                let mut at = 0;
+                while let Some(p) = low[at..].windows(n.len()).position(|w| w == &n[..]) {
+                    let p = at + p;
+                    let ctx: String = d[p.saturating_sub(48)..(p + n.len() + 48).min(d.len())].iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect();
+                    println!("{:016x} sec{} +{:#x} [{}]: {}", nca.program_id, sec, p, String::from_utf8_lossy(n), ctx);
+                    at = p + 1;
+                    shown += 1;
+                    if shown >= 40 {
+                        println!("{:016x} sec{}: more hits for {}", nca.program_id, sec, String::from_utf8_lossy(n));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An LZ4 block (no frame) decompressed to `size` bytes.
+#[cfg(test)]
+fn lz4_block(src: &[u8], size: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(size);
+    let mut i = 0;
+    while i < src.len() {
+        let token = src[i];
+        i += 1;
+        let mut lit = (token >> 4) as usize;
+        if lit == 15 {
+            while i < src.len() {
+                let b = src[i];
+                i += 1;
+                lit += b as usize;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        let end = (i + lit).min(src.len());
+        out.extend_from_slice(&src[i..end]);
+        i = end;
+        if i + 2 > src.len() {
+            break;
+        }
+        let off = u16::from_le_bytes([src[i], src[i + 1]]) as usize;
+        i += 2;
+        let mut len = (token & 15) as usize;
+        if len == 15 {
+            while i < src.len() {
+                let b = src[i];
+                i += 1;
+                len += b as usize;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        len += 4;
+        if off == 0 || off > out.len() {
+            break;
+        }
+        let start = out.len() - off;
+        for k in 0..len {
+            let b = out[start + k];
+            out.push(b);
+        }
+    }
+    out
 }
