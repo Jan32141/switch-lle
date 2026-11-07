@@ -687,3 +687,22 @@ fn a64_dump_block() {
     std::fs::write(std::env::var("SL_DUMP_OUT").unwrap(), &c.code).unwrap();
     eprintln!("{} guest instructions -> {} bytes", c.len, c.code.len());
 }
+
+/// SEVL; WFE (passes), MSR DAIFSet, MRS DAIF, translated without leaving
+/// the block.
+#[test]
+fn a64_spinlock_hints_and_daif_match_interpreter() {
+    for seed in 1..200u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d).wrapping_add(9));
+        let mut code = Vec::new();
+        for _ in 0..1 + rng.below(8) {
+            match rng.below(3) {
+                0 => code.extend([0xd503_20bf, 0xd503_205f]),
+                1 => code.push(0xd503_40df | rng.below(16) << 8),
+                _ => code.push(0xd53b_4220 | rng.below(31)),
+            }
+        }
+        code.push(A64_HLT);
+        a64_compare(&code, seed, false);
+    }
+}

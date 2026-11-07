@@ -323,6 +323,8 @@ const OFF_VREG: i32 = std::mem::offset_of!(Core, vreg) as i32;
 const OFF_TPIDR0: i32 = std::mem::offset_of!(Core, tpidr) as i32;
 const OFF_SCTLR: i32 = std::mem::offset_of!(Core, sctlr) as i32;
 const OFF_CORE_ID: i32 = std::mem::offset_of!(Core, id) as i32;
+const OFF_EVENT: i32 = std::mem::offset_of!(Core, event_register) as i32;
+const OFF_DAIF: i32 = std::mem::offset_of!(Core, daif) as i32;
 const OFF_TPIDRRO: i32 = std::mem::offset_of!(Core, tpidrro_el0) as i32;
 const OFF_CPACR: i32 = std::mem::offset_of!(Core, cpacr_el1) as i32;
 const OFF_CPTR2: i32 = std::mem::offset_of!(Core, cptr_el2) as i32;
@@ -1563,6 +1565,45 @@ impl Translator<'_> {
             return self.simd(i, pc, idx);
         }
         let sf = bit(i, 31);
+        // SEVL: the event register set (WFE then passes once).
+        if i == 0xd503_20bf {
+            let e = &mut self.e;
+            e.mov_ri(RAX, 1);
+            e.store8(RBX, OFF_EVENT, RAX);
+            return Some(Flow::Continue);
+        }
+        // WFE with the event register set (spinlocks: SEVL; WFE): clear it
+        // and go on. Otherwise the interpreter makes the core wait and the
+        // block ends.
+        if i == 0xd503_205f {
+            let e = &mut self.e;
+            e.load_sized(RAX, RBX, OFF_EVENT, 1, 0);
+            e.test_rr(RAX, RAX);
+            let wait = e.jcc_fwd(cc::E);
+            e.alu_rr(Alu::Xor, RAX, RAX);
+            e.store8(RBX, OFF_EVENT, RAX);
+            let go = e.jmp_fwd();
+            e.bind(wait);
+            self.interp(i, pc, idx, false);
+            self.exit(idx + 1);
+            self.e.bind(go);
+            return Some(Flow::Continue);
+        }
+        // MSR DAIFSet (EL1+): masking can make no interrupt pending, so the
+        // block goes on (DAIFClr still ends it, for the dispatcher to look).
+        if i & 0xffff_f0ff == 0xd503_40df && self.el >= 1 {
+            let e = &mut self.e;
+            e.load32(RAX, RBX, OFF_DAIF);
+            e.alu_ri(Alu::Or, RAX, bits(i, 11, 8) << 6);
+            e.store32(RBX, OFF_DAIF, RAX);
+            return Some(Flow::Continue);
+        }
+        // MRS DAIF (EL1+)
+        if i & 0xffff_ffe0 == 0xd53b_4220 && self.el >= 1 {
+            self.e.load32(RAX, RBX, OFF_DAIF);
+            self.st(bits(i, 4, 0), RAX, false, true);
+            return Some(Flow::Continue);
+        }
         // Hints other than WFE/WFI/SEV/SEVL, and DMB/DSB: no effect here.
         if i & 0xffff_f01f == 0xd503_201f && !(2..=5).contains(&bits(i, 11, 5)) {
             return Some(Flow::Continue);
