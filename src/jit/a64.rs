@@ -356,6 +356,19 @@ fn ones(n: u32) -> u64 {
     }
 }
 
+/// A memory access's slow path, placed after the block's code so the hot
+/// path stays compact: `fill` jumps fill the host TLB first (rsi = VA),
+/// `plain` ones go straight to the interpreter; then back to `back`.
+struct Cold {
+    fill: Vec<Label>,
+    plain: Vec<Label>,
+    flag: u32,
+    i: u32,
+    pc: u64,
+    idx: u32,
+    back: usize,
+}
+
 pub struct Compiled {
     pub code: Vec<u8>,
     /// Guest instructions covered.
@@ -366,6 +379,8 @@ struct Translator<'a> {
     e: Emitter,
     /// An FP access check was made earlier in the block (see `fp_guard`).
     fp_ok: bool,
+    /// Slow paths emitted after the block's code (see `slow_path`).
+    cold: Vec<Cold>,
     /// The exception level the current load / store accesses memory as
     /// (LDTR / STTR at EL1: 0), when not the block's.
     acc_el: Option<u8>,
@@ -832,20 +847,8 @@ impl Translator<'_> {
             }
             self.st(rn, RSI, true, true);
         }
-        let done = self.e.jmp_fwd();
-        for l in slow {
-            self.e.bind(l);
-        }
-        let e = &mut self.e;
-        e.mov_rr64(RDI, R12);
-        // rsi = VA already
-        e.mov_ri(RDX, !load as u32);
-        e.call_abs(h_fill as *const () as u64);
-        let interp_now = self.e.jmp_fwd();
-        self.e.bind(guard);
-        self.e.bind(interp_now);
-        self.interp(i, pc, idx, false);
-        self.e.bind(done);
+        // (The FP guard, when taken, skips the host TLB fill.)
+        self.slow_path(slow, vec![guard], !load as u32, i, pc, idx);
         Some(Flow::Continue)
     }
 
@@ -868,16 +871,7 @@ impl Translator<'_> {
     /// The slow path shared by the exclusives: fill the host TLB, then
     /// interpret the instruction.
     fn excl_slow(&mut self, slow: Vec<Label>, write: bool, i: u32, pc: u64, idx: u32) {
-        let done = self.e.jmp_fwd();
-        for l in slow {
-            self.e.bind(l);
-        }
-        let e = &mut self.e;
-        e.mov_rr64(RDI, R12);
-        e.mov_ri(RDX, write as u32);
-        e.call_abs(h_fill as *const () as u64);
-        self.interp(i, pc, idx, false);
-        self.e.bind(done);
+        self.slow_path(slow, Vec::new(), write as u32, i, pc, idx);
     }
 
     fn load_exclusive(&mut self, i: u32, pc: u64, idx: u32) -> Flow {
@@ -948,16 +942,7 @@ impl Translator<'_> {
         for o in [0, 16, 32, 48] {
             e.movdqu_store(RAX, o, XMM0);
         }
-        let done = e.jmp_fwd();
-        for l in slow {
-            self.e.bind(l);
-        }
-        let e = &mut self.e;
-        e.mov_rr64(RDI, R12);
-        e.mov_ri(RDX, 1);
-        e.call_abs(h_fill as *const () as u64);
-        self.interp(i, pc, idx, false);
-        self.e.bind(done);
+        self.slow_path(slow, Vec::new(), 1, i, pc, idx);
         Flow::Continue
     }
 
@@ -1092,17 +1077,7 @@ impl Translator<'_> {
             }
             self.st(rn, RSI, true, true);
         }
-        let done = self.e.jmp_fwd();
-        for l in slow {
-            self.e.bind(l);
-        }
-        let e = &mut self.e;
-        e.mov_rr64(RDI, R12);
-        // rsi = VA already
-        e.mov_ri(RDX, !load as u32 | (unpriv as u32) << 1);
-        e.call_abs(h_fill as *const () as u64);
-        self.interp(i, pc, idx, false);
-        self.e.bind(done);
+        self.slow_path(slow, Vec::new(), !load as u32 | (unpriv as u32) << 1, i, pc, idx);
         Some(Flow::Continue)
     }
 
@@ -1135,6 +1110,39 @@ impl Translator<'_> {
         let slow = e.jmp_fwd();
         e.bind(skip);
         slow
+    }
+
+    /// The slow path of a load / store: the `fill` jumps call `h_fill`
+    /// (`flag`: write | unprivileged << 1) and then, like `plain` ones, the
+    /// interpreter runs the instruction. Out of line (after the block) when
+    /// no guest registers are cached in host registers (then nothing it
+    /// does depends on where it is placed).
+    fn slow_path(&mut self, fill: Vec<Label>, plain: Vec<Label>, flag: u32, i: u32, pc: u64, idx: u32) {
+        if self.cached.is_empty() {
+            let back = self.e.pos();
+            self.cold.push(Cold { fill, plain, flag, i, pc, idx, back });
+            return;
+        }
+        let done = self.e.jmp_fwd();
+        self.emit_slow(fill, plain, flag, i, pc, idx);
+        self.e.bind(done);
+    }
+
+    fn emit_slow(&mut self, fill: Vec<Label>, plain: Vec<Label>, flag: u32, i: u32, pc: u64, idx: u32) {
+        if !fill.is_empty() {
+            for l in fill {
+                self.e.bind(l);
+            }
+            let e = &mut self.e;
+            e.mov_rr64(RDI, R12);
+            // rsi = VA already
+            e.mov_ri(RDX, flag);
+            e.call_abs(h_fill as *const () as u64);
+        }
+        for l in plain {
+            self.e.bind(l);
+        }
+        self.interp(i, pc, idx, false);
     }
 
     /// The end of a natively translated FP / SIMD instruction: the
@@ -2174,6 +2182,11 @@ impl Translator<'_> {
     }
 
     fn finish(mut self) -> Vec<u8> {
+        for c in std::mem::take(&mut self.cold) {
+            self.emit_slow(c.fill, c.plain, c.flag, c.i, c.pc, c.idx);
+            let j = self.e.jmp_fwd();
+            self.e.bind_to(j, c.back);
+        }
         let mut ret_points = Vec::new();
         for (l, n) in std::mem::take(&mut self.exits) {
             self.e.bind(l);
@@ -2196,7 +2209,7 @@ impl Translator<'_> {
 /// current EL/SPSel.
 pub fn compile(core: &Core, bus: &mut Bus, pc: u64, pa: u64, cells: &mut LinkCells) -> Compiled {
     let sp_index = if core.spsel { core.el as i32 } else { 0 };
-    let mut t = Translator { e: Emitter::new(), cells, start: pc, exits: Vec::new(), sp_off: OFF_SP + 8 * sp_index, el: core.el, cached: Vec::new(), dirty: 0, flags_next: None, flags_now: None, fp_ok: false, acc_el: None, next_op: None, skip_next: false };
+    let mut t = Translator { e: Emitter::new(), cells, start: pc, exits: Vec::new(), sp_off: OFF_SP + 8 * sp_index, el: core.el, cached: Vec::new(), dirty: 0, flags_next: None, flags_now: None, fp_ok: false, cold: Vec::new(), acc_el: None, next_op: None, skip_next: false };
     t.prologue();
     let page_left = ((0x1000 - (pc & 0xfff)) / 4) as usize;
     let max = MAX_BLOCK.min(page_left);
@@ -2321,7 +2334,7 @@ fn fused_cc(op: FlagOp, cond: u32) -> Option<u8> {
 /// Offset of a block's chain entry: just past the prologue.
 pub fn chain_offset() -> usize {
     let mut cells = LinkCells::new(0);
-    let mut t = Translator { e: Emitter::new(), cells: &mut cells, start: 0, exits: Vec::new(), sp_off: 0, el: 0, cached: Vec::new(), dirty: 0, flags_next: None, flags_now: None, fp_ok: false, acc_el: None, next_op: None, skip_next: false };
+    let mut t = Translator { e: Emitter::new(), cells: &mut cells, start: 0, exits: Vec::new(), sp_off: 0, el: 0, cached: Vec::new(), dirty: 0, flags_next: None, flags_now: None, fp_ok: false, cold: Vec::new(), acc_el: None, next_op: None, skip_next: false };
     t.prologue();
     t.e.code.len()
 }
