@@ -291,7 +291,7 @@ fn system_saves(fw: &Path, keys: &HashMap<String, Vec<u8>>, search: Option<&[u8]
 const BOOT_IMAGE_PACKAGE: u64 = 0x0100_0000_0000_0819;
 
 /// package2 from the firmware's BootImagePackage (its RomFS nx/package2).
-fn package2_from_firmware(
+pub(crate) fn package2_from_firmware(
     fw: &Path,
     keys: &HashMap<String, Vec<u8>>,
     search: Option<&[u8]>,

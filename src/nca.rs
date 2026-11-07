@@ -36,6 +36,11 @@ impl<'a> Keys<'a> {
         Keys { map, master, search }
     }
 
+    /// The master keys known so far (index = generation).
+    pub fn masters(&self) -> Vec<(usize, [u8; 16])> {
+        self.master.iter().enumerate().filter_map(|(i, k)| k.map(|k| (i, k))).collect()
+    }
+
     fn get(&self, name: &str) -> Result<&[u8], String> {
         self.map.get(name).map(|v| v.as_slice()).ok_or_else(|| format!("key {} missing", name))
     }
@@ -141,7 +146,7 @@ impl Nca {
 
     /// The master key this NCA needs, searching the payload for a missing
     /// newest master KEK source if necessary.
-    fn master_key(&self, keys: &mut Keys) -> Result<[u8; 16], String> {
+    pub(crate) fn master_key(&self, keys: &mut Keys) -> Result<[u8; 16], String> {
         if let Some(Some(k)) = keys.master.get(self.key_gen) {
             return Ok(*k);
         }
@@ -376,4 +381,140 @@ fn lz4_block(src: &[u8], size: usize) -> Vec<u8> {
         }
     }
     out
+}
+
+/// BLZ (backwards LZ) as KIPs use: `data` is the compressed segment; the
+/// result is `size` bytes.
+#[cfg(test)]
+fn blz(data: &[u8], size: usize) -> Vec<u8> {
+    let mut b = data.to_vec();
+    let n = b.len();
+    if n < 12 {
+        return b;
+    }
+    let w = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
+    let (cmp_and_hdr, hdr, addl) = (w(n - 12), w(n - 8), w(n - 4));
+    b.resize(size.max(n + addl), 0);
+    let start = n - cmp_and_hdr;
+    let mut cmp = cmp_and_hdr - hdr;
+    let mut out = cmp_and_hdr + addl;
+    'outer: while out > 0 && cmp > 0 {
+        cmp -= 1;
+        let mut control = b[start + cmp];
+        for _ in 0..8 {
+            if control & 0x80 != 0 {
+                if cmp < 2 {
+                    break 'outer;
+                }
+                cmp -= 2;
+                let v = b[start + cmp] as usize | (b[start + cmp + 1] as usize) << 8;
+                let mut len = ((v >> 12) & 0xf) + 3;
+                let off = (v & 0xfff) + 3;
+                len = len.min(out);
+                out -= len;
+                for j in 0..len {
+                    b[start + out + j] = b[start + out + j + off];
+                }
+            } else {
+                if cmp < 1 {
+                    break 'outer;
+                }
+                cmp -= 1;
+                out -= 1;
+                b[start + out] = b[start + cmp];
+            }
+            control <<= 1;
+            if out == 0 {
+                break 'outer;
+            }
+        }
+    }
+    b.truncate(size);
+    b
+}
+
+/// Like `search_firmware`, for package2: the kernel and the INI1's KIPs
+/// (decompressed), decrypted with package2_key (master key of each
+/// generation over package2_key_source, the one giving "PK21").
+#[test]
+#[ignore]
+fn search_package2() {
+    let dir = std::env::var("SL_FW_DIR").unwrap();
+    let keys_txt = std::fs::read_to_string(std::env::var("SL_FW_KEYS").unwrap()).unwrap();
+    let map = crate::loader::parse_key_file(&keys_txt);
+    let search = std::env::var("SL_FW_SEARCH").ok().and_then(|p| std::fs::read(p).ok());
+    let needles: Vec<Vec<u8>> = std::env::var("SL_FW_FIND").unwrap().split(',').map(|n| n.to_lowercase().into_bytes()).collect();
+    // Derive the newest master key the way the NCAs need it.
+    let mut keys = Keys::new(&map, search.as_deref());
+    for e in std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()) {
+        if let Ok(nca) = Nca::open(std::fs::read(e.path()).unwrap_or_default(), &keys) {
+            let _ = nca.master_key(&mut keys);
+        }
+    }
+    let pk2 = crate::nand::package2_from_firmware(std::path::Path::new(&dir), &map, search.as_deref()).unwrap().expect("package2");
+    let src = map.get("package2_key_source").expect("package2_key_source");
+    let mut found = None;
+    for (gen, mk) in keys.masters() {
+        let key = ecb_decrypt(&mk, src);
+        let mut hdr = pk2[0x100..0x200].to_vec();
+        let ctr = u128::from_be_bytes(hdr[..16].try_into().unwrap());
+        ctr_crypt(&key, ctr, &mut hdr);
+        if &hdr[0x50..0x54] == b"PK21" {
+            println!("package2: key generation {:#x}, version {:#x}", gen, hdr[0x5c]);
+            found = Some((key, hdr));
+            break;
+        }
+    }
+    let (key, hdr) = found.expect("no package2 key works");
+    let u = |o: usize| u32::from_le_bytes(hdr[o..o + 4].try_into().unwrap()) as usize;
+    let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut pos = 0x200;
+    for sec in 0..4 {
+        let size = u(0x60 + 4 * sec);
+        if size == 0 {
+            continue;
+        }
+        let mut d = pk2[pos..pos + size].to_vec();
+        pos += size;
+        ctr_crypt(&key, u128::from_be_bytes(hdr[0x10 + 16 * sec..0x20 + 16 * sec].try_into().unwrap()), &mut d);
+        // KIPs of the INI1 (inside the kernel section since 8.0.0).
+        let mut at = 0;
+        while let Some(p) = d[at..].windows(4).position(|w| w == b"KIP1") {
+            let k = at + p;
+            at = k + 4;
+            let Some(h) = d.get(k..k + 0x100) else { break };
+            let name: String = h[4..0x10].iter().take_while(|&&c| c != 0).map(|&c| c as char).collect();
+            let flags = h[0x1f];
+            let mut off = k + 0x100;
+            let mut out = Vec::new();
+            for s in 0..3 {
+                let sh = 0x20 + 0x10 * s;
+                let dsize = u32::from_le_bytes(h[sh + 4..sh + 8].try_into().unwrap()) as usize;
+                let csize = u32::from_le_bytes(h[sh + 8..sh + 12].try_into().unwrap()) as usize;
+                let Some(seg) = d.get(off..off + csize) else { break };
+                off += csize;
+                out.extend(if flags & (1 << s) != 0 { blz(seg, dsize) } else { seg.to_vec() });
+            }
+            println!("KIP {} ({} bytes)", name, out.len());
+            blobs.push((format!("KIP {}", name), out));
+        }
+        blobs.push((format!("package2 section {}", sec), d));
+    }
+    for (name, d) in &blobs {
+        let low: Vec<u8> = d.iter().map(|b| b.to_ascii_lowercase()).collect();
+        for n in &needles {
+            let mut at = 0;
+            let mut shown = 0;
+            while let Some(p) = low[at..].windows(n.len()).position(|w| w == &n[..]) {
+                let p = at + p;
+                let ctx: String = d[p.saturating_sub(48)..(p + n.len() + 48).min(d.len())].iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect();
+                println!("{} +{:#x} [{}]: {}", name, p, String::from_utf8_lossy(n), ctx);
+                at = p + 1;
+                shown += 1;
+                if shown >= 40 {
+                    break;
+                }
+            }
+        }
+    }
 }
