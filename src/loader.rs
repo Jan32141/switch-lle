@@ -33,6 +33,8 @@ pub struct Config {
     pub boot1: Option<PathBuf>,
     pub rawnand: Option<PathBuf>,
     pub sd: Option<PathBuf>,
+    /// Game card image (XCI) in the card slot.
+    pub gamecard: Option<PathBuf>,
     pub writable_storage: bool,
     /// Generated NAND: ignore and do not write `saved_writes.bin`.
     pub fresh_nand: bool,
@@ -148,6 +150,13 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
             None => mk(&cfg.rawnand, 64 << 20)?,
         };
         let mut user = user;
+        // Fuse the device id PRODINFO was made for: exosphère binds the
+        // sealed calibration keys (eTicket, SSL, game card) to it.
+        let keys = cfg.keys.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| parse_key_file(&t));
+        if let Some(id) = crate::nand::prodinfo_device_id(&mut user, keys.as_ref()) {
+            m.bus.dev.fuse.set_device_id(id);
+            crate::info!("device id {:#018x} (from PRODINFO)", id);
+        }
         // A generated NAND keeps the console's writes in <dir>/saved_writes.bin.
         let journal = cfg
             .nand
@@ -169,6 +178,14 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
                 Storage::Memory(vec![0; 4 << 20]),
             ],
         ));
+    }
+    // The game card slot: the ASIC on SDMMC2, with the card image inserted
+    // (card detect, GPIO S3, is active low).
+    if let Some(xci) = &cfg.gamecard {
+        m.bus.dev.sdmmc[1].attach(Card::gc_asic(Some(storage(xci, false)?)));
+        let s = crate::soc::gpio::port_index("S");
+        m.bus.dev.gpio.set_input(s, 3, false);
+        crate::info!("game card: {}", xci.display());
     }
     if let Some(sd) = &cfg.sd {
         m.bus.dev.sdmmc[0].attach(Card::new(CardKind::Sd, vec![storage(sd, cfg.writable_storage)?]));

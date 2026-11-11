@@ -341,10 +341,17 @@ impl Storage {
 // Card model
 // ----------------------------------------------------------------------------
 
+/// `DataPhase::Write` targets of the game card ASIC: the operation block
+/// (CMD60) and the operation's data pages.
+const GC_OPERATION: usize = usize::MAX;
+const GC_PAGES: usize = usize::MAX - 1;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CardKind {
     Sd,
     Emmc,
+    /// The game card ASIC (see `gcasic`).
+    GcAsic,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -384,6 +391,8 @@ pub struct Card {
     block_count_preset: Option<u32>,
     /// Kept guest writes to the user partition (see `Journal`).
     pub journal: Option<Journal>,
+    /// The ASIC state of a `CardKind::GcAsic` card.
+    pub gc: Option<Box<super::gcasic::GcAsic>>,
 }
 
 /// Guest writes to a generated (in-memory) user partition, saved to a file
@@ -491,14 +500,27 @@ impl Card {
             ext_csd: [0; 512],
             block_count_preset: None,
             journal: None,
+            gc: None,
         };
         c.init_ext_csd();
+        c
+    }
+
+    /// The game card ASIC, with the card image `xci` inserted (or none).
+    pub fn gc_asic(xci: Option<Storage>) -> Card {
+        let mut c = Card::new(CardKind::GcAsic, Vec::new());
+        // The ASIC needs no identification: it takes commands after tuning.
+        c.state = CardState::Tran;
+        c.gc = Some(Box::new(super::gcasic::GcAsic::new(xci)));
         c
     }
 
     /// The same card after a power cycle: its contents (and journal) with
     /// the protocol state reset.
     pub fn power_cycled(self) -> Card {
+        if self.kind == CardKind::GcAsic {
+            return Card::gc_asic(self.gc.and_then(|g| g.xci));
+        }
         let mut c = Card::new(self.kind, self.parts);
         c.journal = self.journal;
         c
@@ -506,6 +528,14 @@ impl Card {
 
     /// A guest write to partition `part` at byte `addr`.
     fn write(&mut self, part: usize, addr: u64, buf: &[u8]) {
+        if let Some(gc) = self.gc.as_mut() {
+            if part == GC_OPERATION {
+                gc.write_operation(buf);
+            } else {
+                gc.write_pages(buf);
+            }
+            return;
+        }
         if part != 0 && self.kind == CardKind::Emmc {
             // The boot partitions hold the BCT and package1: worth seeing.
             crate::info!("eMMC: write to {} at {:#x} ({} bytes)", ["USER", "BOOT0", "BOOT1"][part.min(2)], addr, buf.len());
@@ -578,7 +608,7 @@ impl Card {
                     | (((26u128 << 4) | 1) << 8) // 2026-01
                     | 1
             }
-            CardKind::Emmc => {
+            CardKind::Emmc | CardKind::GcAsic => {
                 (0x15u128 << 120)            // MID
                     | (0x01u128 << 112)      // CBX: BGA
                     | (0x00u128 << 104)      // OID
@@ -609,7 +639,7 @@ impl Card {
                     | (9u128 << 22)           // WRITE_BL_LEN = 512
                     | 1
             }
-            CardKind::Emmc => {
+            CardKind::Emmc | CardKind::GcAsic => {
                 // CSD_STRUCTURE 3 / SPEC_VERS 4; C_SIZE = 0xFFF means the
                 // real capacity is in EXT_CSD SEC_COUNT (> 2 GiB devices).
                 (3u128 << 126)
@@ -638,6 +668,9 @@ impl Card {
     /// Execute a command. Returns the response, data phase and whether the
     /// command index is unknown / timed out.
     fn command(&mut self, idx: u8, arg: u32, blk_size: usize, blk_count: usize) -> Result<(Resp, DataPhase), ()> {
+        if self.kind == CardKind::GcAsic {
+            return self.gc_command(idx, arg, blk_size, blk_count);
+        }
         let app = std::mem::take(&mut self.app_cmd);
         if app && self.kind == CardKind::Sd {
             return self.app_command(idx, arg, blk_size);
@@ -786,6 +819,49 @@ impl Card {
             }
         };
         Ok(r)
+    }
+
+    /// The game card ASIC's commands (see `gcasic`).
+    fn gc_command(&mut self, idx: u8, arg: u32, blk_size: usize, blk_count: usize) -> Result<(Resp, DataPhase), ()> {
+        let st = self.status();
+        let gc = self.gc.as_mut().ok_or(())?;
+        let count = self.block_count_preset.take().map(|c| c as usize).unwrap_or(blk_count);
+        let len = |n: usize| n * blk_size.max(1);
+        Ok(match idx {
+            12 => (Resp::R1b(st), DataPhase::None),
+            13 => (Resp::R1(st), DataPhase::None),
+            21 => (Resp::R1(st), DataPhase::Read(vec![0xff; blk_size.max(128)])),
+            23 => {
+                self.block_count_preset = Some(arg & 0xffff);
+                (Resp::R1(st), DataPhase::None)
+            }
+            17 | 18 => {
+                let n = if idx == 17 { 1 } else { count };
+                (Resp::R1(st), DataPhase::Read(gc.read_pages(len(n))))
+            }
+            24 | 25 => {
+                let n = if idx == 24 { 1 } else { count };
+                (Resp::R1(st), DataPhase::Write { part: GC_PAGES, addr: arg as u64, len: len(n) })
+            }
+            60 => (Resp::R1(st), DataPhase::Write { part: GC_OPERATION, addr: 0, len: super::gcasic::OP_SIZE }),
+            61 => {
+                gc.finish_operation();
+                (Resp::R1b(st), DataPhase::None)
+            }
+            62 => {
+                crate::info!("GC ASIC: sleep");
+                gc.asleep = true;
+                (Resp::R1b(st), DataPhase::None)
+            }
+            63 => {
+                crate::info!("GC ASIC: update key");
+                (Resp::R1b(st), DataPhase::None)
+            }
+            _ => {
+                crate::info!("GC ASIC: unsupported CMD{} arg {:#x}", idx, arg);
+                return Err(());
+            }
+        })
     }
 
     fn app_command(&mut self, idx: u8, arg: u32, _blk_size: usize) -> Result<(Resp, DataPhase), ()> {

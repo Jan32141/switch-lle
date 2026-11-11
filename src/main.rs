@@ -29,6 +29,8 @@ STORAGE / CONSOLE DATA (all are your own dumps):
                                    encryption with --keys) or are made empty
     --firmware <dir>               system update .nca files for the virtual SYSTEM
     --sd <file>                    raw SD card image
+    --gamecard <file.xci>          a game card in the slot (game card ASIC on SDMMC2;
+                                   the ASIC handshake is not emulated yet)
     --writable                     let the guest write to the images
     --fresh                        with --nand <dir>: start without the console's saved
                                    writes (<dir>/saved_writes.bin) and do not save them
@@ -224,6 +226,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--boot1" => cfg.boot1 = Some(next(&mut it, &a)?.into()),
             "--rawnand" => cfg.rawnand = Some(next(&mut it, &a)?.into()),
             "--sd" => cfg.sd = Some(next(&mut it, &a)?.into()),
+            "--gamecard" => cfg.gamecard = Some(next(&mut it, &a)?.into()),
             "--writable" => cfg.writable_storage = true,
             "--fresh" => cfg.fresh_nand = true,
             "--fuses" => cfg.fuses = Some(next(&mut it, &a)?.into()),

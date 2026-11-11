@@ -29,6 +29,7 @@ pub mod kfuse;
 pub mod map;
 pub mod max77620_rtc;
 pub mod compute;
+pub mod gcasic;
 pub mod gpu3d;
 pub mod joycon;
 pub mod shader;

@@ -324,6 +324,31 @@ pub(crate) fn package2_from_firmware(
     Ok(None)
 }
 
+/// The device id in the PRODINFO of `nand` (from the "NX<16 hex>-0" id in
+/// the ECC B233 device certificate), decrypting it with bis_key_00 when it
+/// is stored encrypted. Exosphère checks sealed calibration keys against
+/// the device id in the fuses, so these must agree.
+pub fn prodinfo_device_id(nand: &mut Storage, keys: Option<&HashMap<String, Vec<u8>>>) -> Option<u64> {
+    let (_, off, _) = LAYOUT.iter().find(|(n, ..)| *n == "PRODINFO")?;
+    let mut cal = vec![0u8; BIS_SECTOR as usize];
+    nand.read_at(*off, &mut cal);
+    if &cal[..4] != b"CAL0" {
+        let bis = keys?.get("bis_key_00").filter(|k| k.len() == 32)?;
+        Xts::new(bis).decrypt_sector(0, &mut cal);
+        if &cal[..4] != b"CAL0" {
+            return None;
+        }
+    }
+    // EccB233DeviceCertificate at 0x480, subject name at +0xc4.
+    let id = &cal[0x480 + 0xc4..0x480 + 0xc4 + 20];
+    if &id[..2] != b"NX" {
+        return None;
+    }
+    let hex = std::str::from_utf8(&id[2..18]).ok()?;
+    let v = u64::from_str_radix(hex, 16).ok()?;
+    Some(v & 0x00ff_ffff_ffff_ffff)
+}
+
 pub fn build(
     dir: &Path,
     keys: Option<&HashMap<String, Vec<u8>>>,
@@ -457,6 +482,20 @@ fn write_nonzero(s: &mut Storage, off: u64, data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_id_from_encrypted_prodinfo() {
+        let bis: Vec<u8> = (0..32u8).collect();
+        let keys: HashMap<String, Vec<u8>> = [("bis_key_00".to_string(), bis.clone())].into();
+        let mut cal = vec![0u8; BIS_SECTOR as usize];
+        cal[..4].copy_from_slice(b"CAL0");
+        cal[0x480 + 0xc4..0x480 + 0xc4 + 20].copy_from_slice(b"NX6300123456789ABC-0");
+        Xts::new(&bis).encrypt_sector(0, &mut cal);
+        let mut s = Storage::sparse(total_size());
+        s.write_at(0x4400, &cal);
+        assert_eq!(prodinfo_device_id(&mut s, Some(&keys)), Some(0x0000_1234_5678_9abc));
+        assert_eq!(prodinfo_device_id(&mut s, None), None);
+    }
 
     #[test]
     fn gpt_is_valid() {
