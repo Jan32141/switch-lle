@@ -687,12 +687,80 @@ fn menu_items(m: &switch_lle::machine::Machine, paused: bool, show_speed: bool) 
     vec![
         ("Left Joy-Con", Some(joycon_attached(m, false)), None),
         ("Right Joy-Con", Some(joycon_attached(m, true)), None),
+        ("Game card", Some(switch_lle::loader::gamecard_inserted(m)), None),
         ("Show speed", Some(show_speed), None),
         ("Pause", Some(paused), Some("P")),
         ("Screenshot", None, Some("F11")),
         ("Press HOME", None, Some("H")),
         ("Restart console", None, None),
     ]
+}
+
+/// The menu's game card switch: eject the card, or open a file dialog for
+/// an .xci file. The dialog runs on its own thread so the console keeps
+/// running; its answer arrives through `picker` (see `gamecard_picked`).
+fn toggle_gamecard(m: &mut switch_lle::machine::Machine, picker: &mut Option<std::sync::mpsc::Receiver<Pick>>, last: Option<&std::path::Path>) {
+    use switch_lle::loader::{gamecard_inserted, insert_gamecard};
+    if gamecard_inserted(m) {
+        let _ = insert_gamecard(m, None);
+        return;
+    }
+    if picker.is_some() {
+        return; // a dialog is already open
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let last = last.map(|p| p.to_path_buf());
+    std::thread::spawn(move || {
+        let _ = tx.send(pick_xci(last.as_deref()));
+    });
+    *picker = Some(rx);
+}
+
+/// The file dialog's answer, once there is one: insert the chosen card
+/// (with no dialog program, the --gamecard image).
+fn gamecard_picked(
+    m: &mut switch_lle::machine::Machine,
+    picker: &mut Option<std::sync::mpsc::Receiver<Pick>>,
+    path: &mut Option<std::path::PathBuf>,
+) -> bool {
+    let Some(answer) = picker.as_ref().and_then(|r| r.try_recv().ok()) else { return false };
+    *picker = None;
+    match answer {
+        Pick::Chosen(p) => *path = Some(p),
+        Pick::Cancelled => return false,
+        Pick::NoDialog => {}
+    }
+    let Some(p) = path.clone() else {
+        eprintln!("[warn ] game card: no file dialog (install zenity or kdialog) and no --gamecard <file.xci>");
+        return false;
+    };
+    if let Err(e) = switch_lle::loader::insert_gamecard(m, Some(&p)) {
+        eprintln!("[warn ] game card: {}", e);
+    }
+    true
+}
+
+enum Pick {
+    Chosen(std::path::PathBuf),
+    Cancelled,
+    NoDialog,
+}
+
+/// Ask for an .xci file with zenity or kdialog, whichever is installed,
+/// starting where the last one was.
+fn pick_xci(last: Option<&std::path::Path>) -> Pick {
+    let start = last.map(|p| p.display().to_string()).unwrap_or_else(|| "./".into());
+    let zenity = ["--file-selection".to_string(), "--title=Insert game card".into(), format!("--filename={}", start),
+        "--file-filter=Game card (XCI) | *.xci *.XCI".into(), "--file-filter=All files | *".into()];
+    let kdialog = ["--title".to_string(), "Insert game card".into(), "--getopenfilename".into(), start.clone(),
+        "*.xci *.XCI|Game card (XCI)".into()];
+    for (cmd, args) in [("zenity", &zenity[..]), ("kdialog", &kdialog[..])] {
+        if let Ok(out) = std::process::Command::new(cmd).args(args).output() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return if out.status.success() && !p.is_empty() { Pick::Chosen(p.into()) } else { Pick::Cancelled };
+        }
+    }
+    Pick::NoDialog
 }
 
 /// Save the emulated screen as screenshots/switch-<unix time>.png.
@@ -759,6 +827,19 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
     // A menu bar change to show at once.
     let mut menu_dirty = false;
     let mut menu_open = false;
+    // The game card image the menu inserts (from --gamecard or chosen).
+    let mut gamecard_path = o.cfg.gamecard.clone();
+    let mut gamecard_picker = None;
+    // SL_GAMECARD_AT="40000:game.xci,90000:-": insert that image (or eject
+    // with -) at those emulated milliseconds.
+    let mut gamecard_script: Vec<(u64, String)> = std::env::var("SL_GAMECARD_AT")
+        .map(|v| {
+            v.split(',')
+                .filter_map(|e| e.split_once(':'))
+                .filter_map(|(t, f)| Some((t.trim().parse().ok()?, f.trim().to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
     // Joy-Con buttons held on the keyboard.
     let mut keys = switch_lle::soc::joycon::Buttons::default();
     let mut last_save = std::time::Instant::now();
@@ -894,6 +975,20 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
             joycon_script.remove(0);
             menu_dirty = true;
         }
+        if gamecard_picked(m, &mut gamecard_picker, &mut gamecard_path) {
+            menu_dirty = true;
+        }
+        while let Some((at, file)) = gamecard_script.first().cloned() {
+            if now_ms < at {
+                break;
+            }
+            let image = (file != "-").then(|| std::path::PathBuf::from(&file));
+            if let Err(e) = switch_lle::loader::insert_gamecard(m, image.as_deref()) {
+                eprintln!("[warn ] game card: {}", e);
+            }
+            gamecard_script.remove(0);
+            menu_dirty = true;
+        }
         if window.as_ref().is_some_and(|p| p.failed.load(std::sync::atomic::Ordering::Relaxed)) {
             eprintln!("[warn ] window: drawing failed; closing it");
             window = None;
@@ -923,10 +1018,14 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                                     let right = i == 1;
                                     attach_joycon(m, right, !joycon_attached(m, right));
                                 }
-                                2 => show_speed = !show_speed,
-                                3 => paused = !paused,
-                                4 => save_screenshot(m),
-                                5 => press_home(m),
+                                2 => {
+                                    toggle_gamecard(m, &mut gamecard_picker, gamecard_path.as_deref());
+                                    menu_open = false;
+                                }
+                                3 => show_speed = !show_speed,
+                                4 => paused = !paused,
+                                5 => save_screenshot(m),
+                                6 => press_home(m),
                                 _ => {
                                     eprintln!("[info ] restarting the console (menu)");
                                     m.bus.sig.reboot_requested = true;

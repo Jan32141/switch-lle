@@ -363,6 +363,7 @@ mod preview {
         let t = [
             item("Left Joy-Con", Some(true), None),
             item("Right Joy-Con", Some(false), None),
+            item("Game card", Some(true), None),
             item("Show speed", Some(true), None),
             item("Pause", Some(false), Some("P")),
             item("Screenshot", None, Some("F11")),

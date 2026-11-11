@@ -188,13 +188,8 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
             ],
         ));
     }
-    // The game card slot: the ASIC on the controller at 0x700b0400 (where FS drives it), with the card image inserted
-    // (card detect, GPIO S3, is active low).
     if let Some(xci) = &cfg.gamecard {
-        m.bus.dev.sdmmc[2].attach(Card::gc_asic(Some(storage(xci, false)?)));
-        let s = crate::soc::gpio::port_index("S");
-        m.bus.dev.gpio.set_input(s, 3, false);
-        crate::info!("game card: {}", xci.display());
+        insert_gamecard(&mut m, Some(xci))?;
     }
     if let Some(sd) = &cfg.sd {
         m.bus.dev.sdmmc[0].attach(Card::new(CardKind::Sd, vec![storage(sd, cfg.writable_storage)?]));
@@ -336,6 +331,39 @@ mod tests {
         assert_eq!(split_parts(&single), vec![single.clone()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The game card slot controller: FS drives the ASIC through the SD host
+/// controller at 0x700b0400.
+const GAMECARD_SDMMC: usize = 2;
+
+/// Insert the game card image `xci` (an XCI file), or eject the card with
+/// `None`. The ASIC stays on its controller once there; card detect (GPIO
+/// S3) is active low and interrupts FS as on hardware.
+pub fn insert_gamecard(m: &mut Machine, xci: Option<&std::path::Path>) -> Result<(), String> {
+    use crate::soc::gpio::port_index;
+    let image = match xci {
+        Some(p) => Some(storage(&p.to_path_buf(), false)?),
+        None => None,
+    };
+    let inserted = image.is_some();
+    let ctrl = &mut m.bus.dev.sdmmc[GAMECARD_SDMMC];
+    match ctrl.card.as_mut().and_then(|c| c.gc.as_mut()) {
+        Some(gc) => gc.xci = image,
+        None => ctrl.attach(Card::gc_asic(image)),
+    }
+    m.bus.dev.gpio.set_input(port_index("S"), 3, !inserted);
+    m.bus.dev.update_gpio_irqs();
+    match xci {
+        Some(p) => crate::info!("game card inserted: {}", p.display()),
+        None => crate::info!("game card ejected"),
+    }
+    Ok(())
+}
+
+/// Whether a game card is in the slot.
+pub fn gamecard_inserted(m: &Machine) -> bool {
+    m.bus.dev.sdmmc[GAMECARD_SDMMC].card.as_ref().and_then(|c| c.gc.as_ref()).is_some_and(|g| g.xci.is_some())
 }
 
 /// Attach (or detach) the right or left Joy-Con: its rail detect line (H6
