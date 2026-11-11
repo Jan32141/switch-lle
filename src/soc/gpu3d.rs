@@ -280,6 +280,9 @@ fn copy_box_from_target(rt: &RenderTarget, b: (u32, u32, u32, u32), mem: &[u8], 
     });
 }
 
+/// SCISSOR_ENABLE of viewport 0 (word index); the x and y ranges follow.
+const SCISSOR: usize = 0x380;
+
 /// Write-back time by part (ns): reading from the graphics card (wait,
 /// map, copy out), arranging into the target's layout, writing guest
 /// memory, re-watching the pages. Shown in the progress line.
@@ -1525,6 +1528,16 @@ impl Renderer {
                 }
             }
         }
+        // The scissor rectangle of viewport 0 (SCISSOR_ENABLE, then x and
+        // y as min | max << 16, top-left origin): menus clip scrolled
+        // lists to their area with it.
+        if regs[SCISSOR] & 1 != 0 {
+            let (sx, sy) = (regs[SCISSOR + 1], regs[SCISSOR + 2]);
+            xlo = xlo.max((sx & 0xffff) as i32);
+            xhi = xhi.min((sx >> 16) as i32);
+            ylo = ylo.max((sy & 0xffff) as i32);
+            yhi = yhi.min((sy >> 16) as i32);
+        }
         if !(xlo < xhi && ylo < yhi) {
             let first: Vec<[f32; 2]> = tris.first().map(|t| t.iter().filter_map(|&v| screen.get(v).map(|q| [q[0], q[1]])).collect()).unwrap_or_default();
             note_skip(format!(
@@ -1733,7 +1746,7 @@ impl Renderer {
             // addresses already folded into the vertex results, textures
             // and constants below) changes from draw to draw without
             // changing the pixels.
-            let state: Vec<u32> = [rt.width, rt.height, rt.format, rt.tile_mode, blend_on as u32, topology]
+            let state: Vec<u32> = [rt.width, rt.height, rt.format, rt.tile_mode, blend_on as u32, topology, regs[SCISSOR] & 1, regs[SCISSOR + 1], regs[SCISSOR + 2]]
                 .into_iter()
                 .chain(b)
                 .chain(vp.iter().map(|v| v.to_bits()))
