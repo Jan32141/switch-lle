@@ -61,6 +61,9 @@ pub struct Display {
     pub syncpt_incrs: Vec<usize>,
     /// Window update syncpoints that fire at the next vertical blank.
     pending_incrs: Vec<usize>,
+    /// Framebuffer address writes so far: each is a new frame handed to
+    /// the display (the window shows frames as they come).
+    pub flips: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -129,7 +132,7 @@ impl FbInfo {
 
 impl Display {
     pub fn new() -> Display {
-        Display { regs: RegFile::default(), win: Default::default(), syncpt_incrs: Vec::new(), pending_incrs: Vec::new() }
+        Display { regs: RegFile::default(), win: Default::default(), syncpt_incrs: Vec::new(), pending_incrs: Vec::new(), flips: 0 }
     }
 
     /// A frame has been scanned out: raise frame end and vertical blank.
@@ -338,6 +341,7 @@ impl Mmio for Display {
             let w = self.selected();
             self.win[w].set(off, val);
             if off == WINBUF_START_ADDR {
+                self.flips += 1;
                 crate::debug!("DC: window {} framebuffer at {:#x}", (b'A' + w as u8) as char, val);
             }
         } else {

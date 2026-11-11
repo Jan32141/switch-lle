@@ -697,6 +697,9 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
         }
     }
     let mut last_present = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    // Display frames shown so far, and when a newer one appeared.
+    let mut shown_flips = 0u64;
+    let mut new_frame_at: Option<std::time::Instant> = None;
     // A menu bar change to show at once.
     let mut menu_dirty = false;
     let mut menu_open = false;
@@ -792,7 +795,10 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
             );
             last = (now, total, adsp, m.adsp_ns);
         }
-        let limit = m.total_instructions() + 1_000_000;
+        // With a window, shorter steps (about 7 ms in the HOME menu) so a new
+        // frame and input are noticed in time for 60 Hz.
+        let step = if window.is_some() { 500_000 } else { 1_000_000 };
+        let limit = m.total_instructions() + step;
         let limit = o.max_instr.map_or(limit, |max| limit.min(max));
         let r = m.run(Some(limit));
         // SL_REBOOT_AT=<ms>: request a reboot at that emulated time (once).
@@ -890,7 +896,21 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                     _ => {}
                 }
             }
-            if menu_dirty || last_present.elapsed() >= std::time::Duration::from_millis(33) {
+            // Once Horizon's compositor drives the display, each frame it
+            // hands over is shown once, a few ms later (the GPU thread is
+            // still writing it back to memory); before that, 30 times a
+            // second. At least every 250 ms either way.
+            let composited = m.bus.dev.display.iter().any(|d| d.composited());
+            let flips: u64 = m.bus.dev.display.iter().map(|d| d.flips).sum();
+            if flips != shown_flips && new_frame_at.is_none() {
+                new_frame_at = Some(std::time::Instant::now());
+            }
+            let due = if composited {
+                new_frame_at.is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(4))
+            } else {
+                last_present.elapsed() >= std::time::Duration::from_millis(33)
+            };
+            if menu_dirty || due || last_present.elapsed() >= std::time::Duration::from_millis(250) {
                 menu_dirty = false;
                 last_present = std::time::Instant::now();
                 let _time = Defer(|| {
@@ -907,6 +927,9 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                 if pres.tx.as_ref().is_some_and(|tx| tx.try_send(shot).is_err()) {
                     // Still drawing the last one: try again next time.
                     menu_dirty = true;
+                } else {
+                    shown_flips = flips;
+                    new_frame_at = None;
                 }
             }
         }
