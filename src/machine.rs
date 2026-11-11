@@ -53,6 +53,9 @@ pub struct Machine {
     adsp_slices: u64,
     /// Host time spent running the audio DSP (ns).
     pub adsp_ns: u64,
+    /// SL_GPIO_AT: scripted GPIO input changes (emulated µs, port, pin,
+    /// level), soonest last.
+    gpio_script: Vec<(u64, usize, u32, bool)>,
     pub adsp_running: bool,
     /// Emulated time (µs) of the next ADSP PC sample (debug log).
     adsp_sample_us: u64,
@@ -72,6 +75,24 @@ pub struct Machine {
     adsp_worker: Option<crate::adsp_worker::AdspWorker>,
     /// Slices left in the DSP worker's current quantum (0 = not running).
     adsp_left: u64,
+}
+
+/// SL_GPIO_AT=<ms>:<port><pin>=<0|1>,...: set GPIO inputs at those
+/// emulated times (e.g. 40000:S3=0 pulls PS3 low at 40 s).
+fn gpio_script() -> Vec<(u64, usize, u32, bool)> {
+    let mut v: Vec<(u64, usize, u32, bool)> = std::env::var("SL_GPIO_AT")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|e| {
+            let (at, what) = e.trim().split_once(':')?;
+            let (pad, lvl) = what.split_once('=')?;
+            let split = pad.find(|c: char| c.is_ascii_digit())?;
+            let port = crate::soc::gpio::port_index(&pad[..split].to_ascii_uppercase());
+            Some((at.parse::<u64>().ok()? * 1000, port, pad[split..].parse().ok()?, lvl == "1"))
+        })
+        .collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v
 }
 
 /// Instructions the DSP thread runs between looks at its stop flag
@@ -107,6 +128,7 @@ impl Machine {
             #[cfg(all(target_arch = "x86_64", unix))]
             a9_jit: None,
             adsp_worker: None,
+            gpio_script: gpio_script(),
             adsp_left: 0,
         }
     }
@@ -253,6 +275,15 @@ impl Machine {
 
     /// Run one scheduling slice. Returns false if nothing could run.
     pub fn run_slice(&mut self) -> bool {
+        while self.gpio_script.last().is_some_and(|e| e.0 <= self.bus.clock.us()) {
+            let (_, port, pin, level) = self.gpio_script.pop().unwrap();
+            self.bus.dev.gpio.set_input(port, pin, level);
+            let g = &self.bus.dev.gpio;
+            crate::info!(
+                "GPIO: input port {} pin {} set {} (SL_GPIO_AT): CNF {:#x} OE {:#x} INT_ENB {:#x} INT_LVL {:#x} INT_STA {:#x}",
+                port, pin, if level { "high" } else { "low" }, g.regs[0][port], g.regs[1][port], g.regs[5][port], g.regs[6][port], g.regs[4][port]
+            );
+        }
         if self.bus.sig.adsp_reset_released {
             self.adsp_join();
         }

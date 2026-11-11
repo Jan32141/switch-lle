@@ -24,7 +24,7 @@ pub fn port_index(name: &str) -> usize {
 
 pub struct Gpio {
     // [field][port]
-    regs: [[u32; NUM_PORTS]; 8],
+    pub regs: [[u32; NUM_PORTS]; 8],
     /// Externally driven input levels (bit set = high).
     pub input_level: [u32; NUM_PORTS],
 }
