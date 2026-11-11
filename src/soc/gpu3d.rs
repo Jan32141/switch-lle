@@ -280,6 +280,17 @@ fn copy_box_from_target(rt: &RenderTarget, b: (u32, u32, u32, u32), mem: &[u8], 
     });
 }
 
+/// Write-back time by part (ns): reading from the graphics card (wait,
+/// map, copy out), arranging into the target's layout, writing guest
+/// memory, re-watching the pages. Shown in the progress line.
+pub static WRITE_BACK_NS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn wb_time(part: usize, t: std::time::Instant) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    WRITE_BACK_NS[part].fetch_add((now - t).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    now
+}
+
 /// Put a read-back box (`px`, linear) into guest memory and watch the
 /// target again (memory and the GPU copy agree up to it).
 fn write_box(res: &mut Resident, b: (u32, u32, u32, u32), px: &[u8], ctx: &mut Ctx, gens: &mut PageGens) {
@@ -287,6 +298,7 @@ fn write_box(res: &mut Resident, b: (u32, u32, u32, u32), px: &[u8], ctx: &mut C
     let (x0, x1, y0, y1) = b;
     let (w, h) = (rt.pixels_wide(), rt.height);
     let size = rt.size() as usize;
+    let t = std::time::Instant::now();
     let spans = rt_spans(&rt, (x0 as i32, x1 as i32, y0 as i32, y1 as i32), size);
     // A buffer kept between write-backs (a new 3.6 MB one each frame costs
     // its page faults); zeroed only where the box leaves bytes unwritten.
@@ -305,18 +317,23 @@ fn write_box(res: &mut Resident, b: (u32, u32, u32, u32), px: &[u8], ctx: &mut C
         }
     }
     copy_box_into_target(&rt, (x0, x1, y0, y1), px, &mut buf);
+    let t = wb_time(1, t);
     for &(o, n) in &spans {
         gpu_write(ctx, res.inst, rt.va + o as u64, &buf[o..o + n]);
     }
     BUF.with(|b| *b.borrow_mut() = buf);
+    let t = wb_time(2, t);
     let pages = phys_pages(ctx, res.inst, rt.va, size as u64);
     res.watched = gens.watch(ctx, pages);
+    wb_time(3, t);
 }
 
 /// Collect a write-back started earlier into memory.
 fn finish_pending(gl: &mut gl::GlRenderer, res: &mut Resident, ctx: &mut Ctx, gens: &mut PageGens) {
     if let Some((p, b)) = res.pending.take() {
+        let t = std::time::Instant::now();
         let px = gl.finish_read(p);
+        wb_time(0, t);
         write_box(res, b, &px, ctx, gens);
     }
 }
@@ -340,7 +357,9 @@ fn flush_one(gl: &mut gl::GlRenderer, res: &mut Resident, ctx: &mut Ctx, gens: &
     finish_pending(gl, res, ctx, gens);
     if let Some(b) = res.dirty.take() {
         let rt = res.rt;
+        let t = std::time::Instant::now();
         let px = gl.read_back(rt.va, rt.pixels_wide(), rt.height, matches!(rt.format, 0xcf | 0xd0), b);
+        wb_time(0, t);
         write_box(res, b, &px, ctx, gens);
     }
     t.elapsed().as_nanos() as u64

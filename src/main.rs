@@ -767,6 +767,11 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                     "[gpu  ] on the graphics card: {} draws ({:.0}% of host time in GL draw calls), {} uploads ({:.0}%), write-backs {} for textures + {} for CPU draws + {} at kicks ({:.0}%)",
                     rs[0], rs[3] as f64 / 1e9 / dt * 100.0, rs[1], rs[2] as f64 / 1e9 / dt * 100.0, rs[4], rs[5], rs[6], rs[7] as f64 / 1e9 / dt * 100.0
                 );
+                let wb: Vec<f64> = switch_lle::soc::gpu3d::WRITE_BACK_NS.iter().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9 / dt * 100.0).collect();
+                eprintln!(
+                    "[gpu  ] write-back time: reading from the graphics card {:.1}%, arranging {:.1}%, writing memory {:.1}%, page tracking {:.1}% of host time",
+                    wb[0], wb[1], wb[2], wb[3]
+                );
             }
             last_gpu = g;
             // Buffered [info] lines would otherwise lag behind this line.
