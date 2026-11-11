@@ -1,15 +1,26 @@
-//! The window's menu bar: a strip above the emulated screen with a
-//! settings button that opens a small menu of switches, drawn in software
-//! with a built-in 5×7 font.
+//! The window's menu bar: a dark strip above the emulated screen with a
+//! settings button that opens a small card of switches. Drawn in software:
+//! text with a TrueType font from the system (anti-aliased), shapes with
+//! smooth edges; without a usable font, a built-in 5×7 pixel font.
 
 /// Height of the bar in pixels.
-pub const HEIGHT: usize = 24;
+pub const HEIGHT: usize = 32;
 
-const SCALE: usize = 2;
-const PAD: usize = 8;
-/// Height of one menu row and the menu's width.
-const ROW: usize = 30;
-const MENU_W: usize = 330;
+/// Height of one menu row, the menu's width and inner padding.
+const ROW: usize = 44;
+const MENU_W: usize = 300;
+const MENU_PAD: usize = 8;
+const BAR_TEXT_PX: f32 = 15.0;
+const MENU_TEXT_PX: f32 = 16.0;
+
+const BAR_BG: [u8; 3] = [0x1c, 0x1d, 0x21];
+const BAR_LINE: [u8; 3] = [0x0c, 0x0c, 0x0e];
+const BUTTON_BG: [u8; 3] = [0x2d, 0x2f, 0x35];
+const BUTTON_OPEN: [u8; 3] = [0x3c, 0x3f, 0x47];
+const TEXT: [u8; 3] = [0xec, 0xee, 0xf2];
+const MENU_BG: [u8; 3] = [0x26, 0x28, 0x2d];
+const ACCENT: [u8; 3] = [0x00, 0xc3, 0xb3];
+const TRACK_OFF: [u8; 3] = [0x4a, 0x4d, 0x55];
 
 /// A menu switch: its label and whether it is on.
 pub struct Toggle<'a> {
@@ -28,9 +39,39 @@ pub enum Hit {
     Outside,
 }
 
-/// The gear icon (7×7, bit 6 = leftmost column).
-const GEAR: [u8; 7] = [0x14, 0x3e, 0x63, 0x22, 0x63, 0x3e, 0x14];
-const SETTINGS: &str = "SETTINGS";
+const SETTINGS: &str = "Settings";
+
+/// The system's sans-serif font (SL_UI_FONT=<file> picks another), loaded
+/// once; None: the built-in pixel font is used.
+fn font() -> Option<&'static fontdue::Font> {
+    static FONT: std::sync::OnceLock<Option<fontdue::Font>> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        let mut paths: Vec<String> = Vec::new();
+        if let Ok(p) = std::env::var("SL_UI_FONT") {
+            paths.push(p);
+        }
+        for pattern in ["sans-serif:style=Medium", "sans-serif"] {
+            if let Ok(out) = std::process::Command::new("fc-match").args(["-f", "%{file}", pattern]).output() {
+                paths.push(String::from_utf8_lossy(&out.stdout).trim().to_string());
+            }
+        }
+        paths.extend(
+            [
+                "/usr/share/fonts/noto/NotoSans-Medium.ttf",
+                "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            ]
+            .map(String::from),
+        );
+        paths.iter().filter(|p| !p.is_empty()).find_map(|p| {
+            let bytes = std::fs::read(p).ok()?;
+            fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok()
+        })
+    })
+    .as_ref()
+}
 
 /// 5×7 glyph rows (bit 4 = leftmost column); unknown characters are blank.
 fn glyph(c: char) -> [u8; 7] {
@@ -80,19 +121,23 @@ fn glyph(c: char) -> [u8; 7] {
     }
 }
 
-fn text_width(s: &str) -> usize {
-    s.chars().count() * 6 * SCALE
+/// Width of `s` in pixels at size `px`.
+fn text_width(s: &str, px: f32) -> usize {
+    match font() {
+        Some(f) => s.chars().map(|c| f.metrics(c, px).advance_width).sum::<f32>().ceil() as usize,
+        None => s.chars().count() * 12,
+    }
 }
 
 /// The settings button's x range.
 fn button() -> (usize, usize) {
-    (PAD, PAD + 7 * SCALE + 6 + text_width(SETTINGS) + 2 * PAD)
+    (8, 8 + 12 + 16 + 8 + text_width(SETTINGS, BAR_TEXT_PX) + 14)
 }
 
 /// The open menu's rectangle (x0, x1, y0, y1).
 fn menu_rect(n: usize) -> (usize, usize, usize, usize) {
     let (x0, _) = button();
-    (x0, x0 + MENU_W, HEIGHT, HEIGHT + n * ROW + 8)
+    (x0, x0 + MENU_W, HEIGHT + 6, HEIGHT + 6 + 2 * MENU_PAD + n * ROW)
 }
 
 struct Canvas<'a> {
@@ -101,29 +146,113 @@ struct Canvas<'a> {
 }
 
 impl Canvas<'_> {
+    fn height(&self) -> usize {
+        self.rgb.len() / 3 / self.width
+    }
+
+    /// Blend colour `c` into pixel (x, y) with coverage `a` (0..1).
+    fn blend(&mut self, x: usize, y: usize, c: [u8; 3], a: f32) {
+        if x >= self.width || y >= self.height() || a <= 0.0 {
+            return;
+        }
+        let a = a.min(1.0);
+        let p = &mut self.rgb[(y * self.width + x) * 3..][..3];
+        for k in 0..3 {
+            p[k] = (p[k] as f32 * (1.0 - a) + c[k] as f32 * a).round() as u8;
+        }
+    }
+
     fn fill(&mut self, x0: usize, x1: usize, y0: usize, y1: usize, c: [u8; 3]) {
-        let height = self.rgb.len() / 3 / self.width;
-        for y in y0..y1.min(height) {
+        for y in y0..y1.min(self.height()) {
             for x in x0..x1.min(self.width) {
                 self.rgb[(y * self.width + x) * 3..][..3].copy_from_slice(&c);
             }
         }
     }
 
-    fn bits(&mut self, x: usize, y: usize, rows: &[u8], cols: usize, c: [u8; 3]) {
-        for (row, bits) in rows.iter().enumerate() {
-            for col in 0..cols {
-                if bits >> (cols - 1 - col) & 1 != 0 {
-                    let (px, py) = (x + col * SCALE, y + row * SCALE);
-                    self.fill(px, px + SCALE, py, py + SCALE, c);
-                }
+    /// A rectangle with corners of radius `r`, edges smoothed; `alpha`
+    /// scales its opacity.
+    fn round_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, c: [u8; 3], alpha: f32) {
+        for y in y0.floor().max(0.0) as usize..(y1.ceil() as usize).min(self.height()) {
+            for x in x0.floor().max(0.0) as usize..(x1.ceil() as usize).min(self.width) {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                // Signed distance to the rounded box (negative inside).
+                let (hx, hy) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
+                let r = r.min(hx).min(hy);
+                let qx = (px - (x0 + hx)).abs() - (hx - r);
+                let qy = (py - (y0 + hy)).abs() - (hy - r);
+                let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+                let dist = outside + qx.max(qy).min(0.0) - r;
+                self.blend(x, y, c, (0.5 - dist).clamp(0.0, 1.0) * alpha);
             }
         }
     }
 
-    fn text(&mut self, x: usize, y: usize, s: &str, c: [u8; 3]) {
-        for (i, ch) in s.chars().enumerate() {
-            self.bits(x + i * 6 * SCALE, y, &glyph(ch), 5, c);
+    fn circle(&mut self, cx: f32, cy: f32, r: f32, c: [u8; 3]) {
+        self.round_rect(cx - r, cy - r, cx + r, cy + r, r, c, 1.0);
+    }
+
+    /// A gear of outer radius `r` centred at (cx, cy), 4x4 supersampled.
+    fn gear(&mut self, cx: f32, cy: f32, r: f32, c: [u8; 3]) {
+        let inside = |x: f32, y: f32| {
+            let (dx, dy) = (x - cx, y - cy);
+            let d = (dx * dx + dy * dy).sqrt();
+            let a = dy.atan2(dx);
+            // Eight teeth: square-ish bumps on a ring.
+            let tooth = ((a * 8.0 / std::f32::consts::TAU).rem_euclid(1.0) - 0.5).abs() < 0.22;
+            let outer = if tooth { r } else { r * 0.74 };
+            d <= outer && d >= r * 0.32
+        };
+        for y in (cy - r).floor() as usize..=(cy + r).ceil() as usize {
+            for x in (cx - r).floor() as usize..=(cx + r).ceil() as usize {
+                let mut n = 0;
+                for sy in 0..4 {
+                    for sx in 0..4 {
+                        if inside(x as f32 + (sx as f32 + 0.5) / 4.0, y as f32 + (sy as f32 + 0.5) / 4.0) {
+                            n += 1;
+                        }
+                    }
+                }
+                self.blend(x, y, c, n as f32 / 16.0);
+            }
+        }
+    }
+
+    /// Text with its vertical centre at `cy`, starting at `x`.
+    fn text(&mut self, x: usize, cy: f32, s: &str, px: f32, c: [u8; 3]) {
+        let Some(f) = font() else {
+            // Built-in pixel font, 2x.
+            let top = (cy - 7.0).max(0.0) as usize;
+            for (i, ch) in s.chars().enumerate() {
+                for (row, bits) in glyph(ch).iter().enumerate() {
+                    for col in 0..5 {
+                        if bits >> (4 - col) & 1 != 0 {
+                            let (gx, gy) = (x + i * 12 + col * 2, top + row * 2);
+                            self.fill(gx, gx + 2, gy, gy + 2, c);
+                        }
+                    }
+                }
+            }
+            return;
+        };
+        // Centre on the height of capital letters.
+        let cap = f.metrics('H', px).height as f32;
+        let baseline = cy + cap / 2.0;
+        let mut pen = x as f32;
+        for ch in s.chars() {
+            let (m, cov) = f.rasterize(ch, px);
+            let left = (pen + m.xmin as f32).round() as i32;
+            let top = (baseline - m.height as f32 - m.ymin as f32).round() as i32;
+            for gy in 0..m.height {
+                for gx in 0..m.width {
+                    let a = cov[gy * m.width + gx];
+                    let (x, y) = (left + gx as i32, top + gy as i32);
+                    if a > 0 && x >= 0 && y >= 0 {
+                        self.blend(x as usize, y as usize, c, a as f32 / 255.0);
+                    }
+                }
+            }
+            pen += m.advance_width;
         }
     }
 }
@@ -132,30 +261,38 @@ impl Canvas<'_> {
 /// and the menu of `toggles` over the picture below it when `open`.
 pub fn draw(rgb: &mut [u8], width: usize, open: bool, toggles: &[Toggle]) {
     let mut cv = Canvas { rgb, width };
-    cv.fill(0, width, 0, HEIGHT, [0x2b, 0x2b, 0x2b]);
-    cv.fill(0, width, HEIGHT - 1, HEIGHT, [0x10, 0x10, 0x10]);
+    cv.fill(0, width, 0, HEIGHT, BAR_BG);
+    cv.fill(0, width, HEIGHT - 1, HEIGHT, BAR_LINE);
     let (x0, x1) = button();
-    let (bg, fg) = if open { ([0x5a, 0x5a, 0x5a], [0xff; 3]) } else { ([0x3a, 0x3a, 0x3a], [0xe0; 3]) };
-    cv.fill(x0, x1, 2, HEIGHT - 3, bg);
-    let ty = (HEIGHT - 1 - 7 * SCALE) / 2;
-    cv.bits(x0 + PAD, ty, &GEAR, 7, fg);
-    cv.text(x0 + PAD + 7 * SCALE + 6, ty, SETTINGS, fg);
+    let mid = (HEIGHT - 1) as f32 / 2.0;
+    cv.round_rect(x0 as f32, 4.0, x1 as f32, (HEIGHT - 5) as f32, 11.5, if open { BUTTON_OPEN } else { BUTTON_BG }, 1.0);
+    cv.gear(x0 as f32 + 12.0 + 8.0, mid, 8.0, if open { ACCENT } else { TEXT });
+    cv.text(x0 + 12 + 16 + 8, mid, SETTINGS, BAR_TEXT_PX, TEXT);
     if !open {
         return;
     }
     let (mx0, mx1, my0, my1) = menu_rect(toggles.len());
-    cv.fill(mx0, mx1, my0, my1, [0x10, 0x10, 0x10]);
-    cv.fill(mx0 + 1, mx1 - 1, my0, my1 - 1, [0x33, 0x33, 0x33]);
+    let (fx0, fx1, fy0, fy1) = (mx0 as f32, mx1 as f32, my0 as f32, my1 as f32);
+    // A soft shadow, then the card.
+    for k in 1..=6 {
+        let k = k as f32;
+        cv.round_rect(fx0 - k + 2.0, fy0 - k + 4.0, fx1 + k + 2.0, fy1 + k + 4.0, 12.0 + k, [0, 0, 0], 0.06);
+    }
+    cv.round_rect(fx0, fy0, fx1, fy1, 12.0, MENU_BG, 1.0);
     for (i, t) in toggles.iter().enumerate() {
-        let y = my0 + 4 + i * ROW;
-        let ty = y + (ROW - 7 * SCALE) / 2;
-        cv.text(mx0 + PAD + 4, ty, t.label, [0xf0; 3]);
-        // The switch: ON (green) or OFF (grey), at the right.
-        let (label, bg) = if t.on { ("ON", [0x1e, 0x8f, 0x5a]) } else { ("OFF", [0x5a, 0x5a, 0x5a]) };
-        let (sx1, sx0) = (mx1 - PAD - 4, mx1 - PAD - 4 - text_width("OFF") - 2 * PAD);
-        cv.fill(sx0, sx1, y + 4, y + ROW - 4, bg);
-        let tx = sx0 + (sx1 - sx0 - text_width(label)) / 2;
-        cv.text(tx, ty, label, [0xff; 3]);
+        let y = (my0 + MENU_PAD + i * ROW) as f32;
+        let cy = y + ROW as f32 / 2.0;
+        if i > 0 {
+            cv.round_rect(fx0 + 16.0, y, fx1 - 16.0, y + 1.0, 0.0, [0x33, 0x36, 0x3c], 1.0);
+        }
+        cv.text(mx0 + 18, cy, t.label, MENU_TEXT_PX, TEXT);
+        // The switch: a pill track with a white knob, teal when on.
+        let (tw, th) = (40.0, 22.0);
+        let tx1 = fx1 - 18.0;
+        let tx0 = tx1 - tw;
+        cv.round_rect(tx0, cy - th / 2.0, tx1, cy + th / 2.0, th / 2.0, if t.on { ACCENT } else { TRACK_OFF }, 1.0);
+        let kx = if t.on { tx1 - th / 2.0 } else { tx0 + th / 2.0 };
+        cv.circle(kx, cy, th / 2.0 - 3.0, [0xff, 0xff, 0xff]);
     }
 }
 
@@ -167,8 +304,9 @@ pub fn hit(toggles: &[Toggle], open: bool, x: i32, y: i32) -> Hit {
     }
     if open {
         let (mx0, mx1, my0, my1) = menu_rect(toggles.len());
-        if (mx0 as i32..mx1 as i32).contains(&x) && (my0 as i32 + 4..my1 as i32 - 4).contains(&y) {
-            return Hit::Item(((y as usize) - my0 - 4) / ROW);
+        let top = (my0 + MENU_PAD) as i32;
+        if (mx0 as i32..mx1 as i32).contains(&x) && (top..my1 as i32 - MENU_PAD as i32).contains(&y) {
+            return Hit::Item((y - top) as usize / ROW);
         }
     }
     Hit::Outside
@@ -180,15 +318,15 @@ mod tests {
 
     #[test]
     fn menu_is_hit_where_it_is_drawn() {
-        let t = [Toggle { label: "LEFT JOY-CON", on: true }, Toggle { label: "RIGHT JOY-CON", on: false }];
+        let t = [Toggle { label: "Left Joy-Con", on: true }, Toggle { label: "Right Joy-Con", on: false }];
         let mut rgb = vec![0u8; 400 * 200 * 3];
         draw(&mut rgb, 400, true, &t);
         let (b0, _) = button();
-        assert_eq!(hit(&t, true, b0 as i32 + 1, 10), Hit::Settings);
+        assert_eq!(hit(&t, true, b0 as i32 + 1, (HEIGHT / 2) as i32), Hit::Settings);
         let (mx0, _, my0, _) = menu_rect(2);
-        assert_eq!(hit(&t, true, mx0 as i32 + 10, (my0 + 4 + 5) as i32), Hit::Item(0));
-        assert_eq!(hit(&t, true, mx0 as i32 + 10, (my0 + 4 + ROW + 5) as i32), Hit::Item(1));
-        assert_eq!(hit(&t, false, mx0 as i32 + 10, (my0 + 4 + 5) as i32), Hit::Outside);
+        assert_eq!(hit(&t, true, mx0 as i32 + 10, (my0 + MENU_PAD + 5) as i32), Hit::Item(0));
+        assert_eq!(hit(&t, true, mx0 as i32 + 10, (my0 + MENU_PAD + ROW + 5) as i32), Hit::Item(1));
+        assert_eq!(hit(&t, false, mx0 as i32 + 10, (my0 + MENU_PAD + 5) as i32), Hit::Outside);
         assert_eq!(hit(&t, true, 390, 190), Hit::Outside);
     }
 }
@@ -198,9 +336,11 @@ mod preview {
     #[test]
     fn write_preview() {
         let Ok(path) = std::env::var("SL_MENU_PREVIEW") else { return };
-        let t = [super::Toggle { label: "LEFT JOY-CON", on: true }, super::Toggle { label: "RIGHT JOY-CON", on: false }];
-        let mut rgb = vec![0u8; 640 * 160 * 3];
-        super::draw(&mut rgb, 640, true, &t);
-        std::fs::write(path, crate::png::encode_rgb(640, 160, &rgb)).unwrap();
+        let t = [super::Toggle { label: "Left Joy-Con", on: true }, super::Toggle { label: "Right Joy-Con", on: false }];
+        // A light, busy background like the HOME menu under the menu.
+        let (w, h) = (640, 200);
+        let mut rgb: Vec<u8> = (0..w * h).flat_map(|i| { let (x, y) = (i % w, i / w); [0xe8 - (x % 40 == 0) as u8 * 40, 0xe8, 0xe8 - (y % 30 == 0) as u8 * 40] }).collect();
+        super::draw(&mut rgb, w, true, &t);
+        std::fs::write(path, crate::png::encode_rgb(w as u32, h as u32, &rgb)).unwrap();
     }
 }

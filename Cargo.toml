@@ -39,5 +39,7 @@ opt-level = 2
 nolog = []
 
 [dependencies]
+# Menu bar text: TrueType rasterising (MIT/Apache-2.0, pure Rust).
+fontdue = "0.9.5"
 # ASTC texture decoding (Apache-2.0, no dependencies of its own).
 astc-decode = "0.3.1"

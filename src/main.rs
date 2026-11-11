@@ -841,7 +841,7 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
             use switch_lle::menubar::{self, Hit, Toggle};
             use switch_lle::window::Event;
             // The settings menu: switches for the left and right Joy-Con.
-            let labels = ["LEFT JOY-CON", "RIGHT JOY-CON"];
+            let labels = ["Left Joy-Con", "Right Joy-Con"];
             let toggles = |m: &switch_lle::machine::Machine| {
                 [Toggle { label: labels[0], on: joycon_attached(m, false) }, Toggle { label: labels[1], on: joycon_attached(m, true) }]
             };
