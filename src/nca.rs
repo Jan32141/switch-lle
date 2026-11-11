@@ -496,7 +496,33 @@ fn search_package2() {
                 out.extend(if flags & (1 << s) != 0 { blz(seg, dsize) } else { seg.to_vec() });
             }
             println!("KIP {} ({} bytes)", name, out.len());
+            // SL_PK2_DUMP=<dir>: write each KIP's text, rodata and data
+            // (concatenated as in memory) for disassembly.
+            if let Ok(dir) = std::env::var("SL_PK2_DUMP") {
+                let _ = std::fs::create_dir_all(&dir);
+                let mut img = Vec::new();
+                let mut o = k + 0x100;
+                for s in 0..3 {
+                    let sh = 0x20 + 0x10 * s;
+                    let r = |a: usize| u32::from_le_bytes(h[sh + a..sh + a + 4].try_into().unwrap()) as usize;
+                    let (dst, dsize, csize) = (r(0), r(4), r(8));
+                    let Some(seg) = d.get(o..o + csize) else { break };
+                    o += csize;
+                    let seg = if flags & (1 << s) != 0 { blz(seg, dsize) } else { seg.to_vec() };
+                    if img.len() < dst + seg.len() {
+                        img.resize(dst + seg.len(), 0);
+                    }
+                    img[dst..dst + seg.len()].copy_from_slice(&seg);
+                    if s == 0 {
+                        println!("KIP {}: text {:#x} bytes at {:#x}", name, dsize, dst);
+                    }
+                }
+                let _ = std::fs::write(format!("{}/{}.bin", dir, name), &img);
+            }
             blobs.push((format!("KIP {}", name), out));
+        }
+        if let Ok(dir) = std::env::var("SL_PK2_DUMP") {
+            let _ = std::fs::write(format!("{}/section{}.bin", dir, sec), &d);
         }
         blobs.push((format!("package2 section {}", sec), d));
     }
