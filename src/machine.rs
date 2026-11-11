@@ -278,6 +278,9 @@ impl Machine {
         while self.gpio_script.last().is_some_and(|e| e.0 <= self.bus.clock.us()) {
             let (_, port, pin, level) = self.gpio_script.pop().unwrap();
             self.bus.dev.gpio.set_input(port, pin, level);
+            // The bank's interrupt line follows (else it waits for the next
+            // GPIO register write).
+            self.bus.dev.update_gpio_irqs();
             let g = &self.bus.dev.gpio;
             crate::info!(
                 "GPIO: input port {} pin {} set {} (SL_GPIO_AT): CNF {:#x} OE {:#x} INT_ENB {:#x} INT_LVL {:#x} INT_STA {:#x}",
