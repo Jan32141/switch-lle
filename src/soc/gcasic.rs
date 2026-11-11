@@ -1,4 +1,5 @@
-//! Game card ASIC ("Lotus3") behind SDMMC2.
+//! Game card ASIC ("Lotus3") behind the SD host controller at 0x700b0400
+//! (FS drives it there; the emulator calls it SDMMC3).
 //!
 //! The ASIC is not an MMC card: after tuning (CMD21) the host talks to it
 //! with four vendor commands (see switchbrew "Lotus3"):

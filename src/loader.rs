@@ -133,6 +133,7 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
                 None => Ok(Storage::Memory(vec![0; default_len])),
             }
         };
+        let mut gamecard_key = None;
         let user = match &cfg.nand {
             Some(dir) => {
                 let keys = match &cfg.keys {
@@ -145,7 +146,9 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
                     BootMode::Rcm(p) => Some(read(p)?),
                     _ => None,
                 };
-                crate::nand::build(dir, keys.as_ref(), cfg.firmware.as_deref(), payload.as_deref())?
+                let (nand, lotus) = crate::nand::build(dir, keys.as_ref(), cfg.firmware.as_deref(), payload.as_deref())?;
+                gamecard_key = lotus.zip(keys);
+                nand
             }
             None => mk(&cfg.rawnand, 64 << 20)?,
         };
@@ -163,6 +166,12 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
             .as_ref()
             .filter(|_| !cfg.fresh_nand)
             .map(|dir| crate::soc::sdmmc::Journal::open(dir.join("saved_writes.bin"), &mut user));
+        if let Some((lotus, keys)) = gamecard_key {
+            match crate::nand::seal_gamecard_key(&mut user, &keys, lotus) {
+                Ok(()) => crate::info!("PRODINFO: game card key added"),
+                Err(e) => crate::info!("PRODINFO: no game card key ({})", e),
+            }
+        }
         let boot0 = mk(&cfg.boot0, 4 << 20)?;
         let boot1 = mk(&cfg.boot1, 4 << 20)?;
         let mut card = Card::new(CardKind::Emmc, vec![user, boot0, boot1]);
@@ -179,10 +188,10 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
             ],
         ));
     }
-    // The game card slot: the ASIC on SDMMC2, with the card image inserted
+    // The game card slot: the ASIC on the controller at 0x700b0400 (where FS drives it), with the card image inserted
     // (card detect, GPIO S3, is active low).
     if let Some(xci) = &cfg.gamecard {
-        m.bus.dev.sdmmc[1].attach(Card::gc_asic(Some(storage(xci, false)?)));
+        m.bus.dev.sdmmc[2].attach(Card::gc_asic(Some(storage(xci, false)?)));
         let s = crate::soc::gpio::port_index("S");
         m.bus.dev.gpio.set_input(s, 3, false);
         crate::info!("game card: {}", xci.display());

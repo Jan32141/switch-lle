@@ -1048,6 +1048,9 @@ impl Sdmmc {
             hc1,
             host_ctrl2
         );
+        if card.kind == CardKind::GcAsic && idx != 13 {
+            crate::info!("GC ASIC: CMD{} arg {:#x} blksz {} blkcnt {}", idx, arg, blk_size, blk_count);
+        }
         let result = card.command(idx, arg, blk_size, blk_count);
         let (resp, data) = match result {
             Ok(r) => r,
@@ -1303,6 +1306,9 @@ impl Sdmmc {
 
     /// Byte-granular register write; returns after applying side effects.
     fn write_bytes(&mut self, off: u32, data: &[u8], ctx: &mut Ctx) {
+        if (self.index == 2 || self.index == 3) && std::env::var_os("SL_GC_REGS").is_some() {
+            crate::info!("SDMMC{} write {:#x} = {:02x?}", self.index, off, data);
+        }
         let end = off + data.len() as u32;
         let touches = |reg: u32, len: u32| off < reg + len && end > reg;
         // W1C interrupt status registers
@@ -1376,6 +1382,9 @@ impl Sdmmc {
     }
 
     fn read_bytes(&mut self, off: u32, len: usize, ctx: &mut Ctx) -> u32 {
+        if (self.index == 2 || self.index == 3) && std::env::var_os("SL_GC_REGS").is_some() {
+            crate::info!("SDMMC{} read {:#x} ({} bytes)", self.index, off, len);
+        }
         self.tick(ctx.clock.ticks);
         if off == BUFFER_DATA_PORT {
             return self.pio_read_word(ctx);

@@ -324,6 +324,80 @@ pub(crate) fn package2_from_firmware(
     Ok(None)
 }
 
+/// FS's game card key sources (see `prodinfo::lotus_key_sources`), from the
+/// FS KIP in `pk2`. The package2 key comes from one of the master keys the
+/// key file gives or (with `search`) the newest one the firmware needs.
+fn lotus_key_sources(
+    pk2: &[u8],
+    keys: &HashMap<String, Vec<u8>>,
+    firmware: Option<&Path>,
+    search: Option<&[u8]>,
+) -> Option<([u8; 16], [u8; 16])> {
+    let src = keys.get("package2_key_source").filter(|k| k.len() == 16)?;
+    let mut masters: Vec<[u8; 16]> = crate::nca::Keys::new(keys, search).masters().into_iter().rev().map(|(_, k)| k).collect();
+    let mut fs = crate::nca::package2_kip(pk2, &masters, src, "FS");
+    if fs.is_none() {
+        // The newest master key may only be derivable from an NCA that
+        // needs it (the package2 NCA of the firmware), or from the TSEC
+        // root key and the key seed in `search` (as the NCAs do).
+        if let Some(mk) = firmware.and_then(|fw| package2_master_key(fw, keys, search)) {
+            masters.insert(0, mk);
+            fs = crate::nca::package2_kip(pk2, &masters, src, "FS");
+        }
+    }
+    if fs.is_none() {
+        if let (Some(search), Some(root), Some(mks)) =
+            (search, keys.get("tsec_root_key_02"), keys.get("master_key_source"))
+        {
+            let found = (0..search.len().saturating_sub(16)).find_map(|i| {
+                let kek = crate::crypto::mac::ecb_decrypt(root, &search[i..i + 16]);
+                let mk = crate::crypto::mac::ecb_decrypt(&kek, mks);
+                crate::nca::package2_kip(pk2, &[mk], src, "FS")
+            });
+            fs = found;
+        }
+    }
+    crate::prodinfo::lotus_key_sources(&fs?)
+}
+
+/// The master key of the firmware's package2 NCA.
+fn package2_master_key(fw: &Path, keys: &HashMap<String, Vec<u8>>, search: Option<&[u8]>) -> Option<[u8; 16]> {
+    let mut nca_keys = crate::nca::Keys::new(keys, search);
+    for e in std::fs::read_dir(fw).ok()?.filter_map(|e| e.ok()) {
+        let path = e.path();
+        let file = if path.is_dir() { path.join("00") } else { path.clone() };
+        if !path.to_string_lossy().ends_with(".nca") || !file.is_file() {
+            continue;
+        }
+        let mut head = vec![0u8; 0xc00];
+        let ok = std::fs::File::open(&file).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head)).is_ok();
+        let Ok(nca) = crate::nca::Nca::open(head, &nca_keys) else { continue };
+        if !ok || nca.program_id != BOOT_IMAGE_PACKAGE || nca.content_type == crate::nca::CONTENT_TYPE_META {
+            continue;
+        }
+        // Deriving a master key checks it against the content: read it all.
+        let nca = crate::nca::Nca::open(std::fs::read(&file).ok()?, &nca_keys).ok()?;
+        return nca.master_key(&mut nca_keys).ok();
+    }
+    None
+}
+
+/// Write the generated PRODINFO again, now with the emulator's game card
+/// key sealed for FS (`lotus`, the key sources `build` found). Done after
+/// the saved-writes journal took the partition's fingerprint, which stays
+/// that of the PRODINFO without it.
+pub fn seal_gamecard_key(s: &mut Storage, keys: &HashMap<String, Vec<u8>>, lotus: ([u8; 16], [u8; 16])) -> Result<(), String> {
+    let bis = keys.get("bis_key_00").filter(|b| b.len() == 32).ok_or("bis_key_00 missing")?;
+    let (_, off, _) = LAYOUT.iter().find(|(n, ..)| *n == "PRODINFO").ok_or("no PRODINFO")?;
+    let mut cal = crate::prodinfo::build(keys, GENERATED_DEVICE_ID, Some(lotus))?;
+    let xts = Xts::new(bis);
+    for (i, sector) in cal.chunks_mut(BIS_SECTOR as usize).enumerate() {
+        xts.encrypt_sector(i as u64, sector);
+    }
+    s.write_at(*off, &cal);
+    Ok(())
+}
+
 /// The device id in the PRODINFO of `nand` (from the "NX<16 hex>-0" id in
 /// the ECC B233 device certificate), decrypting it with bis_key_00 when it
 /// is stored encrypted. Exosphère checks sealed calibration keys against
@@ -354,7 +428,7 @@ pub fn build(
     keys: Option<&HashMap<String, Vec<u8>>>,
     firmware: Option<&Path>,
     search: Option<&[u8]>,
-) -> Result<Storage, String> {
+) -> Result<(Storage, Option<([u8; 16], [u8; 16])>), String> {
     let len = total_size();
     let mut s = Storage::sparse(len);
     let sectors = len / SECTOR;
@@ -374,7 +448,16 @@ pub fn build(
     s.write_at((sectors - 33) * SECTOR, &entries);
     s.write_at((sectors - 1) * SECTOR, &gpt_header(&entries, sectors - 1, 1, sectors - 33, last_usable));
 
+    let package2 = match find_file(dir, "package2") {
+        Some(p) => Some((std::fs::read(&p).map_err(|e| format!("{}: {}", p.display(), e))?, p.display().to_string())),
+        None => match (firmware, keys) {
+            (Some(fw), Some(k)) => package2_from_firmware(fw, k, search)?.map(|d| (d, "the firmware".to_string())),
+            _ => None,
+        },
+    };
+
     let mut loaded = Vec::new();
+    let mut lotus = None;
     for (name, off, size) in LAYOUT {
         let bis = BIS_KEYS.iter().find(|(n, _)| *n == name).and_then(|(_, k)| keys?.get(*k)).filter(|k| k.len() == 32);
         if let Some(key) = bis {
@@ -430,7 +513,14 @@ pub fn build(
             // No dump given: generate a calibration binary from the keys.
             if let Some(k) = keys {
                 if let Some(bis) = k.get("bis_key_00").filter(|b| b.len() == 32) {
-                    let mut cal = crate::prodinfo::build(k, GENERATED_DEVICE_ID)
+                    // The game card key goes in later (`seal_gamecard_key`):
+                    // the partition fingerprint that saved writes are tied
+                    // to stays that of the PRODINFO without it.
+                    lotus = package2.as_ref().and_then(|(pk2, _)| lotus_key_sources(pk2, k, firmware, search));
+                    if lotus.is_none() {
+                        crate::info!("PRODINFO: game card key sources not found in FS; no game card key");
+                    }
+                    let mut cal = crate::prodinfo::build(k, GENERATED_DEVICE_ID, None)
                         .map_err(|e| format!("generating PRODINFO: {}", e))?;
                     let xts = Xts::new(bis);
                     for (i, sector) in cal.chunks_mut(BIS_SECTOR as usize).enumerate() {
@@ -442,13 +532,6 @@ pub fn build(
             }
         }
     }
-    let package2 = match find_file(dir, "package2") {
-        Some(p) => Some((std::fs::read(&p).map_err(|e| format!("{}: {}", p.display(), e))?, p.display().to_string())),
-        None => match (firmware, keys) {
-            (Some(fw), Some(k)) => package2_from_firmware(fw, k, search)?.map(|d| (d, "the firmware".to_string())),
-            _ => None,
-        },
-    };
     if let Some((pk2, src)) = package2 {
         let p = std::path::PathBuf::from(src);
         for (name, off, size) in LAYOUT.iter().filter(|(n, ..)| n.starts_with("BCPKG2")) {
@@ -467,7 +550,7 @@ pub fn build(
         dir.display(),
         if loaded.is_empty() { "partition table only".to_string() } else { loaded.join(", ") }
     );
-    Ok(s)
+    Ok((s, lotus))
 }
 
 /// Copy `data` in, skipping all-zero sectors so the image stays sparse.
@@ -502,7 +585,7 @@ mod tests {
         let dir = std::env::temp_dir().join("switch-lle-nand-test");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("package2"), vec![0xAB; 1000]).unwrap();
-        let mut s = build(&dir, None, None, None).unwrap();
+        let (mut s, _) = build(&dir, None, None, None).unwrap();
         let mut h = [0u8; 512];
         s.read_at(SECTOR, &mut h);
         assert_eq!(&h[0..8], b"EFI PART");

@@ -385,7 +385,6 @@ fn lz4_block(src: &[u8], size: usize) -> Vec<u8> {
 
 /// BLZ (backwards LZ) as KIPs use: `data` is the compressed segment; the
 /// result is `size` bytes.
-#[cfg(test)]
 fn blz(data: &[u8], size: usize) -> Vec<u8> {
     let mut b = data.to_vec();
     let n = b.len();
@@ -431,6 +430,58 @@ fn blz(data: &[u8], size: usize) -> Vec<u8> {
     }
     b.truncate(size);
     b
+}
+
+/// The KIP named `name` from package2's INI1, as laid out in memory (text,
+/// rodata and data at their offsets, decompressed). package2 is decrypted
+/// with package2_key = ECB(master key, package2_key_source), trying each of
+/// `masters` until the header reads "PK21".
+pub fn package2_kip(pk2: &[u8], masters: &[[u8; 16]], package2_key_source: &[u8], name: &str) -> Option<Vec<u8>> {
+    let hdr0 = pk2.get(0x100..0x200)?;
+    let (key, hdr) = masters.iter().find_map(|mk| {
+        let key = ecb_decrypt(mk, package2_key_source);
+        let mut hdr = hdr0.to_vec();
+        ctr_crypt(&key, u128::from_be_bytes(hdr[..16].try_into().unwrap()), &mut hdr);
+        (&hdr[0x50..0x54] == b"PK21").then_some((key, hdr))
+    })?;
+    let u = |o: usize| u32::from_le_bytes(hdr[o..o + 4].try_into().unwrap()) as usize;
+    let mut pos = 0x200;
+    for sec in 0..4 {
+        let size = u(0x60 + 4 * sec);
+        if size == 0 {
+            continue;
+        }
+        let mut d = pk2.get(pos..pos + size)?.to_vec();
+        pos += size;
+        ctr_crypt(&key, u128::from_be_bytes(hdr[0x10 + 16 * sec..0x20 + 16 * sec].try_into().unwrap()), &mut d);
+        let mut at = 0;
+        while let Some(p) = d[at..].windows(4).position(|w| w == b"KIP1") {
+            let k = at + p;
+            at = k + 4;
+            let Some(h) = d.get(k..k + 0x100) else { break };
+            let kname: String = h[4..0x10].iter().take_while(|&&c| c != 0).map(|&c| c as char).collect();
+            if kname != name {
+                continue;
+            }
+            let flags = h[0x1f];
+            let mut img = Vec::new();
+            let mut o = k + 0x100;
+            for s in 0..3 {
+                let sh = 0x20 + 0x10 * s;
+                let r = |a: usize| u32::from_le_bytes(h[sh + a..sh + a + 4].try_into().unwrap()) as usize;
+                let (dst, dsize, csize) = (r(0), r(4), r(8));
+                let seg = d.get(o..o + csize)?;
+                o += csize;
+                let seg = if flags & (1 << s) != 0 { blz(seg, dsize) } else { seg.to_vec() };
+                if img.len() < dst + seg.len() {
+                    img.resize(dst + seg.len(), 0);
+                }
+                img[dst..dst + seg.len()].copy_from_slice(&seg);
+            }
+            return Some(img);
+        }
+    }
+    None
 }
 
 /// Like `search_firmware`, for package2: the kernel and the INI1's KIPs
@@ -544,3 +595,4 @@ fn search_package2() {
         }
     }
 }
+

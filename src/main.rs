@@ -29,7 +29,7 @@ STORAGE / CONSOLE DATA (all are your own dumps):
                                    encryption with --keys) or are made empty
     --firmware <dir>               system update .nca files for the virtual SYSTEM
     --sd <file>                    raw SD card image
-    --gamecard <file.xci>          a game card in the slot (game card ASIC on SDMMC2;
+    --gamecard <file.xci>          a game card in the slot (game card ASIC at 0x700b0400;
                                    the ASIC handshake is not emulated yet)
     --writable                     let the guest write to the images
     --fresh                        with --nand <dir>: start without the console's saved

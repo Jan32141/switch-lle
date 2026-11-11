@@ -80,10 +80,13 @@ const RANDOM_NUMBER: usize = 0x1300;
 const GAMECARD_CERT: usize = 0x2440;
 const EXT_ECC_DEVICE_KEY: usize = 0x3770;
 const EXT_RSA_ETICKET_KEY: usize = 0x3890;
+const EXT_GAMECARD_KEY: usize = 0x3c20;
 
 /// Key derivation seeds for sealed keys (public constants).
 const AES_KEK_SEED_01: [u8; 16] = hex16("a2abbf9c922fbbe378799bc0cceaa574");
 const AES_KEK_SEED_03: [u8; 16] = hex16("e54d9a02f04f5fa8ad760af6329559bb");
+/// Seal key mask of ImportLotusKey (exosphère's SealKeyMasks[2]).
+const LOTUS_SEAL_KEY_MASK: [u8; 16] = hex16("57e2d945e492f4fdc3f9863889789f3c");
 const SSL_RSA_KEK_SOURCE_X: [u8; 16] = hex16("7f5bb0847b25aa67fac84be23d7b6903");
 const ES_KEK_SOURCE_Y: [u8; 16] = hex16("af44f33e824e8392ed38e12f29cf6f4d");
 
@@ -104,6 +107,80 @@ const fn nib(c: u8) -> u8 {
         b'a'..=b'f' => c - b'a' + 10,
         _ => c - b'A' + 10,
     }
+}
+
+/// The console's game card RSA-2048 key pair. Nintendo's is console-unique
+/// and only in a real PRODINFO; a generated PRODINFO gets this one, made
+/// for the emulator (not Nintendo's), so the emulated game card ASIC can
+/// talk to FS with it. Public exponent 65537.
+pub const GC_RSA_MODULUS: [&str; 8] = [
+    "b1868d1ff4c89eb2d267278d4344d6cd2bb911badae56dc5850326fa62bcd85f",
+    "f8f4f5244f5ec5ff762d9fdff5a0d272f0dfdddaad023985ee04d14a5f22d22a",
+    "8e402335169c0322023e5a5534dfc6d6b55a7d6f57a0f1165d7a11952e11cd92",
+    "20839aaa6e5fbb1562b1af7ba008bc6d16628362c9d2f43227104503d8236b63",
+    "87327079f1ae4dab422e6b602244563bfc11c03a9183e2fe9ef2248c45b25627",
+    "0e7cbf3ade38cc50c40b3eaa46681c9e758773a40d7c8c13b12fec734dac73fa",
+    "0c08481cf813302449eb19b82af9822401a35aec11ffab683ec2bb94a9fe0190",
+    "6039417f7c02dd0520cf47598a7a0690748a2ad80fe4fd6223019e22890eea69",
+];
+pub const GC_RSA_PRIVATE_EXPONENT: [&str; 8] = [
+    "a606dc7d82850e46d79839d9578c4e07dc585d488fe7fa5dbc245293e13c1470",
+    "cd78eabb66af902576f4fc8c8c403811df4cbf44008210223d94abd80e59968c",
+    "ce3515b854c8dbf5367bf227b62782e2d3012a46b3818578113c54ad5c44b229",
+    "73d721133bdeb42d2ffc55ce1cc18ed7c713a32504f41205c59ae5b0ceb7717a",
+    "3779a09b7a2a724809e731993c4406c6c73b45a76324429a0bfbfe1c8f486ea5",
+    "82997bbb0d5babe566d047ef7fe8ee401a31503f2625f779874c5c5eb1eef4e9",
+    "0613029fb87fac758b49f11d49efc8f3d62c04a88ff95f246446fefb8684034a",
+    "50731741085fc682165605fbcd8430dddfaa196a13865d170353f9a86c2a1971",
+];
+
+/// A hex constant split over lines, as bytes (big endian).
+pub fn hex_bytes(parts: &[&str]) -> Vec<u8> {
+    let h: String = parts.concat();
+    (0..h.len() / 2).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap()).collect()
+}
+
+/// The two key sources FS uses to import the game card key ("Lotus key")
+/// through spl: the KEK source for GenerateAesKek and the (retail) key
+/// source for the import. They are Nintendo's constants, so they are read
+/// from the console's own FS: the function that loads them sets the
+/// GenerateAesKek option to 0x40 (seal key ImportLotusKey) with
+/// `mov w8, #0x40` / `cinc wN, w8, gt`, then takes the KEK source with
+/// `adr x2`, and later picks the development or retail key source with
+/// `csel xD, xDev, xRetail, ne` between two `adr`s.
+pub fn lotus_key_sources(fs: &[u8]) -> Option<([u8; 16], [u8; 16])> {
+    let word = |a: usize| fs.get(a..a + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let adr = |a: usize| -> Option<(u32, usize)> {
+        let w = word(a)?;
+        if w & 0x9f00_0000 != 0x1000_0000 {
+            return None;
+        }
+        let imm = (((w >> 5) & 0x7_ffff) << 2 | (w >> 29) & 3) as i64;
+        let imm = (imm << 43) >> 43;
+        Some((w & 0x1f, (a as i64 + imm) as usize))
+    };
+    let src = |a: usize| -> Option<[u8; 16]> { fs.get(a..a + 16)?.try_into().ok() };
+    for a in (0..fs.len().saturating_sub(4)).step_by(4) {
+        // cinc wN, w8, gt (csinc wN, w8, w8, le)
+        if word(a)? & 0xffff_ffe0 != 0x1a88_d500 {
+            continue;
+        }
+        if !(1..=16).any(|i| a >= 4 * i && word(a - 4 * i) == Some(0x5280_0808)) {
+            continue;
+        }
+        let Some(kek) = (a..a + 0x40).step_by(4).find_map(|b| adr(b).filter(|(r, _)| *r == 2)) else { continue };
+        // csel xD, xDev, xRetail, ne, and the adr that loads xRetail.
+        for b in (a..a + 0x100).step_by(4) {
+            let w = word(b)?;
+            if w & 0xffe0_fc00 != 0x9a80_1000 {
+                continue;
+            }
+            let retail = (w >> 16) & 0x1f;
+            let Some((_, key)) = (b.saturating_sub(0x20)..b).step_by(4).find_map(|c| adr(c).filter(|(r, _)| *r == retail)) else { break };
+            return Some((src(kek.1)?, src(key)?));
+        }
+    }
+    None
 }
 
 /// CAL0's CRC16 (reflected 0xA001 polynomial, nibble table, init 0x55AA).
@@ -217,7 +294,15 @@ fn device_id_string(device_id: u64) -> String {
 /// from the fuses). Needs master_key_00 (or master_kek_00 and
 /// master_key_source), aes_kek_generation_source and the eTicket KEK
 /// sources from the key file.
-pub fn build(keys: &HashMap<String, Vec<u8>>, device_id: u64) -> Result<Vec<u8>, String> {
+///
+/// With `lotus` (FS's game card key sources, see `lotus_key_sources`), the
+/// game card key is the emulator's own (`GC_RSA_*`): the private exponent
+/// sealed in ExtendedGameCardKey, the modulus in the game card certificate.
+pub fn build(
+    keys: &HashMap<String, Vec<u8>>,
+    device_id: u64,
+    lotus: Option<([u8; 16], [u8; 16])>,
+) -> Result<Vec<u8>, String> {
     let get = |n: &str| keys.get(n).filter(|v| v.len() == 16).ok_or_else(|| format!("key {} missing", n));
     let master_key: [u8; 16] = match keys.get("master_key_00").filter(|v| v.len() == 16) {
         Some(k) => k[..].try_into().unwrap(),
@@ -300,6 +385,17 @@ pub fn build(keys: &HashMap<String, Vec<u8>>, device_id: u64) -> Result<Vec<u8>,
     // Sealed keys (zero key material bound to this device id).
     seal(&mut cal, EXT_ECC_DEVICE_KEY, &mut [0u8; 0x30], device_id, &device_kek);
     seal(&mut cal, EXT_RSA_ETICKET_KEY, &mut [0u8; 0x220], device_id, &eticket_kek);
+    if let Some((kek_source, key_source)) = lotus {
+        // Key generation 0 (the u32 after the sealed data): GenerateAesKek
+        // with master_key_00 and the ImportLotusKey seal key.
+        let kek = unseal(&master_key, gen_source, &LOTUS_SEAL_KEY_MASK, &kek_source, &key_source);
+        let mut plain = hex_bytes(&GC_RSA_PRIVATE_EXPONENT);
+        plain.resize(0x110, 0);
+        seal(&mut cal, EXT_GAMECARD_KEY, &mut plain, device_id, &kek);
+        cal[EXT_GAMECARD_KEY + 0x130..EXT_GAMECARD_KEY + 0x134].fill(0);
+        let n = hex_bytes(&GC_RSA_MODULUS);
+        cal[GAMECARD_CERT + 0x130..GAMECARD_CERT + 0x230].copy_from_slice(&n);
+    }
 
     for &(off, size) in CRC_BLOCKS {
         write_crc(&mut cal, off, size);
@@ -361,7 +457,7 @@ mod tests {
         ] {
             keys.insert(n.to_string(), v.to_vec());
         }
-        let cal = build(&keys, 0x0012_3456_789a_bcde).unwrap();
+        let cal = build(&keys, 0x0012_3456_789a_bcde, None).unwrap();
         assert_eq!(&cal[..4], b"CAL0");
         assert_eq!(crc16(&cal[..0x1e]).to_le_bytes(), [cal[0x1e], cal[0x1f]]);
         assert_eq!(sha256(&cal[0x40..0x40 + BODY_SIZE as usize])[..], cal[0x20..0x40]);
@@ -373,4 +469,12 @@ mod tests {
         assert_eq!(parsed & 0x00ff_ffff_ffff_ffff, 0x0012_3456_789a_bcde);
         assert!(cal[0x250..0x250 + 14].iter().all(|c| c.is_ascii_alphanumeric()));
     }
+}
+
+/// SL_FS_KIP=<FS image>: print where the game card key sources are found.
+#[test]
+#[ignore]
+fn find_lotus_key_sources() {
+    let fs = std::fs::read(std::env::var("SL_FS_KIP").unwrap()).unwrap();
+    println!("found: {}", lotus_key_sources(&fs).is_some());
 }
