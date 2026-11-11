@@ -594,7 +594,10 @@ enum Pic {
 struct Shot {
     pic: Pic,
     menu_open: bool,
-    toggles: [(&'static str, bool); 2],
+    /// Menu rows: label, switch state (None: an action), key hint.
+    items: Vec<(&'static str, Option<bool>, Option<&'static str>)>,
+    /// Shown at the right of the bar.
+    status: String,
 }
 
 /// Draws the window on its own thread: composing Horizon's layers, the
@@ -608,7 +611,7 @@ struct Presenter {
 
 impl Presenter {
     fn start(w: switch_lle::window::Window) -> Presenter {
-        use switch_lle::menubar::{self, Toggle};
+        use switch_lle::menubar::{self, Item};
         let win = std::sync::Arc::new(std::sync::Mutex::new(w));
         let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::sync_channel::<Shot>(1);
@@ -626,8 +629,8 @@ impl Presenter {
                     if let Some((1280, 720, rgb)) = rgb {
                         frame[1280 * menubar::HEIGHT * 3..].copy_from_slice(&rgb);
                     }
-                    let t = shot.toggles.map(|(label, on)| Toggle { label, on });
-                    menubar::draw(&mut frame, 1280, shot.menu_open, &t);
+                    let items: Vec<Item> = shot.items.iter().map(|&(label, switch, hint)| Item { label, switch, hint }).collect();
+                    menubar::draw(&mut frame, 1280, shot.menu_open, &items, &shot.status);
                     if let Err(e) = w2.lock().unwrap().present(&frame) {
                         eprintln!("[warn ] window: {}", e);
                         f2.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -674,6 +677,50 @@ fn capture_screen(m: &switch_lle::machine::Machine) -> Option<Vec<(switch_lle::s
     m.bus.dev.display[0].capture_layers(read(0)).or_else(|| m.bus.dev.display[1].capture_layers(read(1)))
 }
 
+/// The settings menu's rows: label, switch state (None: an action), key.
+/// The order is what the click handling in `run_with_snapshots` expects.
+fn menu_items(m: &switch_lle::machine::Machine, paused: bool, show_speed: bool) -> Vec<(&'static str, Option<bool>, Option<&'static str>)> {
+    use switch_lle::loader::joycon_attached;
+    vec![
+        ("Left Joy-Con", Some(joycon_attached(m, false)), None),
+        ("Right Joy-Con", Some(joycon_attached(m, true)), None),
+        ("Show speed", Some(show_speed), None),
+        ("Pause", Some(paused), Some("P")),
+        ("Screenshot", None, Some("F11")),
+        ("Press HOME", None, Some("H")),
+        ("Restart console", None, None),
+    ]
+}
+
+/// Save the emulated screen as screenshots/switch-<unix time>.png.
+fn save_screenshot(m: &mut switch_lle::machine::Machine) {
+    let rgb = match capture_screen(m) {
+        Some(layers) => Some(switch_lle::soc::display::Display::compose_layers(&layers)),
+        None => shown_frame(m),
+    };
+    let Some((w, h, rgb)) = rgb else {
+        eprintln!("[warn ] screenshot: nothing on the screen yet");
+        return;
+    };
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let _ = std::fs::create_dir_all("screenshots");
+    let path = format!("screenshots/switch-{}.png", secs);
+    match std::fs::write(&path, switch_lle::png::encode_rgb(w, h, &rgb)) {
+        Ok(()) => eprintln!("[info ] screenshot saved to {}", path),
+        Err(e) => eprintln!("[warn ] screenshot: cannot write {}: {}", path, e),
+    }
+}
+
+/// Press HOME briefly (as the H key does).
+fn press_home(m: &mut switch_lle::machine::Machine) {
+    let tap = switch_lle::soc::joycon::Buttons { right: 0, shared: 0x10, left: 0 };
+    for u in [1, 2] {
+        if let Some(jc) = m.bus.dev.uart[u].joycon.as_mut() {
+            jc.hold(tap, 100_000);
+        }
+    }
+}
+
 /// Host time spent drawing the window (shown in the progress line).
 static WINDOW_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -697,6 +744,12 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
         }
     }
     let mut last_present = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    // Settings menu state: emulation paused, speed shown in the bar (and
+    // the last speed sample: host time, emulated µs, display frames).
+    let mut paused = false;
+    let mut show_speed = false;
+    let mut speed_sample = (std::time::Instant::now(), 0u64, 0u64);
+    let mut speed_text = String::new();
     // Display frames shown so far, and when a newer one appeared.
     let mut shown_flips = 0u64;
     let mut new_frame_at: Option<std::time::Instant> = None;
@@ -800,7 +853,13 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
         let step = if window.is_some() { 500_000 } else { 1_000_000 };
         let limit = m.total_instructions() + step;
         let limit = o.max_instr.map_or(limit, |max| limit.min(max));
-        let r = m.run(Some(limit));
+        let r = if paused {
+            // Paused from the menu: the window stays responsive.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            StopReason::InstructionLimit
+        } else {
+            m.run(Some(limit))
+        };
         // SL_REBOOT_AT=<ms>: request a reboot at that emulated time (once).
         static REBOOT_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         static REBOOT_INIT: std::sync::Once = std::sync::Once::new();
@@ -838,12 +897,12 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
         }
         if let Some(pres) = window.as_mut() {
             use switch_lle::loader::{attach_joycon, joycon_attached};
-            use switch_lle::menubar::{self, Hit, Toggle};
+            use switch_lle::menubar::{self, Hit, Item};
             use switch_lle::window::Event;
-            // The settings menu: switches for the left and right Joy-Con.
-            let labels = ["Left Joy-Con", "Right Joy-Con"];
-            let toggles = |m: &switch_lle::machine::Machine| {
-                [Toggle { label: labels[0], on: joycon_attached(m, false) }, Toggle { label: labels[1], on: joycon_attached(m, true) }]
+            // The settings menu (see `menu_items`).
+            let rows = |m: &switch_lle::machine::Machine, paused: bool, show_speed: bool| menu_items(m, paused, show_speed);
+            let as_items = |r: &[(&'static str, Option<bool>, Option<&'static str>)]| -> Vec<Item<'static>> {
+                r.iter().map(|&(label, switch, hint)| Item { label, switch, hint }).collect()
             };
             let bar = menubar::HEIGHT as i32;
             // (While the presenter thread draws, events wait for the next look.)
@@ -854,18 +913,36 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                     // While the menu is open, clicks go to it (any click
                     // outside closes it).
                     Event::Button { x, y, button: 1, pressed: true } if y < bar || menu_open => {
-                        match menubar::hit(&toggles(m), menu_open, x, y) {
+                        match menubar::hit(&as_items(&rows(m, paused, show_speed)), menu_open, x, y) {
                             Hit::Settings => menu_open = !menu_open,
-                            Hit::Item(i) => {
-                                let right = i == 1;
-                                attach_joycon(m, right, !joycon_attached(m, right));
-                            }
+                            Hit::Item(i) => match i {
+                                0 | 1 => {
+                                    let right = i == 1;
+                                    attach_joycon(m, right, !joycon_attached(m, right));
+                                }
+                                2 => show_speed = !show_speed,
+                                3 => paused = !paused,
+                                4 => save_screenshot(m),
+                                5 => press_home(m),
+                                _ => {
+                                    eprintln!("[info ] restarting the console (menu)");
+                                    m.bus.sig.reboot_requested = true;
+                                    paused = false;
+                                    menu_open = false;
+                                }
+                            },
                             Hit::Outside => menu_open = false,
                         }
                         menu_dirty = true;
                     }
                     Event::Button { button: 1, pressed: false, .. } | Event::Motion { .. } if menu_open => {}
                     // Keyboard keys held as Joy-Con buttons (see `key_button`).
+                    // P: pause / resume; F11: screenshot.
+                    Event::Key { keycode: 33, pressed: true } => {
+                        paused = !paused;
+                        menu_dirty = true;
+                    }
+                    Event::Key { keycode: 95, pressed: true } => save_screenshot(m),
                     Event::Key { keycode, pressed } => {
                         if let Some((r, s, l)) = key_button(keycode) {
                             let set = |v: &mut u8, bits: u8| if pressed { *v |= bits } else { *v &= !bits };
@@ -922,8 +999,26 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                     Some(layers) => Pic::Layers(layers),
                     None => Pic::Rgb(shown_frame(m)),
                 };
-                let t = toggles(m);
-                let shot = Shot { pic, menu_open, toggles: [(labels[0], t[0].on), (labels[1], t[1].on)] };
+                // Speed: emulated time and display frames per host second,
+                // over the last half second or more.
+                let el = speed_sample.0.elapsed().as_secs_f64();
+                if el >= 0.5 {
+                    let (us, f) = (m.bus.clock.us(), flips);
+                    speed_text = format!(
+                        "Speed {:.0}%  ·  {:.0} FPS",
+                        (us - speed_sample.1) as f64 / 1e6 / el * 100.0,
+                        (f - speed_sample.2) as f64 / el
+                    );
+                    speed_sample = (std::time::Instant::now(), us, f);
+                }
+                let status = if paused {
+                    "Paused".to_string()
+                } else if show_speed {
+                    speed_text.clone()
+                } else {
+                    String::new()
+                };
+                let shot = Shot { pic, menu_open, items: rows(m, paused, show_speed), status };
                 if pres.tx.as_ref().is_some_and(|tx| tx.try_send(shot).is_err()) {
                     // Still drawing the last one: try again next time.
                     menu_dirty = true;

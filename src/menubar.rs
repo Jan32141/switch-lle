@@ -8,7 +8,7 @@ pub const HEIGHT: usize = 32;
 
 /// Height of one menu row, the menu's width and inner padding.
 const ROW: usize = 44;
-const MENU_W: usize = 300;
+const MENU_W: usize = 320;
 const MENU_PAD: usize = 8;
 const BAR_TEXT_PX: f32 = 15.0;
 const MENU_TEXT_PX: f32 = 16.0;
@@ -21,11 +21,15 @@ const TEXT: [u8; 3] = [0xec, 0xee, 0xf2];
 const MENU_BG: [u8; 3] = [0x26, 0x28, 0x2d];
 const ACCENT: [u8; 3] = [0x00, 0xc3, 0xb3];
 const TRACK_OFF: [u8; 3] = [0x4a, 0x4d, 0x55];
+const HINT: [u8; 3] = [0x8c, 0x90, 0x9a];
 
-/// A menu switch: its label and whether it is on.
-pub struct Toggle<'a> {
+/// A menu row: a switch (on or off) or an action, with an optional
+/// keyboard hint shown at the right of actions.
+pub struct Item<'a> {
     pub label: &'a str,
-    pub on: bool,
+    /// Some(on) for a switch, None for an action.
+    pub switch: Option<bool>,
+    pub hint: Option<&'a str>,
 }
 
 /// What a click landed on.
@@ -258,8 +262,9 @@ impl Canvas<'_> {
 }
 
 /// Draw the bar into the top `HEIGHT` rows of an RGB image `width` wide,
-/// and the menu of `toggles` over the picture below it when `open`.
-pub fn draw(rgb: &mut [u8], width: usize, open: bool, toggles: &[Toggle]) {
+/// with `status` at its right end, and the menu of `items` over the
+/// picture below it when `open`.
+pub fn draw(rgb: &mut [u8], width: usize, open: bool, items: &[Item], status: &str) {
     let mut cv = Canvas { rgb, width };
     cv.fill(0, width, 0, HEIGHT, BAR_BG);
     cv.fill(0, width, HEIGHT - 1, HEIGHT, BAR_LINE);
@@ -268,10 +273,14 @@ pub fn draw(rgb: &mut [u8], width: usize, open: bool, toggles: &[Toggle]) {
     cv.round_rect(x0 as f32, 4.0, x1 as f32, (HEIGHT - 5) as f32, 11.5, if open { BUTTON_OPEN } else { BUTTON_BG }, 1.0);
     cv.gear(x0 as f32 + 12.0 + 8.0, mid, 8.0, if open { ACCENT } else { TEXT });
     cv.text(x0 + 12 + 16 + 8, mid, SETTINGS, BAR_TEXT_PX, TEXT);
+    if !status.is_empty() {
+        let w = text_width(status, BAR_TEXT_PX);
+        cv.text(width.saturating_sub(w + 14), mid, status, BAR_TEXT_PX, HINT);
+    }
     if !open {
         return;
     }
-    let (mx0, mx1, my0, my1) = menu_rect(toggles.len());
+    let (mx0, mx1, my0, my1) = menu_rect(items.len());
     let (fx0, fx1, fy0, fy1) = (mx0 as f32, mx1 as f32, my0 as f32, my1 as f32);
     // A soft shadow, then the card.
     for k in 1..=6 {
@@ -279,31 +288,45 @@ pub fn draw(rgb: &mut [u8], width: usize, open: bool, toggles: &[Toggle]) {
         cv.round_rect(fx0 - k + 2.0, fy0 - k + 4.0, fx1 + k + 2.0, fy1 + k + 4.0, 12.0 + k, [0, 0, 0], 0.06);
     }
     cv.round_rect(fx0, fy0, fx1, fy1, 12.0, MENU_BG, 1.0);
-    for (i, t) in toggles.iter().enumerate() {
+    for (i, it) in items.iter().enumerate() {
         let y = (my0 + MENU_PAD + i * ROW) as f32;
         let cy = y + ROW as f32 / 2.0;
         if i > 0 {
             cv.round_rect(fx0 + 16.0, y, fx1 - 16.0, y + 1.0, 0.0, [0x33, 0x36, 0x3c], 1.0);
         }
-        cv.text(mx0 + 18, cy, t.label, MENU_TEXT_PX, TEXT);
-        // The switch: a pill track with a white knob, teal when on.
-        let (tw, th) = (40.0, 22.0);
-        let tx1 = fx1 - 18.0;
-        let tx0 = tx1 - tw;
-        cv.round_rect(tx0, cy - th / 2.0, tx1, cy + th / 2.0, th / 2.0, if t.on { ACCENT } else { TRACK_OFF }, 1.0);
-        let kx = if t.on { tx1 - th / 2.0 } else { tx0 + th / 2.0 };
-        cv.circle(kx, cy, th / 2.0 - 3.0, [0xff, 0xff, 0xff]);
+        cv.text(mx0 + 18, cy, it.label, MENU_TEXT_PX, TEXT);
+        match it.switch {
+            Some(on) => {
+                // A pill track with a white knob, teal when on.
+                let (tw, th) = (40.0, 22.0);
+                let tx1 = fx1 - 18.0;
+                let tx0 = tx1 - tw;
+                cv.round_rect(tx0, cy - th / 2.0, tx1, cy + th / 2.0, th / 2.0, if on { ACCENT } else { TRACK_OFF }, 1.0);
+                let kx = if on { tx1 - th / 2.0 } else { tx0 + th / 2.0 };
+                cv.circle(kx, cy, th / 2.0 - 3.0, [0xff, 0xff, 0xff]);
+            }
+            None => {
+                // The key that does the same, in a small rounded box.
+                if let Some(h) = it.hint {
+                    let w = text_width(h, 13.0) as f32;
+                    let bx1 = fx1 - 18.0;
+                    let bx0 = bx1 - w - 14.0;
+                    cv.round_rect(bx0, cy - 11.0, bx1, cy + 11.0, 6.0, [0x33, 0x36, 0x3c], 1.0);
+                    cv.text(bx0 as usize + 7, cy, h, 13.0, HINT);
+                }
+            }
+        }
     }
 }
 
 /// What is at window position (x, y), with the menu `open` or not.
-pub fn hit(toggles: &[Toggle], open: bool, x: i32, y: i32) -> Hit {
+pub fn hit(items: &[Item], open: bool, x: i32, y: i32) -> Hit {
     let (x0, x1) = button();
     if (0..HEIGHT as i32).contains(&y) && (x0 as i32..x1 as i32).contains(&x) {
         return Hit::Settings;
     }
     if open {
-        let (mx0, mx1, my0, my1) = menu_rect(toggles.len());
+        let (mx0, mx1, my0, my1) = menu_rect(items.len());
         let top = (my0 + MENU_PAD) as i32;
         if (mx0 as i32..mx1 as i32).contains(&x) && (top..my1 as i32 - MENU_PAD as i32).contains(&y) {
             return Hit::Item((y - top) as usize / ROW);
@@ -318,9 +341,9 @@ mod tests {
 
     #[test]
     fn menu_is_hit_where_it_is_drawn() {
-        let t = [Toggle { label: "Left Joy-Con", on: true }, Toggle { label: "Right Joy-Con", on: false }];
+        let t = [Item { label: "Left Joy-Con", switch: Some(true), hint: None }, Item { label: "Screenshot", switch: None, hint: Some("F12") }];
         let mut rgb = vec![0u8; 400 * 200 * 3];
-        draw(&mut rgb, 400, true, &t);
+        draw(&mut rgb, 400, true, &t, "Speed 100%");
         let (b0, _) = button();
         assert_eq!(hit(&t, true, b0 as i32 + 1, (HEIGHT / 2) as i32), Hit::Settings);
         let (mx0, _, my0, _) = menu_rect(2);
@@ -336,11 +359,20 @@ mod preview {
     #[test]
     fn write_preview() {
         let Ok(path) = std::env::var("SL_MENU_PREVIEW") else { return };
-        let t = [super::Toggle { label: "Left Joy-Con", on: true }, super::Toggle { label: "Right Joy-Con", on: false }];
+        let item = |label, switch, hint| super::Item { label, switch, hint };
+        let t = [
+            item("Left Joy-Con", Some(true), None),
+            item("Right Joy-Con", Some(false), None),
+            item("Show speed", Some(true), None),
+            item("Pause", Some(false), Some("P")),
+            item("Screenshot", None, Some("F11")),
+            item("Press HOME", None, Some("H")),
+            item("Restart console", None, None),
+        ];
         // A light, busy background like the HOME menu under the menu.
-        let (w, h) = (640, 200);
+        let (w, h) = (640, 400);
         let mut rgb: Vec<u8> = (0..w * h).flat_map(|i| { let (x, y) = (i % w, i / w); [0xe8 - (x % 40 == 0) as u8 * 40, 0xe8, 0xe8 - (y % 30 == 0) as u8 * 40] }).collect();
-        super::draw(&mut rgb, w, true, &t);
+        super::draw(&mut rgb, w, true, &t, "Speed 72%  ·  41 FPS");
         std::fs::write(path, crate::png::encode_rgb(w as u32, h as u32, &rgb)).unwrap();
     }
 }
