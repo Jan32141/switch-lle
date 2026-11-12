@@ -49,6 +49,7 @@ pub mod touch;
 pub mod tsec;
 pub mod uart;
 pub mod vic;
+pub mod xudc;
 pub mod xusb_padctl;
 
 use crate::memory::{Ram, SparseRam};

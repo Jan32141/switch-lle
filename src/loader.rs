@@ -366,6 +366,17 @@ pub fn gamecard_inserted(m: &Machine) -> bool {
     m.bus.dev.sdmmc[GAMECARD_SDMMC].card.as_ref().and_then(|c| c.gc.as_ref()).is_some_and(|g| g.xci.is_some())
 }
 
+/// Plug a USB-C cable to a PC in or out: the USB-PD controller reports it
+/// and alerts the console.
+pub fn plug_usb(m: &mut Machine, plugged: bool) {
+    if let Some(pd) = m.bus.dev.i2c[0].devices.get_mut(&crate::soc::i2c::BM92T_ADDR) {
+        pd.plug_usb(plugged);
+    }
+    m.bus.dev.update_pd();
+    m.bus.dev.update_gpio_irqs();
+    m.bus.usb_cable(plugged);
+}
+
 /// Attach (or detach) the right or left Joy-Con: its rail detect line (H6
 /// right, E6 left, active low) and the UART it talks on (B right, C left).
 pub fn attach_joycon(m: &mut Machine, right: bool, attached: bool) {

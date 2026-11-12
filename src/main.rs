@@ -688,6 +688,7 @@ fn menu_items(m: &switch_lle::machine::Machine, paused: bool, show_speed: bool) 
         ("Left Joy-Con", Some(joycon_attached(m, false)), None),
         ("Right Joy-Con", Some(joycon_attached(m, true)), None),
         ("Game card", Some(switch_lle::loader::gamecard_inserted(m)), None),
+        ("USB cable to PC", Some(m.bus.dev.xudc.cable), None),
         ("Show speed", Some(show_speed), None),
         ("Pause", Some(paused), Some("P")),
         ("Screenshot", None, Some("F11")),
@@ -830,6 +831,14 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
     // The game card image the menu inserts (from --gamecard or chosen).
     let mut gamecard_path = o.cfg.gamecard.clone();
     let mut gamecard_picker = None;
+    let mut usb_script: Vec<(u64, bool)> = std::env::var("SL_USB_AT")
+        .map(|v| {
+            v.split(',')
+                .filter_map(|e| e.split_once(':'))
+                .filter_map(|(t, p)| Some((t.trim().parse().ok()?, p.trim() == "1")))
+                .collect()
+        })
+        .unwrap_or_default();
     // SL_GAMECARD_AT="40000:game.xci,90000:-": insert that image (or eject
     // with -) at those emulated milliseconds.
     let mut gamecard_script: Vec<(u64, String)> = std::env::var("SL_GAMECARD_AT")
@@ -978,6 +987,15 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
         if gamecard_picked(m, &mut gamecard_picker, &mut gamecard_path) {
             menu_dirty = true;
         }
+        // SL_USB_AT="40000:1,60000:0": plug a USB-C cable to a PC in (1)
+        // or out (0) at those emulated milliseconds.
+        while let Some(&(at, plugged)) = usb_script.first() {
+            if now_ms < at {
+                break;
+            }
+            switch_lle::loader::plug_usb(m, plugged);
+            usb_script.remove(0);
+        }
         while let Some((at, file)) = gamecard_script.first().cloned() {
             if now_ms < at {
                 break;
@@ -1022,10 +1040,14 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                                     toggle_gamecard(m, &mut gamecard_picker, gamecard_path.as_deref());
                                     menu_open = false;
                                 }
-                                3 => show_speed = !show_speed,
-                                4 => paused = !paused,
-                                5 => save_screenshot(m),
-                                6 => press_home(m),
+                                3 => {
+                                    let plugged = !m.bus.dev.xudc.cable;
+                                    switch_lle::loader::plug_usb(m, plugged);
+                                }
+                                4 => show_speed = !show_speed,
+                                5 => paused = !paused,
+                                6 => save_screenshot(m),
+                                7 => press_home(m),
                                 _ => {
                                     eprintln!("[info ] restarting the console (menu)");
                                     m.bus.sig.reboot_requested = true;

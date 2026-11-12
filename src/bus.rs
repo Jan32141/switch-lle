@@ -45,6 +45,7 @@ pub struct Devices {
     pub ape: ape::Shared,
     pub hda: hda::Hda,
     pub xusb_padctl: xusb_padctl::XusbPadctl,
+    pub xudc: xudc::Xudc,
     pub cl_dvfs: cl_dvfs::ClDvfs,
     /// Catch-all for MMIO that has no model yet.
     pub unknown: stub::Stub,
@@ -98,6 +99,7 @@ impl Devices {
             ape: Default::default(),
             hda: Default::default(),
             xusb_padctl: xusb_padctl::XusbPadctl::new(),
+            xudc: xudc::Xudc::new(),
             cl_dvfs: cl_dvfs::ClDvfs::new(mariko),
             unknown: stub::Stub::new("unmodelled", 0),
         }
@@ -172,6 +174,7 @@ fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> 
         0x7001_f000..=0x7001_ffff => at!(&mut dev.emc_ch[1], 0x7001_f000),
         0x700f_0000..=0x700f_0fff => at!(&mut dev.sysctr, SYSCTR0_BASE),
         0x7009_f000..=0x7009_ffff => at!(&mut dev.xusb_padctl, XUSB_PADCTL_BASE),
+        0x700d_0000..=0x700d_9fff => at!(&mut dev.xudc, xudc::XUDC_BASE),
         0x7011_0000..=0x7011_03ff => at!(&mut dev.cl_dvfs, CL_DVFS_BASE),
         _ => {}
     }
@@ -502,6 +505,16 @@ impl Bus {
 
     /// SMMU page directory for DMA by the device whose registers are at
     /// `addr` (None = untranslated physical addresses).
+    /// A USB cable to a PC plugged in or out: the device controller's
+    /// port follows (connecting once the console runs the controller).
+    pub fn usb_cable(&mut self, plugged: bool) {
+        self.dev.xudc.cable = plugged;
+        let iommu = self.dma_page_dir(xudc::XUDC_BASE);
+        let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu: 5, iommu };
+        self.dev.xudc.service(&mut ctx);
+        self.dev.gic.set_spi(xudc::XUDC_IRQ, self.dev.xudc.interrupt_line());
+    }
+
     fn dma_page_dir(&self, addr: u64) -> Option<[u64; 4]> {
         if let Some((i, _)) = sdmmc_index(addr) {
             self.dev.mc.smmu_client_pd(mc::MC_SMMU_SDMMC_ASID[i])
@@ -513,6 +526,8 @@ impl Bus {
             self.dev.mc.smmu_client_pd(mc::MC_SMMU_AFI_ASID)
         } else if (ape::AMISC_BASE..ape::AGIC_END).contains(&addr) {
             self.dev.mc.smmu_client_pd(mc::MC_SMMU_APE_ASID)
+        } else if (xudc::XUDC_BASE..xudc::XUDC_END).contains(&addr) {
+            self.dev.mc.smmu_client_pd(xudc::MC_SMMU_XUSB_DEV_ASID)
         } else if (hda::BASE..hda::END).contains(&addr) {
             self.dev.mc.smmu_client_pd(mc::MC_SMMU_HDA_ASID)
         } else if (host1x::Host1x::BASE..host1x::Host1x::BASE + 0x4_0000).contains(&addr) {
@@ -698,6 +713,9 @@ impl Bus {
         if size >= 4 && addr & 3 == 0 {
             route(&mut self.dev, addr, |d, off| d.write(off, val, &mut ctx));
             self.dev.update_i2c_irq(addr);
+            if (xudc::XUDC_BASE..xudc::XUDC_END).contains(&addr) {
+                self.dev.gic.set_spi(xudc::XUDC_IRQ, self.dev.xudc.interrupt_line());
+            }
             if (0x6000_d000..0x6000_e000).contains(&addr) {
                 self.dev.update_gpio_irqs();
             }

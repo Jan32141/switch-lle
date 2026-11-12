@@ -59,6 +59,8 @@ pub trait I2cDevice {
     fn read(&mut self, out: &mut [u8], ctx: &mut Ctx);
     /// Level of the chip's reset input (true = held in reset).
     fn set_reset(&mut self, _held: bool) {}
+    /// USB-PD controllers: a USB-C cable to a PC plugged in or out.
+    fn plug_usb(&mut self, _plugged: bool) {}
     /// Whether the chip drives its (active low) alert output.
     fn alert(&self) -> bool {
         false
@@ -213,12 +215,43 @@ pub struct Bm92t {
 }
 
 const BM92T_ALERT_STATUS: u8 = 0x02;
+const BM92T_STATUS1: usize = 0x03;
+/// STATUS1: cable inserted, data role (bits 9:8; 1 = UFP / device).
+const STATUS1_INSERT: u16 = 1 << 7;
+const STATUS1_DR_UFP: u16 = 1 << 8;
+/// ALERT_STATUS: plug inserted or pulled.
+const ALERT_PLUGPULL: u16 = 1 << 3;
+/// ALERT_STATUS: a command written to COMMAND finished.
+const ALERT_CMD_DONE: u16 = 1 << 2;
+const BM92T_COMMAND: u8 = 0x05;
+/// STATUS1 bits 6:4: result of the last command (1 = accepted).
+const STATUS1_LASTCMD_OK: u16 = 1 << 4;
 
 impl Bm92t {
     pub fn new() -> Bm92t {
         let mut chip = WordChip::new("BM92T30MWV USB-PD");
-        chip.regs[0x4e] = 0x0001; // ready: nothing attached
+        // Identity as hekate checks it: firmware type 0x36, ROHM, BM92T.
+        chip.regs[0x4b] = 0x0603;
+        chip.regs[0x4d] = 0x04b5;
+        chip.regs[0x4e] = 0x03b0;
         Bm92t { chip, held: false, alert: false }
+    }
+}
+
+impl Bm92t {
+    /// Plug a USB-C cable to a PC in (the Switch is the USB device, a
+    /// sink without a PD contract) or pull it out, and raise an alert.
+    pub fn plug_pc(&mut self, plugged: bool) {
+        let keep = self.chip.regs[BM92T_STATUS1] & (7 << 4);
+        self.chip.regs[BM92T_STATUS1] = keep | if plugged { STATUS1_INSERT | STATUS1_DR_UFP } else { 0 };
+        self.chip.regs[BM92T_ALERT_STATUS as usize] |= ALERT_PLUGPULL;
+        self.alert = true;
+        crate::info!("USB-C: cable to a PC {}", if plugged { "plugged in" } else { "pulled out" });
+    }
+
+    fn log(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("SL_PD_LOG").is_some())
     }
 }
 
@@ -234,14 +267,34 @@ impl I2cDevice for Bm92t {
     }
 
     fn write(&mut self, data: &[u8], ctx: &mut Ctx) {
+        if self.log() {
+            crate::info!("PD: write {:02x?}", data);
+        }
         self.chip.write(data, ctx);
+        if data.len() > 1 && data[0] == BM92T_COMMAND {
+            // Commands complete at once.
+            self.chip.regs[BM92T_STATUS1] = (self.chip.regs[BM92T_STATUS1] & !(7 << 4)) | STATUS1_LASTCMD_OK;
+            self.chip.regs[BM92T_ALERT_STATUS as usize] |= ALERT_CMD_DONE;
+            self.alert = true;
+        }
     }
 
     fn read(&mut self, out: &mut [u8], ctx: &mut Ctx) {
-        if self.chip.ptr == BM92T_ALERT_STATUS {
-            self.alert = false;
-        }
+        let reg = self.chip.ptr;
+        let ack = reg == BM92T_ALERT_STATUS;
         self.chip.read(out, ctx);
+        if ack {
+            // Reading ALERT_STATUS acknowledges (clears) it.
+            self.alert = false;
+            self.chip.regs[BM92T_ALERT_STATUS as usize] = 0;
+        }
+        if self.log() {
+            crate::info!("PD: read reg {:#04x} -> {:02x?}", reg, out);
+        }
+    }
+
+    fn plug_usb(&mut self, plugged: bool) {
+        self.plug_pc(plugged);
     }
 
     fn set_reset(&mut self, held: bool) {
@@ -618,7 +671,7 @@ mod tests {
         let mut v = [0u8; 2];
         pd.write(&[0x4e], &mut ctx);
         pd.read(&mut v, &mut ctx);
-        assert_eq!((v, pd.alert()), ([1, 0], true));
+        assert_eq!((v, pd.alert()), ([0xb0, 0x03], true));
         pd.write(&[BM92T_ALERT_STATUS], &mut ctx);
         pd.read(&mut v, &mut ctx);
         assert!(!pd.alert());
