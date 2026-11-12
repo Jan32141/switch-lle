@@ -457,6 +457,11 @@ impl Firmware {
             String::new()
         };
         crate::info!("BCM4356: ioctl {} {} ({} bytes in)", cmd, name, input.len());
+        if std::env::var_os("SL_WIFI_LOG").is_some() {
+            // The bytes after the iovar name (or the whole plain ioctl).
+            let data = if cmd == WLC_GET_VAR || cmd == WLC_SET_VAR { input.get(end + 1..).unwrap_or(&[]) } else { input };
+            crate::info!("BCM4356:   in {:02x?}", &data[..data.len().min(48)]);
+        }
         let mut out = vec![0u8; input.len().max(4)];
         match (cmd, name.as_str()) {
             (WLC_SET_VAR, _) => {
