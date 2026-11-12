@@ -1,5 +1,4 @@
-//! Game card ASIC ("Lotus3") behind the SD host controller at 0x700b0400
-//! (FS drives it there; the emulator calls it SDMMC3).
+//! Game card ASIC ("Lotus3") behind SDMMC2 (0x700b0200).
 //!
 //! The ASIC is not an MMC card: after tuning (CMD21) the host talks to it
 //! with four vendor commands (see switchbrew "Lotus3"):
@@ -61,6 +60,8 @@ pub struct GcAsic {
     /// Firmware received by SendFirmware (the bootrom's only operation).
     pub firmware: Vec<u8>,
     pub secure: bool,
+    /// SendFirmware finished: the ASIC runs its firmware.
+    pub firmware_running: bool,
     pub asleep: bool,
     regs: std::collections::HashMap<u32, u32>,
     /// Operations seen, for the log.
@@ -77,6 +78,7 @@ impl GcAsic {
             received: Vec::new(),
             firmware: Vec::new(),
             secure: false,
+            firmware_running: false,
             asleep: false,
             regs: Default::default(),
             ops: 0,
@@ -171,8 +173,17 @@ impl GcAsic {
         }
     }
 
+    /// The ASIC state FS reads in bits 3:2 of the card status (CMD13):
+    /// 1 = bootrom, waiting for its firmware; 2 = firmware running.
+    pub fn status_bits(&self) -> u32 {
+        (if self.firmware_running { 2 } else { 1 }) << 2
+    }
+
     /// CMD61: the operation is over.
     pub fn finish_operation(&mut self) {
+        if self.op.is_some_and(|o| o[0] == 0x01) && !self.firmware.is_empty() {
+            self.firmware_running = true;
+        }
         if let Some(op) = self.op.take() {
             crate::info!(
                 "GC ASIC: finished {} (sent {:#x} of {:#x} bytes, received {:#x})",

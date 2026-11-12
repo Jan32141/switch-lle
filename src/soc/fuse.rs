@@ -34,6 +34,13 @@ pub const FUSE_RESERVED_ODM0: u32 = 0x1c8;
 /// bit 2 alone = Icosa, the original Erista Switch) and the hardware state
 /// (bits 0, 1, 9; only bit 9 set = retail) here.
 pub const FUSE_RESERVED_ODM4: u32 = 0x1d8;
+/// RESERVED_ODM7: Nintendo's anti-downgrade fuses (one burnt per firmware
+/// generation). Atmosphère disables game cards ("nogc") when a firmware
+/// of 4.0.0 or later runs on a console burnt for 3.0.2 or older.
+pub const FUSE_RESERVED_ODM7: u32 = 0x1e4;
+/// Burnt anti-downgrade fuses of the emulated console: those of a recent
+/// firmware.
+const BURNT_FUSES: u32 = 20;
 /// Chip id (ECID) parts that the device id is derived from.
 pub const FUSE_OPT_FAB_CODE: u32 = 0x204;
 pub const FUSE_OPT_LOT_CODE_0: u32 = 0x208;
@@ -75,6 +82,7 @@ impl Fuse {
         f.set_cache(FUSE_SOC_SPEEDO_1_CALIB, 0x7f);
         f.set_cache(FUSE_SECURITY_MODE, 1);
         f.set_cache(FUSE_RESERVED_ODM4, (1 << 9) | (1 << 2));
+        f.set_cache(FUSE_RESERVED_ODM7, (1 << BURNT_FUSES) - 1);
         f
     }
 

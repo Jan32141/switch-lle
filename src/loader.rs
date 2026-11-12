@@ -333,9 +333,8 @@ mod tests {
     }
 }
 
-/// The game card slot controller: FS drives the ASIC through the SD host
-/// controller at 0x700b0400.
-const GAMECARD_SDMMC: usize = 2;
+/// The game card slot controller: the ASIC is on SDMMC2 (0x700b0200).
+const GAMECARD_SDMMC: usize = 1;
 
 /// Insert the game card image `xci` (an XCI file), or eject the card with
 /// `None`. The ASIC stays on its controller once there; card detect (GPIO

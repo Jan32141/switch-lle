@@ -823,8 +823,8 @@ impl Card {
 
     /// The game card ASIC's commands (see `gcasic`).
     fn gc_command(&mut self, idx: u8, arg: u32, blk_size: usize, blk_count: usize) -> Result<(Resp, DataPhase), ()> {
-        let st = self.status();
         let gc = self.gc.as_mut().ok_or(())?;
+        let st = (1 << 8) | (self.state.code() << 9) | gc.status_bits();
         let count = self.block_count_preset.take().map(|c| c as usize).unwrap_or(blk_count);
         let len = |n: usize| n * blk_size.max(1);
         Ok(match idx {
