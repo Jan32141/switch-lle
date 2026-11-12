@@ -176,6 +176,8 @@ pub struct Firmware {
     rx_pending: VecDeque<Vec<u8>>,
     /// Joined to the fake access point.
     associated: bool,
+    /// Transmit flow rings the host created: id -> (base, items, item size).
+    flow_rings: HashMap<u32, (u64, u32, u32)>,
     /// A join in progress: when (emulated µs) it completes; 0 until the
     /// ioctl that asked for it has been answered.
     join_at: Option<u64>,
@@ -244,11 +246,16 @@ impl Firmware {
             rx_pending: VecDeque::new(),
             associated: false,
             join_at: None,
+            flow_rings: HashMap::new(),
         }
     }
 
     /// (host base, max items, item size) of ring `id`.
     fn ring(&self, tcm: &Tcm, id: u32) -> (u64, u32, u32) {
+        // Flow rings are described by their create request, not ringmem.
+        if id >= FIRST_FLOW_RING {
+            return self.flow_rings.get(&id).copied().unwrap_or((0, 0, 0));
+        }
         let m = self.layout.ringmem + id * RING_MEM_SIZE;
         let base = tcm.r32(m + 8) as u64 | (tcm.r32(m + 12) as u64) << 32;
         (base, tcm.r16(m + 4) as u32, tcm.r16(m + 6) as u32)
@@ -271,7 +278,7 @@ impl Firmware {
             while r != w {
                 let mut item = vec![0u8; size.max(32) as usize];
                 ctx.dma_read(base + (r * size) as u64, &mut item[..size as usize]);
-                posted |= self.message(tcm, ctx, &item);
+                posted |= self.message(tcm, ctx, &item, id);
                 r = (r + 1) % max;
             }
             tcm.w16(ra, r as u16);
@@ -279,7 +286,7 @@ impl Firmware {
         posted
     }
 
-    fn message(&mut self, tcm: &mut Tcm, ctx: &mut Ctx, m: &[u8]) -> bool {
+    fn message(&mut self, tcm: &mut Tcm, ctx: &mut Ctx, m: &[u8], ring: u32) -> bool {
         let (ty, ifidx, req_id) = (m[0], m[1], le32(m, 4));
         match ty {
             IOCTLRESP_BUF_POST | EVENT_BUF_POST => {
@@ -296,10 +303,13 @@ impl Firmware {
                 self.flush_rx(tcm, ctx)
             }
             TX_POST => {
-                // A transmit frame: its 802.3 frame is in the data buffer.
+                // A transmit frame: host_txbuf_post carries the Ethernet
+                // header itself (at 8); the rest is in the data buffer.
                 let (data_addr, data_len) = (le64(m, 32), le16(m, 42) as usize);
-                let mut frame = vec![0u8; data_len];
-                ctx.dma_read(data_addr, &mut frame);
+                let mut frame = m[8..22].to_vec();
+                let mut data = vec![0u8; data_len];
+                ctx.dma_read(data_addr, &mut data);
+                frame.extend_from_slice(&data);
                 if std::env::var_os("SL_WIFI_LOG").is_some() {
                     crate::info!("BCM4356: tx {} bytes {:02x?}", frame.len(), &frame[..frame.len().min(42)]);
                 }
@@ -308,7 +318,8 @@ impl Firmware {
                 s[0] = TX_STATUS;
                 s[1] = ifidx;
                 s[4..8].copy_from_slice(&req_id.to_le_bytes());
-                s[8..10].copy_from_slice(&le16(m, 2).to_le_bytes()); // flags/metadata
+                // Completion header: status 0, then the flow ring.
+                s[10..12].copy_from_slice(&(ring as u16).to_le_bytes());
                 self.post(tcm, ctx, TX_COMPLETE, &s);
                 // Answer the frame (ARP, DHCP, ...) and hand replies back.
                 for reply in self.net.handle_frame(&frame) {
@@ -352,6 +363,13 @@ impl Firmware {
             }
             FLOW_RING_CREATE | FLOW_RING_DELETE => {
                 let flow = if ty == FLOW_RING_CREATE { le16(m, 22) } else { le16(m, 8) };
+                if ty == FLOW_RING_CREATE {
+                    // tx_flowring_create_request: max items at 28, item
+                    // size at 30, ring address at 32.
+                    self.flow_rings.insert(flow as u32, (le64(m, 32), le16(m, 28) as u32, le16(m, 30) as u32));
+                } else {
+                    self.flow_rings.remove(&(flow as u32));
+                }
                 crate::info!("BCM4356: flow ring {} {}", flow, if ty == FLOW_RING_CREATE { "created" } else { "deleted" });
                 let mut c = [0u8; 24];
                 c[0] = if ty == FLOW_RING_CREATE { FLOW_RING_CREATE_CMPLT } else { FLOW_RING_DELETE_CMPLT };
@@ -533,8 +551,9 @@ impl Firmware {
         let mut c = [0u8; 32];
         c[0] = RX_CMPLT;
         c[4..8].copy_from_slice(&buf_id.to_le_bytes());
-        c[10..12].copy_from_slice(&(n as u16).to_le_bytes()); // data_len
-        c[12..14].copy_from_slice(&0u16.to_le_bytes()); // data_offset
+        // host_rxbuf_cmpl: completion header (status, flow ring), then
+        // metadata length, data length, data offset, flags (0 = 802.3).
+        c[14..16].copy_from_slice(&(n as u16).to_le_bytes());
         self.post(tcm, ctx, RX_COMPLETE, &c);
         if std::env::var_os("SL_WIFI_LOG").is_some() {
             crate::info!("BCM4356: rx {} bytes delivered", n);
