@@ -34,6 +34,9 @@ const IOCTL_CMPLT: u8 = 0xc;
 const EVENT_BUF_POST: u8 = 0xd;
 const RXBUF_POST: u8 = 0x11;
 const WL_EVENT: u8 = 0xe;
+const TX_POST: u8 = 0xf;
+const TX_STATUS: u8 = 0x10;
+const RX_CMPLT: u8 = 0x12;
 
 // Events and their status values.
 const WLC_E_SET_SSID: u32 = 0;
@@ -59,7 +62,13 @@ const FAKE_CHANNEL: u8 = 6;
 const CTRL_SUBMIT: u32 = 0;
 const RXPOST_SUBMIT: u32 = 1;
 const CTRL_COMPLETE: u32 = 2;
+const TX_COMPLETE: u32 = 3;
+const RX_COMPLETE: u32 = 4;
 const FIRST_D2H_RING: u32 = 2;
+/// Transmit flow rings the console creates are host-to-device rings with
+/// ids at or above this; the controller drains them for tx frames.
+const FIRST_FLOW_RING: u32 = 5;
+const MAX_RING_ID: u32 = 64;
 const RING_MEM_SIZE: u32 = 16;
 
 // wl ioctls.
@@ -192,7 +201,9 @@ impl Firmware {
     /// whether anything was posted to the host.
     pub fn doorbell(&mut self, tcm: &mut Tcm, ctx: &mut Ctx) -> bool {
         let mut posted = false;
-        for id in [CTRL_SUBMIT, RXPOST_SUBMIT] {
+        // The two common submit rings, then any transmit flow rings.
+        let flow = FIRST_FLOW_RING..MAX_RING_ID;
+        for id in [CTRL_SUBMIT, RXPOST_SUBMIT].into_iter().chain(flow) {
             let (base, max, size) = self.ring(tcm, id);
             if base == 0 || max == 0 || size == 0 {
                 continue;
@@ -226,6 +237,27 @@ impl Firmware {
             RXBUF_POST => {
                 self.rx_bufs.push_back((req_id, le64(m, 24), le16(m, 10) as usize));
                 false
+            }
+            TX_POST => {
+                // A transmit frame: its 802.3 frame is in the data buffer.
+                let (data_addr, data_len) = (le64(m, 32), le16(m, 42) as usize);
+                let mut frame = vec![0u8; data_len];
+                ctx.dma_read(data_addr, &mut frame);
+                if std::env::var_os("SL_WIFI_LOG").is_some() {
+                    crate::info!("BCM4356: tx {} bytes {:02x?}", frame.len(), &frame[..frame.len().min(42)]);
+                }
+                // Tx status back to the console (flow ring id in req_id).
+                let mut s = [0u8; 24];
+                s[0] = TX_STATUS;
+                s[1] = ifidx;
+                s[4..8].copy_from_slice(&req_id.to_le_bytes());
+                s[8..10].copy_from_slice(&le16(m, 2).to_le_bytes()); // flags/metadata
+                self.post(tcm, ctx, TX_COMPLETE, &s);
+                // Answer the frame (ARP, DHCP, ...) and hand replies back.
+                if let Some(reply) = super::wifi_net::handle_frame(&frame) {
+                    self.deliver_rx(tcm, ctx, &reply);
+                }
+                true
             }
             IOCTLPTR_REQ => {
                 let (cmd, trans_id, in_len, out_len) = (le32(m, 8), le16(m, 12), le16(m, 14), le16(m, 16));
@@ -362,6 +394,26 @@ impl Firmware {
             c[12..14].copy_from_slice(&(f.len() as u16).to_le_bytes());
             self.post(tcm, ctx, CTRL_COMPLETE, &c);
             crate::info!("BCM4356: event {} status {} ({} bytes)", ty, status, data.len());
+        }
+    }
+
+    /// Deliver a received Ethernet frame into a posted rx buffer and
+    /// complete it on the rx ring.
+    fn deliver_rx(&mut self, tcm: &mut Tcm, ctx: &mut Ctx, frame: &[u8]) {
+        let Some((buf_id, addr, len)) = self.rx_bufs.pop_front() else {
+            crate::warn!("BCM4356: no rx buffer for a {}-byte frame", frame.len());
+            return;
+        };
+        let n = frame.len().min(len);
+        ctx.dma_write(addr, &frame[..n]);
+        let mut c = [0u8; 32];
+        c[0] = RX_CMPLT;
+        c[4..8].copy_from_slice(&buf_id.to_le_bytes());
+        c[10..12].copy_from_slice(&(n as u16).to_le_bytes()); // data_len
+        c[12..14].copy_from_slice(&0u16.to_le_bytes()); // data_offset
+        self.post(tcm, ctx, RX_COMPLETE, &c);
+        if std::env::var_os("SL_WIFI_LOG").is_some() {
+            crate::info!("BCM4356: rx {} bytes delivered", n);
         }
     }
 
