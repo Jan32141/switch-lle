@@ -311,11 +311,29 @@ impl Firmware {
     /// u32, action u16, sync id u16, ...).
     fn queue_escan(&mut self, params: &[u8]) {
         let sync_id = params.get(6..8).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
-        // brcmf_bss_info_le (128 bytes) and its information elements.
+        // brcmf_bss_info_le (128 bytes) and its information elements, as a
+        // complete 802.11n open AP broadcasts them (so the console's
+        // connection manager accepts it for an 11n association).
         let mut ies = vec![0u8, FAKE_SSID.len() as u8];
         ies.extend_from_slice(FAKE_SSID);
-        ies.extend_from_slice(&[1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24]); // rates
+        // Supported rates (basic 1/2/5.5/11, then 6/9/12/18 Mbps).
+        ies.extend_from_slice(&[1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24]);
         ies.extend_from_slice(&[3, 1, FAKE_CHANNEL]); // DS parameter set
+        // Extended supported rates (24/36/48/54 Mbps).
+        ies.extend_from_slice(&[50, 4, 0x30, 0x48, 0x60, 0x6c]);
+        // HT Capabilities (IE 45, 26 bytes): 20 MHz, SGI, default MCS 0-15.
+        ies.extend_from_slice(&[
+            45, 26, 0x2c, 0x01, 0x1b, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        // HT Operation (IE 61, 22 bytes): primary channel, 20 MHz.
+        ies.extend_from_slice(&[61, 22, FAKE_CHANNEL]);
+        ies.extend_from_slice(&[0u8; 21]);
+        // WMM/WME Parameter Element (vendor-specific, Microsoft OUI).
+        ies.extend_from_slice(&[
+            221, 24, 0x00, 0x50, 0xf2, 0x02, 0x01, 0x01, 0x80, 0x00, 0x03, 0xa4, 0x00, 0x00, 0x27,
+            0xa4, 0x00, 0x00, 0x42, 0x43, 0x5e, 0x00, 0x62, 0x32, 0x2f, 0x00,
+        ]);
         let mut bss = vec![0u8; 128];
         bss[0..4].copy_from_slice(&109u32.to_le_bytes()); // version
         bss[4..8].copy_from_slice(&((128 + ies.len()) as u32).to_le_bytes());
