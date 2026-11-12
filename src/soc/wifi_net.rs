@@ -15,7 +15,7 @@ const GATEWAY_IP: [u8; 4] = [10, 13, 37, 1];
 const CLIENT_IP: [u8; 4] = [10, 13, 37, 16];
 const NETMASK: [u8; 4] = [255, 255, 255, 0];
 /// The gateway's hardware address (the fake AP's BSSID).
-pub const GATEWAY_MAC: [u8; 6] = [0x02, 0x53, 0x4c, 0x4c, 0x45, 0x01];
+pub const GATEWAY_MAC: [u8; 6] = [0x00, 0x13, 0x37, 0x53, 0x4c, 0x01];
 
 const ETHERTYPE_ARP: u16 = 0x0806;
 const ETHERTYPE_IPV4: u16 = 0x0800;

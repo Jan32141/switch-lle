@@ -56,7 +56,7 @@ const WLC_EVENT_MSG_LINK: u16 = 0x01;
 pub static TRACE_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub const FAKE_SSID: &[u8] = b"switch-lle";
-const FAKE_BSSID: [u8; 6] = [0x02, 0x53, 0x4c, 0x4c, 0x45, 0x01];
+const FAKE_BSSID: [u8; 6] = [0x00, 0x13, 0x37, 0x53, 0x4c, 0x01];
 const FAKE_CHANNEL: u8 = 6;
 
 const CTRL_SUBMIT: u32 = 0;
