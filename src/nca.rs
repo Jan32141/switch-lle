@@ -596,3 +596,65 @@ fn search_package2() {
     }
 }
 
+
+/// SL_FW_DIR, SL_FW_KEYS, SL_DUMP_PROG=<hex program id>, SL_DUMP_DIR:
+/// write each NSO of that program's ExeFS (decompressed) to the dir.
+#[test]
+#[ignore]
+fn dump_nso() {
+    let dir = std::env::var("SL_FW_DIR").unwrap();
+    let map = crate::loader::parse_key_file(&std::fs::read_to_string(std::env::var("SL_FW_KEYS").unwrap()).unwrap());
+    let search = std::env::var("SL_FW_SEARCH").ok().and_then(|p| std::fs::read(p).ok());
+    let pw=std::env::var("SL_DUMP_PROG").unwrap(); let want = if pw=="all" {u64::MAX} else {u64::from_str_radix(&pw,16).unwrap()};
+    let out_dir = std::env::var("SL_DUMP_DIR").unwrap();
+    let _ = std::fs::create_dir_all(&out_dir);
+    let mut keys = Keys::new(&map, search.as_deref());
+    // Derive master keys from the NCAs first.
+    let mut paths: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).collect();
+    paths.sort();
+    for path in &paths {
+        let Ok(data) = std::fs::read(path) else { continue };
+        if let Ok(nca) = Nca::open(data, &keys) {
+            let _ = nca.master_key(&mut keys);
+        }
+    }
+    for path in &paths {
+        let Ok(data) = std::fs::read(path) else { continue };
+        let Ok(nca) = Nca::open(data, &keys) else { continue };
+        if want == 0 {
+            println!("program {:016x} content_type {}", nca.program_id, nca.content_type);
+            continue;
+        }
+        if (want!=u64::MAX && nca.program_id != want) || nca.content_type == CONTENT_TYPE_META {
+            continue;
+        }
+        let Ok(files) = nca.pfs0_files(&mut keys) else { continue };
+        for (name, f) in files {
+            if f.len() < 0x100 || &f[..4] != b"NSO0" {
+                continue;
+            }
+            let flags = u32::from_le_bytes(f[0xc..0x10].try_into().unwrap());
+            let mut out = Vec::new();
+            let mut bases = [0u32; 3];
+            for seg in 0..3 {
+                let h = 0x10 + 0x10 * seg;
+                let memoff = u32::from_le_bytes(f[h + 4..h + 8].try_into().unwrap());
+                bases[seg] = memoff;
+                let off = u32::from_le_bytes(f[h..h + 4].try_into().unwrap()) as usize;
+                let size = u32::from_le_bytes(f[h + 8..h + 12].try_into().unwrap()) as usize;
+                let csize = u32::from_le_bytes(f[0x60 + 4 * seg..0x64 + 4 * seg].try_into().unwrap()) as usize;
+                let Some(src) = f.get(off..off + if flags & (1 << seg) != 0 { csize } else { size }) else { continue };
+                let seg_data = if flags & (1 << seg) != 0 { lz4_block(src, size) } else { src.to_vec() };
+                // Pad to the segment's memory offset so the image is laid
+                // out as loaded.
+                if out.len() < memoff as usize {
+                    out.resize(memoff as usize, 0);
+                }
+                out.extend_from_slice(&seg_data);
+            }
+            let p = format!("{}/{:016x}_{}.bin", out_dir, nca.program_id, name);
+            std::fs::write(&p, &out).unwrap();
+            println!("wrote {} ({} bytes, text@{:#x})", p, out.len(), bases[0]);
+        }
+    }
+}
