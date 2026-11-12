@@ -176,7 +176,14 @@ pub struct Firmware {
     rx_pending: VecDeque<Vec<u8>>,
     /// Joined to the fake access point.
     associated: bool,
+    /// A join in progress: when (emulated µs) it completes; 0 until the
+    /// ioctl that asked for it has been answered.
+    join_at: Option<u64>,
 }
+
+/// How long a join takes (emulated µs): the events come after the ioctl
+/// that asked for it, as from a real radio.
+const JOIN_TIME_US: u64 = 30_000;
 
 /// Frames held for the console at most (older ones are dropped).
 const MAX_RX_PENDING: usize = 4096;
@@ -236,6 +243,7 @@ impl Firmware {
             net: super::wifi_net::Net::new(),
             rx_pending: VecDeque::new(),
             associated: false,
+            join_at: None,
         }
     }
 
@@ -336,6 +344,9 @@ impl Firmware {
                 c[14..16].copy_from_slice(&trans_id.to_le_bytes());
                 c[16..20].copy_from_slice(&cmd.to_le_bytes());
                 self.post(tcm, ctx, CTRL_COMPLETE, &c);
+                if self.join_at == Some(0) {
+                    self.join_at = Some(ctx.clock.us() + JOIN_TIME_US);
+                }
                 self.deliver_events(tcm, ctx);
                 true
             }
@@ -480,10 +491,18 @@ impl Firmware {
     /// Hand the console what the network sent since the last call.
     /// Returns whether anything was posted.
     pub fn poll(&mut self, tcm: &mut Tcm, ctx: &mut Ctx) -> bool {
+        let mut posted = false;
+        if self.join_at.is_some_and(|t| t != 0 && ctx.clock.us() >= t) {
+            self.join_done();
+        }
+        if !self.pending_events.is_empty() && !self.event_bufs.is_empty() {
+            self.deliver_events(tcm, ctx);
+            posted = true;
+        }
         for f in self.net.poll() {
             self.queue_rx(f);
         }
-        self.flush_rx(tcm, ctx)
+        self.flush_rx(tcm, ctx) | posted
     }
 
     fn queue_rx(&mut self, frame: Vec<u8>) {
@@ -541,14 +560,20 @@ impl Firmware {
     /// on a successful association, ending with the link coming up.
     fn associate(&mut self) {
         crate::info!("BCM4356: associating with {}", String::from_utf8_lossy(FAKE_SSID));
+        self.join_at = Some(0);
+    }
+
+    /// The join completes: the events a Broadcom radio sends for a
+    /// successful open association, in its order (link up, then SET_SSID).
+    fn join_done(&mut self) {
+        self.join_at = None;
         self.associated = true;
         let e = WLC_E_STATUS_SUCCESS;
-        self.pending_events.push_back((WLC_E_JOIN, e, 0, Vec::new()));
         self.pending_events.push_back((WLC_E_AUTH, e, 0, Vec::new()));
-        self.pending_events.push_back((WLC_E_SET_SSID, e, 0, FAKE_SSID.to_vec()));
         self.pending_events.push_back((WLC_E_ASSOC, e, 0, Vec::new()));
         // The link-up event carries the LINK flag the driver waits for.
         self.pending_events.push_back((WLC_E_LINK, e, WLC_EVENT_MSG_LINK, Vec::new()));
+        self.pending_events.push_back((WLC_E_SET_SSID, e, 0, FAKE_SSID.to_vec()));
     }
 
     /// While joined: what the driver reads back about the link.
@@ -642,6 +667,7 @@ impl Firmware {
             (WLC_SET_SSID, _) => self.associate(),
             (WLC_DISASSOC, _) => {
                 self.associated = false;
+                self.join_at = None;
                 // Link down: the interface is no longer connected.
                 self.pending_events.push_back((WLC_E_LINK, WLC_E_STATUS_SUCCESS, 0, Vec::new()));
             }
@@ -712,10 +738,13 @@ mod tests {
     fn set_ssid_brings_the_link_up() {
         let mut fw = Firmware::new(Layout { ringmem: 0, h2d_w: 0, h2d_r: 0, d2h_w: 0, d2h_r: 0 });
         fw.ioctl(WLC_SET_SSID, b"switch-lle");
+        // Nothing until the join completes (after the ioctl's answer).
+        assert!(fw.pending_events.is_empty());
+        fw.join_done();
         let events: Vec<_> = fw.pending_events.iter().cloned().collect();
-        // The last event is WLC_E_LINK with the link-up flag set.
-        let (ty, status, flags, _) = events.last().unwrap();
-        assert_eq!((*ty, *status), (WLC_E_LINK, WLC_E_STATUS_SUCCESS));
+        // WLC_E_LINK with the link-up flag set.
+        let (_, status, flags, _) = events.iter().find(|e| e.0 == WLC_E_LINK).unwrap();
+        assert_eq!(*status, WLC_E_STATUS_SUCCESS);
         assert_ne!(*flags & WLC_EVENT_MSG_LINK, 0);
         // WLC_E_SET_SSID (success) is among them.
         assert!(events.iter().any(|(t, s, ..)| *t == WLC_E_SET_SSID && *s == WLC_E_STATUS_SUCCESS));
@@ -743,6 +772,7 @@ mod tests {
     fn a_joined_link_reports_its_channel_and_bssid() {
         let mut fw = Firmware::new(Layout { ringmem: 0, h2d_w: 0, h2d_r: 0, d2h_w: 0, d2h_r: 0 });
         fw.ioctl(WLC_SET_SSID, b"switch-lle");
+        fw.join_done();
         let mut q = b"chanspec\0".to_vec();
         q.resize(64, 0);
         let (_, out) = fw.ioctl(WLC_GET_VAR, &q);
