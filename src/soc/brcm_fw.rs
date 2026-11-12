@@ -564,16 +564,18 @@ impl Firmware {
     }
 
     /// The join completes: the events a Broadcom radio sends for a
-    /// successful open association, in its order (link up, then SET_SSID).
+    /// successful open association.
     fn join_done(&mut self) {
         self.join_at = None;
         self.associated = true;
         let e = WLC_E_STATUS_SUCCESS;
         self.pending_events.push_back((WLC_E_AUTH, e, 0, Vec::new()));
         self.pending_events.push_back((WLC_E_ASSOC, e, 0, Vec::new()));
+        // The console's driver only takes the link up once SET_SSID said
+        // the join succeeded.
+        self.pending_events.push_back((WLC_E_SET_SSID, e, 0, FAKE_SSID.to_vec()));
         // The link-up event carries the LINK flag the driver waits for.
         self.pending_events.push_back((WLC_E_LINK, e, WLC_EVENT_MSG_LINK, Vec::new()));
-        self.pending_events.push_back((WLC_E_SET_SSID, e, 0, FAKE_SSID.to_vec()));
     }
 
     /// While joined: what the driver reads back about the link.
@@ -624,7 +626,8 @@ impl Firmware {
         if std::env::var_os("SL_WIFI_LOG").is_some() {
             // The bytes after the iovar name (or the whole plain ioctl).
             let data = if cmd == WLC_GET_VAR || cmd == WLC_SET_VAR { input.get(end + 1..).unwrap_or(&[]) } else { input };
-            crate::info!("BCM4356:   in {:02x?}", &data[..data.len().min(48)]);
+            let n = if name == "join" { 128 } else { 48 };
+            crate::info!("BCM4356:   in {:02x?}", &data[..data.len().min(n)]);
         }
         let mut out = vec![0u8; input.len().max(4)];
         // Radio capabilities: without them the driver sees no usable channel
