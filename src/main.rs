@@ -481,6 +481,17 @@ fn run_with_profile(m: &mut switch_lle::machine::Machine, o: &Options) -> StopRe
     for ((cpu, pc), n) in v.iter().take(30) {
         eprintln!("     {:6} {:#018x}  {:5.1}%", cpu, pc, *n as f64 * 100.0 / total.max(1) as f64);
     }
+    // Totals per processor / exception level / address space.
+    let mut per: HashMap<&str, u64> = HashMap::new();
+    for ((cpu, _), n) in &v {
+        *per.entry(cpu.as_str()).or_default() += n;
+    }
+    let mut per: Vec<_> = per.into_iter().collect();
+    per.sort_by(|a, b| b.1.cmp(&a.1));
+    eprintln!("---- by processor (n/EL0 <asid> = a process)");
+    for (cpu, n) in per.iter().take(16) {
+        eprintln!("     {:12} {:5.1}%", cpu, *n as f64 * 100.0 / total.max(1) as f64);
+    }
     if let Some(dir) = &dump_dir {
         let _ = std::fs::create_dir_all(dir);
         for (key, _) in v.iter().take(30) {
