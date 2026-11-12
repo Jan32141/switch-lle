@@ -49,6 +49,7 @@ pub mod touch;
 pub mod tsec;
 pub mod uart;
 pub mod vic;
+pub mod wifi_net;
 pub mod xudc;
 pub mod xusb_padctl;
 
