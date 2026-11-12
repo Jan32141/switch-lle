@@ -352,6 +352,7 @@ impl Firmware {
             }
             FLOW_RING_CREATE | FLOW_RING_DELETE => {
                 let flow = if ty == FLOW_RING_CREATE { le16(m, 22) } else { le16(m, 8) };
+                crate::info!("BCM4356: flow ring {} {}", flow, if ty == FLOW_RING_CREATE { "created" } else { "deleted" });
                 let mut c = [0u8; 24];
                 c[0] = if ty == FLOW_RING_CREATE { FLOW_RING_CREATE_CMPLT } else { FLOW_RING_DELETE_CMPLT };
                 c[1] = ifidx;
