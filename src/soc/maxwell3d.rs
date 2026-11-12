@@ -9,7 +9,9 @@
 //! Render targets are block linear (16x2-byte sectors in 64x8-byte GOBs,
 //! GOBs stacked `block_height` high) unless TILE_MODE bit 12 says pitch.
 
-use std::collections::{HashMap, HashSet};
+// Internal state: a fast hasher (SipHash showed in profiles).
+type HashMap<K, V> = super::FxMap<K, V>;
+type HashSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<super::FxHasher>>;
 
 pub const MAXWELL_3D: u32 = 0xb197;
 
@@ -491,7 +493,7 @@ impl Engines {
         if class != MAXWELL_3D && class != DMA_COPY && class != COMPUTE {
             // Methods of engines not emulated yet, once each.
             static SEEN: std::sync::Mutex<Option<HashSet<(u32, usize)>>> = std::sync::Mutex::new(None);
-            if SEEN.lock().unwrap().get_or_insert_with(HashSet::new).insert((class, m)) || std::env::var_os("SL_GPU_CLASS_LOG").is_some() {
+            if SEEN.lock().unwrap().get_or_insert_with(HashSet::default).insert((class, m)) || std::env::var_os("SL_GPU_CLASS_LOG").is_some() {
                 crate::info!("GPU: class {:#x} method {:#x} = {:#x} (not emulated)", class, m * 4, v);
             }
         }

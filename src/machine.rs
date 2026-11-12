@@ -311,11 +311,16 @@ impl Machine {
         }
         let adsp_turn = self.adsp_left == 0 && self.adsp_running && !self.adsp.halted && (threaded || self.adsp_slices % div == 0);
         if threaded && adsp_turn {
+            self.bus.dev.ape.lock().update_timers(&self.bus.clock);
+            self.adsp.irq_line = self.bus.dev.ape.lock().adsp_irq_line();
+        }
+        // A DSP waiting for an interrupt that is not there would only
+        // return at once: no job for the worker this time.
+        let adsp_turn = adsp_turn && !(threaded && self.adsp.waiting && !self.adsp.irq_line);
+        if threaded && adsp_turn {
             if self.adsp_worker.is_none() {
                 self.adsp_worker = Some(crate::adsp_worker::AdspWorker::new(&mut self.bus.mem, self.bus.dev.ape.clone()));
             }
-            self.bus.dev.ape.lock().update_timers(&self.bus.clock);
-            self.adsp.irq_line = self.bus.dev.ape.lock().adsp_irq_line();
             let budget = self.slice * quantum;
             let w = self.adsp_worker.as_mut().unwrap();
             w.view.clock = self.bus.clock.clone();

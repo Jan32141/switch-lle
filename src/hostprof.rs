@@ -117,15 +117,20 @@ pub fn finish() {
         })
         .collect();
     // Every mapping, named by its file ("generated code" when anonymous).
-    let all: Vec<(usize, usize, String)> = maps
+    let all: Vec<(usize, usize, String, usize)> = maps
         .lines()
         .filter_map(|l| {
             let mut f = l.split_whitespace();
             let (a, b) = f.next()?.split_once('-')?;
-            let name = f.nth(4).unwrap_or("generated code (anonymous)").to_string();
-            Some((usize::from_str_radix(a, 16).ok()?, usize::from_str_radix(b, 16).ok()?, name))
+            let _perms = f.next()?;
+            let off = usize::from_str_radix(f.next()?, 16).ok()?;
+            let name = f.nth(2).unwrap_or("generated code (anonymous)").to_string();
+            Some((usize::from_str_radix(a, 16).ok()?, usize::from_str_radix(b, 16).ok()?, name, off))
         })
         .collect();
+    // Samples in shared libraries, as (library, file offset) for
+    // llvm-symbolizer: hostprof_libs.txt.
+    let mut libs: std::collections::HashMap<(String, usize), usize> = std::collections::HashMap::new();
     let mut hist: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     let mut others: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut elsewhere = 0;
@@ -138,7 +143,15 @@ pub fn finish() {
                 let named = REGIONS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|r| (r.0..r.1).contains(&rip)).map(|r| r.2);
                 let name = match named {
                     Some(n) => format!("generated code: {}", n),
-                    None => all.iter().find(|m| (m.0..m.1).contains(&rip)).map_or("unmapped".to_string(), |m| m.2.clone()),
+                    None => match all.iter().find(|m| (m.0..m.1).contains(&rip)) {
+                        Some(m) => {
+                            if m.2.starts_with('/') {
+                                *libs.entry((m.2.clone(), rip - m.0 + m.3)).or_default() += 1;
+                            }
+                            m.2.clone()
+                        }
+                        None => "unmapped".to_string(),
+                    },
                 };
                 *others.entry(name).or_default() += 1;
             }
@@ -156,6 +169,10 @@ pub fn finish() {
         out += &format!("{:#x} {}\n", o, c);
     }
     let _ = std::fs::write("hostprof.txt", out);
+    let mut l: Vec<_> = libs.into_iter().collect();
+    l.sort_by(|a, b| b.1.cmp(&a.1));
+    let out: String = l.iter().map(|((name, off), c)| format!("{} {:#x} {}\n", name, off, c)).collect();
+    let _ = std::fs::write("hostprof_libs.txt", out);
     // Samples in translated A64 code, by guest block (the newest block at
     // an address wins: code memory is reused after a flush).
     let mut blocks = std::mem::take(&mut *BLOCKS.lock().unwrap_or_else(|e| e.into_inner()));

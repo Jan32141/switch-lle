@@ -15,7 +15,8 @@
 
 use super::stub::PollBreaker;
 use super::{Clock, Ctx, Mmio, RegFile};
-use std::collections::HashSet;
+// Internal state: a fast hasher (SipHash showed in profiles).
+type HashSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<super::FxHasher>>;
 use std::sync::{Arc, Mutex};
 
 /// NV_PMC_BOOT_0: architecture [28:20] (0x12b = GM20B), revision [7:0] (A1).
@@ -636,7 +637,7 @@ pub struct GpuBack {
     /// Syncpoint increments for host1x (moved to `Gpu::syncpt_incrs`).
     syncpt_incrs: Vec<u32>,
     /// Per channel: the last method arguments (method -> value).
-    chan_state: std::collections::HashMap<(u32, u32), u32>,
+    chan_state: super::FxMap<(u32, u32), u32>,
     /// Engine methods seen so far (logged once each).
     methods_seen: HashSet<(u32, u32, u32)>,
     /// Unmapped BAR1 pages warned about.
@@ -801,14 +802,14 @@ impl Gpu {
         Gpu {
             regs: RegFile::default(),
             polls: PollBreaker::default(),
-            seen: HashSet::new(),
-            fecs_methods: HashSet::new(),
+            seen: HashSet::default(),
+            fecs_methods: HashSet::default(),
             syncpt_incrs: Vec::new(),
             back: Arc::new(Mutex::new(GpuBack {
                 syncpt_incrs: Vec::new(),
                 chan_state: Default::default(),
-                methods_seen: HashSet::new(),
-                bar1_seen: HashSet::new(),
+                methods_seen: HashSet::default(),
+                bar1_seen: HashSet::default(),
                 engines: Default::default(),
                 renderer: Default::default(),
                 overlay_us: 0,

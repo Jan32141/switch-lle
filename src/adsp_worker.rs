@@ -291,11 +291,12 @@ fn worker(h: Arc<Handoff>) {
             }
             QUIT => return,
             _ => {
+                // Spin briefly (the next job usually follows soon), then
+                // sleep until posted: spinning and yielding for long took
+                // a host core from the CPU and GPU threads.
                 idle += 1;
                 if idle < 1 << 16 {
                     std::hint::spin_loop();
-                } else if idle < 1 << 18 {
-                    std::thread::yield_now();
                 } else {
                     h.parked.store(true, Ordering::SeqCst);
                     if h.state.load(Ordering::SeqCst) == IDLE {

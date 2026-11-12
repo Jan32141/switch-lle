@@ -13,7 +13,9 @@ use super::maxwell_ops::opcode;
 use super::shader::{self, Io, Program, Thread};
 use super::Ctx;
 use std::sync::Arc;
-use std::collections::{HashMap, HashSet};
+// Internal caches: a fast hasher (SipHash showed in profiles).
+type HashMap<K, V> = super::FxMap<K, V>;
+type HashSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<super::FxHasher>>;
 
 /// Word offsets of the 3D registers used here.
 const RT: usize = 0x200;
@@ -701,7 +703,7 @@ impl TexFormat {
             f if astc_footprint(f).is_some() => (astc_footprint(f).unwrap(), 16),
             _ => {
                 static WARNED: std::sync::Mutex<Option<HashSet<u32>>> = std::sync::Mutex::new(None);
-                if WARNED.lock().unwrap().get_or_insert_with(HashSet::new).insert(format) {
+                if WARNED.lock().unwrap().get_or_insert_with(HashSet::default).insert(format) {
                     crate::warn!("GPU: texture format {:#x} not supported", format);
                 }
                 return None;
@@ -1391,12 +1393,12 @@ impl Renderer {
             inst,
             regs,
             cbufs,
-            cb_cache: HashMap::new(),
+            cb_cache: HashMap::default(),
             cb_fast: vec![None; 8 * 32],
             cb_store: &mut cbufs_kept,
             gens: &mut gens,
             stage: 0,
-            tex_cache: HashMap::new(),
+            tex_cache: HashMap::default(),
             tex_store: &mut textures,
             vin: [0.0; ATTRS],
             vout: [0.0; ATTRS],
@@ -1407,7 +1409,7 @@ impl Renderer {
         };
 
         // Vertex shader per vertex.
-        let mut stream_cache: HashMap<(u64, u32), Vec<u8>> = HashMap::new();
+        let mut stream_cache: HashMap<(u64, u32), Vec<u8>> = HashMap::default();
         let mut outs: Vec<[f32; ATTRS]> = Vec::with_capacity(indices.len());
         for &idx in &indices {
             io.vin = [0.0; ATTRS];
