@@ -205,6 +205,16 @@ impl Bcm4356 {
         self.regs.set(a, self.regs.get(a) | raise);
     }
 
+    /// Let the firmware hand over what the network received.
+    pub fn poll_net(&mut self, ctx: &mut Ctx) {
+        let Some(fw) = self.fw.as_mut() else { return };
+        let mut tcm = Tcm { ram: &mut self.ram, base: RAM_BASE };
+        if fw.poll(&mut tcm, ctx) {
+            let a = PCIE2 + PCIE2_MAILBOXINT;
+            self.regs.set(a, self.regs.get(a) | MB_INT_D2H_DB);
+        }
+    }
+
     /// The chip's interrupt to the host.
     pub fn interrupt_line(&self) -> bool {
         self.regs.get(PCIE2 + PCIE2_MAILBOXINT) & self.regs.get(PCIE2 + PCIE2_MAILBOXMASK) != 0

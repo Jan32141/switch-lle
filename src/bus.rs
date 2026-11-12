@@ -322,7 +322,12 @@ impl Drop for Bus {
     }
 }
 
+/// How often (emulated µs) the Wi-Fi network is polled for received traffic.
+const NET_POLL_US: u64 = 1000;
+
 pub struct Bus {
+    /// When the Wi-Fi network is next polled (emulated µs).
+    next_net_poll_us: u64,
     /// The line of ADSP OS log output being collected.
     adsp_log: Vec<u8>,
     /// SL_ADSP_IPA_WATCH: an ADSP address whose physical page writes are logged.
@@ -395,6 +400,16 @@ impl Bus {
             if u.joycon.is_some() {
                 u.tick(now);
             }
+        }
+        // The Wi-Fi network: hand the console what the host network sent.
+        if now >= self.next_net_poll_us {
+            self.next_net_poll_us = now + NET_POLL_US;
+            let iommu = self.dev.mc.smmu_client_pd(mc::MC_SMMU_AFI_ASID);
+            let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu: crate::soc::REQ_DMA, iommu };
+            self.dev.pcie.poll_net(&mut ctx);
+            let (intx, msi) = self.dev.pcie.interrupt_lines();
+            self.dev.gic.set_spi(pcie::PCIE_IRQ, intx);
+            self.dev.gic.set_spi(pcie::PCIE_MSI_IRQ, msi);
         }
         for n in 0..NUM_CHANNELS {
             let c = self.dev.apbdma.ch[n];
@@ -488,6 +503,7 @@ impl Bus {
             mmio_latency: DEFAULT_MMIO_LATENCY,
             unmapped: BTreeMap::new(),
             adsp_log: Vec::new(),
+            next_net_poll_us: 0,
             adsp_smmu_cache: Box::new([(0, 0); ADSP_SMMU_CACHE]),
             adsp_smmu_gen: u64::MAX,
             _phys_watch: {

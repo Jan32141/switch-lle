@@ -77,10 +77,47 @@ const WLC_UP: u32 = 2;
 const WLC_SET_SSID: u32 = 26;
 const WLC_DISASSOC: u32 = 52;
 const WLC_GET_REVINFO: u32 = 98;
+const WLC_GET_RATE: u32 = 12;
+const WLC_GET_BSSID: u32 = 23;
+const WLC_GET_SSID: u32 = 25;
+const WLC_GET_CHANNEL: u32 = 29;
+const WLC_GET_RSSI: u32 = 127;
+const WLC_GET_PHY_NOISE: u32 = 135;
+const WLC_GET_BSS_INFO: u32 = 136;
+const WLC_GET_BANDLIST: u32 = 140;
+const WLC_GET_VALID_CHANNELS: u32 = 217;
 const WLC_GET_VAR: u32 = 262;
 const WLC_SET_VAR: u32 = 263;
 /// WLC_IOCTL_VERSION of 7.x firmware.
 const IOCTL_VERSION: u32 = 2;
+
+/// The channels the (US-region) radio may use: 2.4 GHz 1-11 and the
+/// non-DFS 5 GHz ones. The driver only joins a BSS on one of these.
+const CHANNELS_2G: [u32; 11] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+const CHANNELS_5G: [u32; 9] = [36, 40, 44, 48, 149, 153, 157, 161, 165];
+/// d11ac chanspec (ioctl version 2): band 2G = 0, 5G = 0xc000; 20 MHz = 0x1000.
+const CHANSPEC_BW_20: u32 = 0x1000;
+const CHANSPEC_BAND_5G: u32 = 0xc000;
+const WLC_BAND_5G: u32 = 1;
+const WLC_BAND_2G: u32 = 2;
+
+/// A wl_uint32_list_t: count, then the elements.
+fn u32_list(items: impl Iterator<Item = u32>) -> Vec<u8> {
+    let items: Vec<u32> = items.collect();
+    let mut out = (items.len() as u32).to_le_bytes().to_vec();
+    items.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
+    out
+}
+
+fn channel_list() -> Vec<u8> {
+    u32_list(CHANNELS_2G.iter().chain(&CHANNELS_5G).copied())
+}
+
+fn chanspec_list() -> Vec<u8> {
+    let g = CHANNELS_2G.iter().map(|&c| c | CHANSPEC_BW_20);
+    let a = CHANNELS_5G.iter().map(|&c| c | CHANSPEC_BW_20 | CHANSPEC_BAND_5G);
+    u32_list(g.chain(a))
+}
 
 /// `ver` of the firmware when its image has no recognisable trailer.
 const FW_VERSION: &str = "wl0: Aug 29 2021 19:24:39 version 7.35.252.108 (c216b7c) FWID 01-65333037\n";
@@ -133,7 +170,16 @@ pub struct Firmware {
     pending_events: VecDeque<(u32, u32, u16, Vec<u8>)>,
     /// The chip's MAC address (for event frames).
     mac: [u8; 6],
+    /// The router and NAT behind the fake access point.
+    net: super::wifi_net::Net,
+    /// Frames for the console waiting for a posted rx buffer.
+    rx_pending: VecDeque<Vec<u8>>,
+    /// Joined to the fake access point.
+    associated: bool,
 }
+
+/// Frames held for the console at most (older ones are dropped).
+const MAX_RX_PENDING: usize = 4096;
 
 /// The chip's RAM as the firmware sees it (addresses are backplane ones).
 pub struct Tcm<'a> {
@@ -187,6 +233,9 @@ impl Firmware {
             pending_events: VecDeque::new(),
             mac: [0x98, 0xb6, 0xe9, 0x00, 0x00, 0x01],
             version: FW_VERSION.to_string(),
+            net: super::wifi_net::Net::new(),
+            rx_pending: VecDeque::new(),
+            associated: false,
         }
     }
 
@@ -236,7 +285,7 @@ impl Firmware {
             }
             RXBUF_POST => {
                 self.rx_bufs.push_back((req_id, le64(m, 24), le16(m, 10) as usize));
-                false
+                self.flush_rx(tcm, ctx)
             }
             TX_POST => {
                 // A transmit frame: its 802.3 frame is in the data buffer.
@@ -254,9 +303,10 @@ impl Firmware {
                 s[8..10].copy_from_slice(&le16(m, 2).to_le_bytes()); // flags/metadata
                 self.post(tcm, ctx, TX_COMPLETE, &s);
                 // Answer the frame (ARP, DHCP, ...) and hand replies back.
-                if let Some(reply) = super::wifi_net::handle_frame(&frame) {
-                    self.deliver_rx(tcm, ctx, &reply);
+                for reply in self.net.handle_frame(&frame) {
+                    self.queue_rx(reply);
                 }
+                self.flush_rx(tcm, ctx);
                 true
             }
             IOCTLPTR_REQ => {
@@ -311,6 +361,28 @@ impl Firmware {
     /// u32, action u16, sync id u16, ...).
     fn queue_escan(&mut self, params: &[u8]) {
         let sync_id = params.get(6..8).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+        let bss = bss_info();
+        // brcmf_escan_result_le: buflen, version, sync id, bss count.
+        let mut result = Vec::new();
+        result.extend_from_slice(&((12 + bss.len()) as u32).to_le_bytes());
+        result.extend_from_slice(&109u32.to_le_bytes());
+        result.extend_from_slice(&sync_id.to_le_bytes());
+        result.extend_from_slice(&1u16.to_le_bytes());
+        result.extend_from_slice(&bss);
+        self.pending_events.push_back((WLC_E_ESCAN_RESULT, WLC_E_STATUS_PARTIAL, 0, result));
+        let mut done = Vec::new();
+        done.extend_from_slice(&12u32.to_le_bytes());
+        done.extend_from_slice(&109u32.to_le_bytes());
+        done.extend_from_slice(&sync_id.to_le_bytes());
+        done.extend_from_slice(&0u16.to_le_bytes());
+        self.pending_events.push_back((WLC_E_ESCAN_RESULT, WLC_E_STATUS_SUCCESS, 0, done));
+    }
+}
+
+/// The fake access point as a wl_bss_info (version 109) with its
+/// information elements.
+fn bss_info() -> Vec<u8> {
+    {
         // brcmf_bss_info_le (128 bytes) and its information elements, as a
         // complete 802.11n open AP broadcasts them (so the console's
         // connection manager accepts it for an 11n association).
@@ -353,21 +425,11 @@ impl Firmware {
         bss[120..124].copy_from_slice(&(ies.len() as u32).to_le_bytes());
         bss[124..126].copy_from_slice(&40i16.to_le_bytes()); // SNR
         bss.extend_from_slice(&ies);
-        // brcmf_escan_result_le: buflen, version, sync id, bss count.
-        let mut result = Vec::new();
-        result.extend_from_slice(&((12 + bss.len()) as u32).to_le_bytes());
-        result.extend_from_slice(&109u32.to_le_bytes());
-        result.extend_from_slice(&sync_id.to_le_bytes());
-        result.extend_from_slice(&1u16.to_le_bytes());
-        result.extend_from_slice(&bss);
-        self.pending_events.push_back((WLC_E_ESCAN_RESULT, WLC_E_STATUS_PARTIAL, 0, result));
-        let mut done = Vec::new();
-        done.extend_from_slice(&12u32.to_le_bytes());
-        done.extend_from_slice(&109u32.to_le_bytes());
-        done.extend_from_slice(&sync_id.to_le_bytes());
-        done.extend_from_slice(&0u16.to_le_bytes());
-        self.pending_events.push_back((WLC_E_ESCAN_RESULT, WLC_E_STATUS_SUCCESS, 0, done));
+        bss
     }
+}
+
+impl Firmware {
 
     /// Hand queued events to the host, one per posted event buffer.
     fn deliver_events(&mut self, tcm: &mut Tcm, ctx: &mut Ctx) {
@@ -415,13 +477,37 @@ impl Firmware {
         }
     }
 
+    /// Hand the console what the network sent since the last call.
+    /// Returns whether anything was posted.
+    pub fn poll(&mut self, tcm: &mut Tcm, ctx: &mut Ctx) -> bool {
+        for f in self.net.poll() {
+            self.queue_rx(f);
+        }
+        self.flush_rx(tcm, ctx)
+    }
+
+    fn queue_rx(&mut self, frame: Vec<u8>) {
+        if self.rx_pending.len() >= MAX_RX_PENDING {
+            self.rx_pending.pop_front();
+        }
+        self.rx_pending.push_back(frame);
+    }
+
+    /// Deliver queued frames while the console has rx buffers posted.
+    fn flush_rx(&mut self, tcm: &mut Tcm, ctx: &mut Ctx) -> bool {
+        let mut posted = false;
+        while !self.rx_pending.is_empty() && !self.rx_bufs.is_empty() {
+            let f = self.rx_pending.pop_front().unwrap();
+            self.deliver_rx(tcm, ctx, &f);
+            posted = true;
+        }
+        posted
+    }
+
     /// Deliver a received Ethernet frame into a posted rx buffer and
     /// complete it on the rx ring.
     fn deliver_rx(&mut self, tcm: &mut Tcm, ctx: &mut Ctx, frame: &[u8]) {
-        let Some((buf_id, addr, len)) = self.rx_bufs.pop_front() else {
-            crate::warn!("BCM4356: no rx buffer for a {}-byte frame", frame.len());
-            return;
-        };
+        let Some((buf_id, addr, len)) = self.rx_bufs.pop_front() else { return };
         let n = frame.len().min(len);
         ctx.dma_write(addr, &frame[..n]);
         let mut c = [0u8; 32];
@@ -455,6 +541,7 @@ impl Firmware {
     /// on a successful association, ending with the link coming up.
     fn associate(&mut self) {
         crate::info!("BCM4356: associating with {}", String::from_utf8_lossy(FAKE_SSID));
+        self.associated = true;
         let e = WLC_E_STATUS_SUCCESS;
         self.pending_events.push_back((WLC_E_JOIN, e, 0, Vec::new()));
         self.pending_events.push_back((WLC_E_AUTH, e, 0, Vec::new()));
@@ -462,6 +549,40 @@ impl Firmware {
         self.pending_events.push_back((WLC_E_ASSOC, e, 0, Vec::new()));
         // The link-up event carries the LINK flag the driver waits for.
         self.pending_events.push_back((WLC_E_LINK, e, WLC_EVENT_MSG_LINK, Vec::new()));
+    }
+
+    /// While joined: what the driver reads back about the link.
+    fn link_state(&self, cmd: u32, name: &str) -> Option<Vec<u8>> {
+        if !self.associated {
+            return None;
+        }
+        let chanspec = CHANSPEC_BW_20 | FAKE_CHANNEL as u32;
+        Some(match (cmd, name) {
+            (WLC_GET_VAR, "chanspec") => chanspec.to_le_bytes().to_vec(),
+            (WLC_GET_BSSID, _) => FAKE_BSSID.to_vec(),
+            (WLC_GET_SSID, _) => {
+                // wlc_ssid_t: length, then 32 bytes.
+                let mut v = (FAKE_SSID.len() as u32).to_le_bytes().to_vec();
+                v.extend_from_slice(FAKE_SSID);
+                v.resize(36, 0);
+                v
+            }
+            (WLC_GET_CHANNEL, _) => {
+                // channel_info_t: hw, target, scan channel.
+                let c = FAKE_CHANNEL as u32;
+                [c, c, 0].iter().flat_map(|v| v.to_le_bytes()).collect()
+            }
+            (WLC_GET_RSSI, _) => (-45i32).to_le_bytes().to_vec(),
+            (WLC_GET_PHY_NOISE, _) => (-92i32).to_le_bytes().to_vec(),
+            (WLC_GET_RATE, _) => 130u32.to_le_bytes().to_vec(), // 65 Mbps in 500 kbps units
+            (WLC_GET_BSS_INFO, _) => {
+                let bss = bss_info();
+                let mut v = ((4 + bss.len()) as u32).to_le_bytes().to_vec();
+                v.extend_from_slice(&bss);
+                v
+            }
+            _ => return None,
+        })
     }
 
     fn ioctl(&mut self, cmd: u32, input: &[u8]) -> (i16, Vec<u8>) {
@@ -481,6 +602,21 @@ impl Firmware {
             crate::info!("BCM4356:   in {:02x?}", &data[..data.len().min(48)]);
         }
         let mut out = vec![0u8; input.len().max(4)];
+        // Radio capabilities: without them the driver sees no usable channel
+        // and never joins the network it scanned.
+        let caps = match (cmd, name.as_str()) {
+            (WLC_GET_VALID_CHANNELS, _) => Some(channel_list()),
+            (WLC_GET_BANDLIST, _) => Some(u32_list([WLC_BAND_5G, WLC_BAND_2G].into_iter())),
+            (WLC_GET_VAR, "chanspecs") => Some(chanspec_list()),
+            (WLC_GET_VAR, "nmode") => Some(1u32.to_le_bytes().to_vec()),
+            _ => None,
+        };
+        let caps = caps.or_else(|| self.link_state(cmd, &name));
+        if let Some(v) = caps {
+            let n = v.len().min(out.len());
+            out[..n].copy_from_slice(&v[..n]);
+            return (0, out);
+        }
         match (cmd, name.as_str()) {
             (WLC_SET_VAR, _) => {
                 if name == "escan" {
@@ -505,6 +641,7 @@ impl Firmware {
             }
             (WLC_SET_SSID, _) => self.associate(),
             (WLC_DISASSOC, _) => {
+                self.associated = false;
                 // Link down: the interface is no longer connected.
                 self.pending_events.push_back((WLC_E_LINK, WLC_E_STATUS_SUCCESS, 0, Vec::new()));
             }
@@ -582,6 +719,41 @@ mod tests {
         assert_ne!(*flags & WLC_EVENT_MSG_LINK, 0);
         // WLC_E_SET_SSID (success) is among them.
         assert!(events.iter().any(|(t, s, ..)| *t == WLC_E_SET_SSID && *s == WLC_E_STATUS_SUCCESS));
+    }
+
+    #[test]
+    fn the_radio_reports_usable_channels() {
+        let mut fw = Firmware::new(Layout { ringmem: 0, h2d_w: 0, h2d_r: 0, d2h_w: 0, d2h_r: 0 });
+        let (st, out) = fw.ioctl(WLC_GET_VALID_CHANNELS, &[0; 288]);
+        assert_eq!(st, 0);
+        let n = u32::from_le_bytes(out[..4].try_into().unwrap()) as usize;
+        let chans: Vec<u32> = (0..n).map(|i| u32::from_le_bytes(out[4 + 4 * i..8 + 4 * i].try_into().unwrap())).collect();
+        assert!(chans.contains(&(FAKE_CHANNEL as u32)));
+        let mut q = b"chanspecs\0".to_vec();
+        q.resize(1024, 0);
+        let (_, out) = fw.ioctl(WLC_GET_VAR, &q);
+        let n = u32::from_le_bytes(out[..4].try_into().unwrap()) as usize;
+        assert!(n > 0);
+        assert_eq!(u32::from_le_bytes(out[4 + 4 * 5..8 + 4 * 5].try_into().unwrap()), 0x1006); // channel 6, 2G 20 MHz
+        let (_, out) = fw.ioctl(WLC_GET_BANDLIST, &[0; 32]);
+        assert_eq!(u32::from_le_bytes(out[..4].try_into().unwrap()), 2);
+    }
+
+    #[test]
+    fn a_joined_link_reports_its_channel_and_bssid() {
+        let mut fw = Firmware::new(Layout { ringmem: 0, h2d_w: 0, h2d_r: 0, d2h_w: 0, d2h_r: 0 });
+        fw.ioctl(WLC_SET_SSID, b"switch-lle");
+        let mut q = b"chanspec\0".to_vec();
+        q.resize(64, 0);
+        let (_, out) = fw.ioctl(WLC_GET_VAR, &q);
+        assert_eq!(u32::from_le_bytes(out[..4].try_into().unwrap()), 0x1006);
+        let (_, out) = fw.ioctl(WLC_GET_BSSID, &[0; 6]);
+        assert_eq!(&out[..6], &FAKE_BSSID);
+        let (_, out) = fw.ioctl(WLC_GET_BSS_INFO, &[0; 2048]);
+        assert_eq!(&out[4 + 8..4 + 14], &FAKE_BSSID);
+        fw.ioctl(WLC_DISASSOC, &[0; 4]);
+        let (_, out) = fw.ioctl(WLC_GET_BSSID, &[0; 6]);
+        assert_eq!(&out[..6], &[0; 6]);
     }
 
     #[test]

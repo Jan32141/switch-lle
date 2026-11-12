@@ -150,6 +150,12 @@ impl Pcie {
         self.wifi.read(MSI_CTRL) & MSI_ENABLE != 0
     }
 
+    /// Deliver network traffic the Wi-Fi chip received.
+    pub fn poll_net(&mut self, ctx: &mut Ctx) {
+        self.chip.poll_net(ctx);
+        self.update_chip_irq();
+    }
+
     /// Turn the chip's interrupt into an MSI (AFI vector bit) on its rising
     /// edge, or a legacy interrupt while MSI is off.
     fn update_chip_irq(&mut self) {
