@@ -49,6 +49,25 @@ const RETRANSMIT: Duration = Duration::from_millis(800);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const UDP_IDLE: Duration = Duration::from_secs(120);
 
+/// SL_NET_LOCAL_HOST=<name>: for testing without outside DNS, answer that
+/// name with `LOCAL_ALIAS` and send connections to it to this machine
+/// (127.0.0.1) instead.
+const LOCAL_ALIAS: [u8; 4] = [198, 18, 0, 1];
+
+fn local_host() -> Option<&'static str> {
+    static H: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    H.get_or_init(|| std::env::var("SL_NET_LOCAL_HOST").ok()).as_deref()
+}
+
+/// Where a console destination really goes on the host.
+fn host_ip(dst: [u8; 4]) -> Ipv4Addr {
+    if dst == LOCAL_ALIAS && local_host().is_some() {
+        Ipv4Addr::LOCALHOST
+    } else {
+        Ipv4Addr::from(dst)
+    }
+}
+
 fn log_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SL_WIFI_LOG").is_some())
@@ -223,7 +242,9 @@ impl Net {
             crate::info!("wifi-net: DNS {} (type {})", name, qtype);
         }
         std::thread::spawn(move || {
-            let addrs: Vec<[u8; 4]> = if qtype == 1 {
+            let addrs: Vec<[u8; 4]> = if qtype == 1 && local_host() == Some(name.as_str()) {
+                vec![LOCAL_ALIAS]
+            } else if qtype == 1 {
                 (name.as_str(), 0)
                     .to_socket_addrs()
                     .map(|it| {
@@ -255,7 +276,7 @@ impl Net {
             }
         };
         flow.used = Instant::now();
-        let _ = flow.sock.send_to(data, SocketAddrV4::new(Ipv4Addr::from(dst), dport));
+        let _ = flow.sock.send_to(data, SocketAddrV4::new(host_ip(dst), dport));
     }
 
     fn poll_udp(&mut self) {
@@ -311,7 +332,7 @@ impl Net {
                 crate::info!("wifi-net: TCP connect {}:{}", Ipv4Addr::from(dst), dport);
             }
             let (tx, rx) = channel();
-            let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(dst), dport));
+            let addr = SocketAddr::V4(SocketAddrV4::new(host_ip(dst), dport));
             std::thread::spawn(move || {
                 let _ = tx.send(TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT));
             });
