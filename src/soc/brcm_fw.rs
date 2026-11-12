@@ -36,10 +36,17 @@ const RXBUF_POST: u8 = 0x11;
 const WL_EVENT: u8 = 0xe;
 
 // Events and their status values.
+const WLC_E_SET_SSID: u32 = 0;
+const WLC_E_JOIN: u32 = 1;
+const WLC_E_AUTH: u32 = 3;
+const WLC_E_ASSOC: u32 = 7;
+const WLC_E_LINK: u32 = 16;
 const WLC_E_IF: u32 = 54;
 const WLC_E_ESCAN_RESULT: u32 = 69;
 const WLC_E_STATUS_SUCCESS: u32 = 0;
 const WLC_E_STATUS_PARTIAL: u32 = 8;
+/// wl_event_msg flags: the link is up (vs. down) for WLC_E_LINK.
+const WLC_EVENT_MSG_LINK: u16 = 0x01;
 
 /// The network a scan finds.
 /// Set when the ioctl named by SL_TRACE_AFTER_IOCTL arrives (debugging).
@@ -58,6 +65,8 @@ const RING_MEM_SIZE: u32 = 16;
 // wl ioctls.
 const WLC_GET_VERSION: u32 = 1;
 const WLC_UP: u32 = 2;
+const WLC_SET_SSID: u32 = 26;
+const WLC_DISASSOC: u32 = 52;
 const WLC_GET_REVINFO: u32 = 98;
 const WLC_GET_VAR: u32 = 262;
 const WLC_SET_VAR: u32 = 263;
@@ -111,7 +120,8 @@ pub struct Firmware {
     /// Answer to the `ver` iovar.
     pub version: String,
     /// Events to deliver once event buffers allow: (type, status, data).
-    pending_events: VecDeque<(u32, u32, Vec<u8>)>,
+    /// Queued events: (type, status, flags, payload).
+    pending_events: VecDeque<(u32, u32, u16, Vec<u8>)>,
     /// The chip's MAC address (for event frames).
     mac: [u8; 6],
 }
@@ -300,20 +310,20 @@ impl Firmware {
         result.extend_from_slice(&sync_id.to_le_bytes());
         result.extend_from_slice(&1u16.to_le_bytes());
         result.extend_from_slice(&bss);
-        self.pending_events.push_back((WLC_E_ESCAN_RESULT, WLC_E_STATUS_PARTIAL, result));
+        self.pending_events.push_back((WLC_E_ESCAN_RESULT, WLC_E_STATUS_PARTIAL, 0, result));
         let mut done = Vec::new();
         done.extend_from_slice(&12u32.to_le_bytes());
         done.extend_from_slice(&109u32.to_le_bytes());
         done.extend_from_slice(&sync_id.to_le_bytes());
         done.extend_from_slice(&0u16.to_le_bytes());
-        self.pending_events.push_back((WLC_E_ESCAN_RESULT, WLC_E_STATUS_SUCCESS, done));
+        self.pending_events.push_back((WLC_E_ESCAN_RESULT, WLC_E_STATUS_SUCCESS, 0, done));
     }
 
     /// Hand queued events to the host, one per posted event buffer.
     fn deliver_events(&mut self, tcm: &mut Tcm, ctx: &mut Ctx) {
         while !self.pending_events.is_empty() {
             let Some((buf_id, addr, len)) = self.event_bufs.pop_front() else { return };
-            let (ty, status, data) = self.pending_events.pop_front().unwrap();
+            let (ty, status, flags, data) = self.pending_events.pop_front().unwrap();
             // Ethernet header (to us, from us, Broadcom's ethertype),
             // bcmeth header, then wl_event_msg (big endian) and the data.
             let mut f = Vec::new();
@@ -327,13 +337,14 @@ impl Firmware {
             f.extend_from_slice(&[0x00, 0x10, 0x18]); // Broadcom OUI
             f.extend_from_slice(&1u16.to_be_bytes()); // user subtype: event
             f.extend_from_slice(&2u16.to_be_bytes()); // event message version
-            f.extend_from_slice(&0u16.to_be_bytes()); // flags
+            f.extend_from_slice(&flags.to_be_bytes()); // flags
             f.extend_from_slice(&ty.to_be_bytes());
             f.extend_from_slice(&status.to_be_bytes());
             f.extend_from_slice(&0u32.to_be_bytes()); // reason
             f.extend_from_slice(&0u32.to_be_bytes()); // auth type
             f.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            f.extend_from_slice(if ty == WLC_E_ESCAN_RESULT { &FAKE_BSSID } else { &self.mac });
+            let from_ap = matches!(ty, WLC_E_ESCAN_RESULT | WLC_E_SET_SSID | WLC_E_JOIN | WLC_E_AUTH | WLC_E_ASSOC | WLC_E_LINK);
+            f.extend_from_slice(if from_ap { &FAKE_BSSID } else { &self.mac });
             let mut ifname = [0u8; 16];
             ifname[..4].copy_from_slice(b"wlan");
             f.extend_from_slice(&ifname);
@@ -370,6 +381,19 @@ impl Firmware {
     }
 
     /// Answer a wl ioctl: (status, output data).
+    /// Join the one fake open network: the events a Broadcom driver sees
+    /// on a successful association, ending with the link coming up.
+    fn associate(&mut self) {
+        crate::info!("BCM4356: associating with {}", String::from_utf8_lossy(FAKE_SSID));
+        let e = WLC_E_STATUS_SUCCESS;
+        self.pending_events.push_back((WLC_E_JOIN, e, 0, Vec::new()));
+        self.pending_events.push_back((WLC_E_AUTH, e, 0, Vec::new()));
+        self.pending_events.push_back((WLC_E_SET_SSID, e, 0, FAKE_SSID.to_vec()));
+        self.pending_events.push_back((WLC_E_ASSOC, e, 0, Vec::new()));
+        // The link-up event carries the LINK flag the driver waits for.
+        self.pending_events.push_back((WLC_E_LINK, e, WLC_EVENT_MSG_LINK, Vec::new()));
+    }
+
     fn ioctl(&mut self, cmd: u32, input: &[u8]) -> (i16, Vec<u8>) {
         if std::env::var("SL_TRACE_AFTER_IOCTL").is_ok_and(|v| v.parse() == Ok(cmd)) {
             TRACE_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -388,6 +412,9 @@ impl Firmware {
                     let params = input.get(end + 1..).unwrap_or(&[]).to_vec();
                     self.queue_escan(&params);
                 }
+                if name == "join" {
+                    self.associate();
+                }
                 if name == "event_msgs" {
                     let mask = input.get(end + 1..).unwrap_or(&[]);
                     let on: Vec<usize> = (0..mask.len() * 8).filter(|&e| mask[e / 8] >> (e % 8) & 1 != 0).collect();
@@ -401,13 +428,18 @@ impl Firmware {
                 let n = v.len().min(out.len());
                 out[..n].copy_from_slice(&v[..n]);
             }
+            (WLC_SET_SSID, _) => self.associate(),
+            (WLC_DISASSOC, _) => {
+                // Link down: the interface is no longer connected.
+                self.pending_events.push_back((WLC_E_LINK, WLC_E_STATUS_SUCCESS, 0, Vec::new()));
+            }
             (WLC_UP, _) => {
                 // The firmware announces the primary interface; wlan's
                 // driver turns that into CTRL-EVENT-INTERFACE-UP and only
                 // then finishes bringing the interface up. Data:
                 // wl_event_data_if (ifidx, opcode 1 = add, reserved,
                 // bssidx, role).
-                self.pending_events.push_back((WLC_E_IF, WLC_E_STATUS_SUCCESS, vec![0, 1, 0, 0, 0]));
+                self.pending_events.push_back((WLC_E_IF, WLC_E_STATUS_SUCCESS, 0, vec![0, 1, 0, 0, 0]));
             }
             // Odd ioctls above WLC_GET_VERSION set what the one below gets.
             (c, _) if c > WLC_GET_VERSION && c % 2 == 0 && c < WLC_GET_VAR && !input.is_empty() => {
@@ -453,7 +485,7 @@ mod tests {
         fw.ioctl(WLC_SET_VAR, &input);
         let events: Vec<_> = fw.pending_events.iter().cloned().collect();
         assert_eq!(events.len(), 2);
-        let (ty, status, data) = &events[0];
+        let (ty, status, _flags, data) = &events[0];
         assert_eq!((*ty, *status), (WLC_E_ESCAN_RESULT, WLC_E_STATUS_PARTIAL));
         assert_eq!(u16::from_le_bytes([data[8], data[9]]), 0x1234); // sync id
         assert_eq!(u16::from_le_bytes([data[10], data[11]]), 1); // one BSS
@@ -462,6 +494,19 @@ mod tests {
         assert_eq!(&bss[19..19 + FAKE_SSID.len()], FAKE_SSID);
         assert_eq!(u32::from_le_bytes(bss[4..8].try_into().unwrap()) as usize, bss.len());
         assert_eq!((events[1].0, events[1].1), (WLC_E_ESCAN_RESULT, WLC_E_STATUS_SUCCESS));
+    }
+
+    #[test]
+    fn set_ssid_brings_the_link_up() {
+        let mut fw = Firmware::new(Layout { ringmem: 0, h2d_w: 0, h2d_r: 0, d2h_w: 0, d2h_r: 0 });
+        fw.ioctl(WLC_SET_SSID, b"switch-lle");
+        let events: Vec<_> = fw.pending_events.iter().cloned().collect();
+        // The last event is WLC_E_LINK with the link-up flag set.
+        let (ty, status, flags, _) = events.last().unwrap();
+        assert_eq!((*ty, *status), (WLC_E_LINK, WLC_E_STATUS_SUCCESS));
+        assert_ne!(*flags & WLC_EVENT_MSG_LINK, 0);
+        // WLC_E_SET_SSID (success) is among them.
+        assert!(events.iter().any(|(t, s, ..)| *t == WLC_E_SET_SSID && *s == WLC_E_STATUS_SUCCESS));
     }
 
     #[test]
