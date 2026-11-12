@@ -570,11 +570,12 @@ impl Firmware {
         self.join_at = None;
         self.associated = true;
         let e = WLC_E_STATUS_SUCCESS;
+        // The order the console's driver acts on (it ignored the link
+        // coming up with JOIN missing or SET_SSID after ASSOC).
+        self.pending_events.push_back((WLC_E_JOIN, e, 0, Vec::new()));
         self.pending_events.push_back((WLC_E_AUTH, e, 0, Vec::new()));
-        self.pending_events.push_back((WLC_E_ASSOC, e, 0, Vec::new()));
-        // The console's driver only takes the link up once SET_SSID said
-        // the join succeeded.
         self.pending_events.push_back((WLC_E_SET_SSID, e, 0, FAKE_SSID.to_vec()));
+        self.pending_events.push_back((WLC_E_ASSOC, e, 0, Vec::new()));
         // The link-up event carries the LINK flag the driver waits for.
         self.pending_events.push_back((WLC_E_LINK, e, WLC_EVENT_MSG_LINK, Vec::new()));
     }
