@@ -286,6 +286,13 @@ fn copy_box_from_target(rt: &RenderTarget, b: (u32, u32, u32, u32), mem: &[u8], 
 
 /// SCISSOR_ENABLE of viewport 0 (word index); the x and y ranges follow.
 const SCISSOR: usize = 0x380;
+/// Face culling: enable, front face (0x900 clockwise, 0x901 counter-
+/// clockwise), which faces (0x404 front, 0x405 back, 0x408 both).
+const CULL_ENABLE: usize = 0x646;
+const FRONT_FACE: usize = 0x647;
+const CULL_FACE: usize = 0x648;
+/// Colour write mask of render target 0: R [0], G [4], B [8], A [12].
+const COLOR_MASK: usize = 0x680;
 
 /// Write-back time by part (ns): reading from the graphics card (wait,
 /// map, copy out), arranging into the target's layout, writing guest
@@ -1726,6 +1733,16 @@ impl Renderer {
         for &(o, n) in &spans {
             gpu_read(io.ctx, inst, rt.va + o as u64, &mut surf[o..o + n]);
         }
+        // SL_RASTER_LOG: the culling and colour-mask registers of draws
+        // (distinct combinations), to check how software sets them.
+        if std::env::var_os("SL_RASTER_LOG").is_some() {
+            static SEEN: std::sync::Mutex<Option<std::collections::HashSet<Vec<u32>>>> = std::sync::Mutex::new(None);
+            let key: Vec<u32> = [0x646, 0x647, 0x648, 0x680, 0x681, 0x4fd, 0x4f0, 0x4b5, 0x54e].iter().map(|&r| regs[r]).collect();
+            let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if g.get_or_insert_with(Default::default).insert(key.clone()) {
+                crate::info!("raster: cull 0x646..0x648 {:x?}, mask 0x680 {:#x} 0x681 {:#x}, 0x4fd {:#x} 0x4f0 {:#x}, 0x4b5 {:#x}, zeta {:#x}", &key[0..3], key[3], key[4], key[5], key[6], key[7], key[8]);
+            }
+        }
         // The depth/stencil buffer, when the draw tests or writes it: the
         // same box of it is read, tested and written back.
         let zstate = zeta::target(regs).and_then(|z| {
@@ -1784,7 +1801,10 @@ impl Renderer {
             // addresses already folded into the vertex results, textures
             // and constants below) changes from draw to draw without
             // changing the pixels.
-            let state: Vec<u32> = [rt.width, rt.height, rt.format, rt.tile_mode, blend_on as u32, topology, regs[SCISSOR] & 1, regs[SCISSOR + 1], regs[SCISSOR + 2]]
+            let state: Vec<u32> = [
+                rt.width, rt.height, rt.format, rt.tile_mode, blend_on as u32, topology, regs[SCISSOR] & 1, regs[SCISSOR + 1], regs[SCISSOR + 2],
+                regs[CULL_ENABLE], regs[FRONT_FACE], regs[CULL_FACE], regs[COLOR_MASK],
+            ]
                 .into_iter()
                 .chain(b)
                 .chain(vp.iter().map(|v| v.to_bits()))
@@ -1884,11 +1904,15 @@ impl Renderer {
         let on_host_gpu = debug_px.is_none()
             && !debug_draw
             && zstate.is_none()
+            // (The host GPU path does not cull or mask colours yet.)
+            && regs[CULL_ENABLE] == 0
+            && regs[COLOR_MASK] & 0x1111 == 0x1111
             && self.host_gpu_draw(&ps, &rt, &tris, &screen, &outs, &env, blend_on.then_some(b), (xlo, xhi, ylo, yhi), &mut surf);
         if on_host_gpu {
             self.pixels += ((xhi - xlo).max(0) * (yhi - ylo).max(0)) as u64;
         }
         let mut zdirty = false;
+        let mask = regs[COLOR_MASK] & 0x1111;
         for tri in tris.iter().filter(|_| !on_host_gpu) {
             let (Some(&i0), Some(&i1), Some(&i2)) = (tri.first(), tri.get(1), tri.get(2)) else { continue };
             if i2 >= screen.len() {
@@ -1900,6 +1924,19 @@ impl Renderer {
             if area.abs() < 1e-6 || !area.is_finite() {
                 continue;
             }
+            // Facing from the winding in window coordinates (after the
+            // viewport), positive area being counter-clockwise.
+            let front = (area > 0.0) == (regs[FRONT_FACE] != 0x900);
+            if regs[CULL_ENABLE] != 0 {
+                let cull = match regs[CULL_FACE] {
+                    0x404 => front,
+                    0x408 => true,
+                    _ => !front,
+                };
+                if cull {
+                    continue;
+                }
+            }
             // One winding for all triangles, so the fill rule below sees a
             // shared edge in opposite directions from its two triangles.
             if area < 0.0 {
@@ -1909,18 +1946,7 @@ impl Renderer {
             }
             let tri_out = [&outs[vi[0]], &outs[vi[1]], &outs[vi[2]]];
             let tz = [zs[vi[0]], zs[vi[1]], zs[vi[2]]];
-            // Facing, from the winding in normalised device coordinates (y
-            // up), for two-sided stencil.
-            let back = zstate.is_some_and(|(_, st)| {
-                let ndc = |i: usize| {
-                    let o = &outs[i];
-                    let w = if o[0x7c / 4] == 0.0 { 1.0 } else { o[0x7c / 4] };
-                    (o[0x70 / 4] / w, o[0x74 / 4] / w)
-                };
-                let (a, b, c) = (ndc(i0), ndc(i1), ndc(i2));
-                let ccw = (b.0 - a.0) * (c.1 - a.1) - (c.0 - a.0) * (b.1 - a.1) > 0.0;
-                ccw != st.front_ccw
-            });
+            let back = !front;
             let zref = &zsurf;
             let minx = p.iter().map(|q| q[0]).fold(f32::MAX, f32::min).floor().max(0.0) as i32;
             let maxx = p.iter().map(|q| q[0]).fold(f32::MIN, f32::max).ceil().min(rw as f32) as i32;
@@ -2005,6 +2031,11 @@ impl Renderer {
                         } else {
                             src
                         };
+                        if mask == 0 {
+                            continue;
+                        }
+                        // Masked-off components keep what is there.
+                        let v: [f32; 4] = std::array::from_fn(|c| if mask >> (4 * c) & 1 != 0 { v[c] } else { dst[c] });
                         let mut bytes = [0u8; 4];
                         write_pixel(rt.format, &mut bytes, v);
                         out.push((o, bytes));

@@ -15,7 +15,6 @@
 //!                 and func, 0x4e5 ref, 0x4e6 func mask, 0x4e7 write mask
 //!   0x565         two-sided stencil; back: 0x566..0x569 ops and func,
 //!                 0x3d5 ref, 0x3d6 func mask, 0x3d7 write mask
-//!   0x647         front face (0x900 clockwise, 0x901 counter-clockwise)
 
 use super::maxwell3d::RenderTarget;
 
@@ -32,7 +31,6 @@ const STENCIL_FRONT: usize = 0x4e1;
 const STENCIL_TWO_SIDE: usize = 0x565;
 const STENCIL_BACK_OPS: usize = 0x566;
 const STENCIL_BACK_REF: usize = 0x3d5;
-const FRONT_FACE: usize = 0x647;
 
 pub const Z32_FLOAT: u32 = 0x0a;
 pub const Z16_UNORM: u32 = 0x13;
@@ -193,9 +191,6 @@ pub struct State {
     pub depth_func: u32,
     /// Front and back faces' stencil (None: stencil off).
     pub stencil: Option<[StencilFace; 2]>,
-    /// Counter-clockwise triangles (in normalised device coordinates,
-    /// y up) are front facing.
-    pub front_ccw: bool,
 }
 
 impl State {
@@ -216,7 +211,6 @@ impl State {
             depth_write: regs[DEPTH_WRITE] != 0 && has_depth(format),
             depth_func: func(regs[DEPTH_FUNC]),
             stencil: (regs[STENCIL_ENABLE] != 0 && has_stencil(format)).then_some([front, back]),
-            front_ccw: regs[FRONT_FACE] != 0x900,
         }
     }
 
