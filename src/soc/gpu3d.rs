@@ -11,7 +11,7 @@ use super::gpu::{gpu_read, gpu_write};
 use super::maxwell3d::{block_linear_offset, RenderTarget};
 use super::maxwell_ops::opcode;
 use super::shader::{self, Io, Program, Thread};
-use super::Ctx;
+use super::{zeta, Ctx};
 use std::sync::Arc;
 // Internal caches: a fast hasher (SipHash showed in profiles).
 type HashMap<K, V> = super::FxMap<K, V>;
@@ -99,6 +99,8 @@ pub struct Renderer {
     shaded_draws: u64,
     /// Host copies of render targets by address (see `draw_inner`).
     surfaces: HashMap<u64, Vec<u8>>,
+    /// The same for depth/stencil buffers.
+    zsurfaces: HashMap<u64, Vec<u8>>,
     /// Decoded shader programs by address, with a hash of their code, the
     /// instance block they were read through and their physical pages
     /// (watched like texture pages: unwritten means unchanged).
@@ -1372,7 +1374,7 @@ impl Renderer {
                 }
             }
         };
-        let tris: Vec<[usize; 3]> = match topology {
+        let mut tris: Vec<[usize; 3]> = match topology {
             4 => (0..indices.len() / 3).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect(),
             5 => (0..indices.len().saturating_sub(2)).map(|t| if t % 2 == 0 { [t, t + 1, t + 2] } else { [t + 1, t, t + 2] }).collect(),
             6 => (1..indices.len().saturating_sub(1)).map(|t| [0, t, t + 1]).collect(),
@@ -1452,6 +1454,9 @@ impl Renderer {
 
         let t_verts = std::time::Instant::now();
         self.setup_ns[1] += t_verts.duration_since(t_progs).as_nanos() as u64;
+        // Triangles reaching behind the eye are cut at the near side.
+        clip_near(&mut tris, &mut outs);
+
         // Viewport 0.
         let vp: [f32; 6] = std::array::from_fn(|i| f(regs[VIEWPORT + i]));
         let screen: Vec<[f32; 3]> = outs
@@ -1459,6 +1464,14 @@ impl Renderer {
             .map(|o| {
                 let w = if o[0x7c / 4] == 0.0 { 1.0 } else { o[0x7c / 4] };
                 [o[0x70 / 4] / w * vp[0] + vp[3], o[0x74 / 4] / w * vp[1] + vp[4], 1.0 / w]
+            })
+            .collect();
+        // Window depth per vertex (linear in screen space).
+        let zs: Vec<f32> = outs
+            .iter()
+            .map(|o| {
+                let w = if o[0x7c / 4] == 0.0 { 1.0 } else { o[0x7c / 4] };
+                o[0x78 / 4] / w * vp[2] + vp[5]
             })
             .collect();
 
@@ -1713,6 +1726,29 @@ impl Renderer {
         for &(o, n) in &spans {
             gpu_read(io.ctx, inst, rt.va + o as u64, &mut surf[o..o + n]);
         }
+        // The depth/stencil buffer, when the draw tests or writes it: the
+        // same box of it is read, tested and written back.
+        let zstate = zeta::target(regs).and_then(|z| {
+            let st = zeta::State::from_regs(regs, z.format);
+            st.active().then_some((z, st))
+        });
+        if let Some((zt, st)) = &zstate {
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                crate::info!("GPU: depth/stencil buffer {:#x} {}x{} format {:#x}: {:?}", zt.va, zt.width, zt.height, zt.format, st);
+            }
+        }
+        let mut zsurf = Vec::new();
+        let mut zspans = Vec::new();
+        if let Some((zt, _)) = &zstate {
+            zsurf = self.zsurfaces.remove(&zt.va).unwrap_or_default();
+            zsurf.resize(zt.size() as usize, 0);
+            let zb = (xlo, xhi.min(zt.pixels_wide() as i32), ylo, yhi.min(zt.height as i32));
+            zspans = rt_spans(zt, zb, zsurf.len());
+            for &(o, n) in &zspans {
+                gpu_read(io.ctx, inst, zt.va + o as u64, &mut zsurf[o..o + n]);
+            }
+        }
         let spans_hash = || {
             let mut h = 0u64;
             for &(o, n) in &spans {
@@ -1774,7 +1810,8 @@ impl Renderer {
             Some(res) if res.rt == rt && res.inst == inst && !res.ahead() => io.gens.unwritten(io.ctx, &res.watched),
             _ => false,
         };
-        if let Some(result) = self.memo.get(&memo_key) {
+        // (Depth-tested draws depend on the depth buffer too: never reused.)
+        if let Some(result) = self.memo.get(&memo_key).filter(|_| zstate.is_none()) {
             if result.len() == spans.iter().map(|s| s.1).sum::<usize>() {
                 let mut k = 0;
                 for &(o, n) in &spans {
@@ -1846,10 +1883,12 @@ impl Renderer {
         }
         let on_host_gpu = debug_px.is_none()
             && !debug_draw
+            && zstate.is_none()
             && self.host_gpu_draw(&ps, &rt, &tris, &screen, &outs, &env, blend_on.then_some(b), (xlo, xhi, ylo, yhi), &mut surf);
         if on_host_gpu {
             self.pixels += ((xhi - xlo).max(0) * (yhi - ylo).max(0)) as u64;
         }
+        let mut zdirty = false;
         for tri in tris.iter().filter(|_| !on_host_gpu) {
             let (Some(&i0), Some(&i1), Some(&i2)) = (tri.first(), tri.get(1), tri.get(2)) else { continue };
             if i2 >= screen.len() {
@@ -1869,6 +1908,20 @@ impl Renderer {
                 area = -area;
             }
             let tri_out = [&outs[vi[0]], &outs[vi[1]], &outs[vi[2]]];
+            let tz = [zs[vi[0]], zs[vi[1]], zs[vi[2]]];
+            // Facing, from the winding in normalised device coordinates (y
+            // up), for two-sided stencil.
+            let back = zstate.is_some_and(|(_, st)| {
+                let ndc = |i: usize| {
+                    let o = &outs[i];
+                    let w = if o[0x7c / 4] == 0.0 { 1.0 } else { o[0x7c / 4] };
+                    (o[0x70 / 4] / w, o[0x74 / 4] / w)
+                };
+                let (a, b, c) = (ndc(i0), ndc(i1), ndc(i2));
+                let ccw = (b.0 - a.0) * (c.1 - a.1) - (c.0 - a.0) * (b.1 - a.1) > 0.0;
+                ccw != st.front_ccw
+            });
+            let zref = &zsurf;
             let minx = p.iter().map(|q| q[0]).fold(f32::MAX, f32::min).floor().max(0.0) as i32;
             let maxx = p.iter().map(|q| q[0]).fold(f32::MIN, f32::max).ceil().min(rw as f32) as i32;
             let miny = p.iter().map(|q| q[1]).fold(f32::MAX, f32::min).floor().max(0.0) as i32;
@@ -1876,9 +1929,10 @@ impl Renderer {
             if minx >= maxx || miny >= maxy {
                 continue;
             }
-            let shade = |k: i32| -> Vec<(usize, [u8; 4])> {
+            let shade = |k: i32| -> (Vec<(usize, [u8; 4])>, Vec<(usize, Vec<u8>)>) {
                 let mut pio = PixelIo { env: &env, tri: tri_out, inv_w: [p[0][2], p[1][2], p[2][2]], bary: [0.0; 3], frag: [0.0; 2] };
                 let mut out = Vec::new();
+                let mut zout = Vec::new();
                 // One thread state reused across pixels: the shaders only
                 // read registers they wrote, so only flags need resetting.
                 let mut t = Thread::default();
@@ -1900,6 +1954,24 @@ impl Renderer {
                             continue;
                         }
                         pio.bary = ws.map(|w| w / area);
+                        // Depth and stencil tests before shading; what a
+                        // passing fragment stores waits for it to survive
+                        // the shader.
+                        let mut zpending = None;
+                        if let Some((zt, st)) = &zstate {
+                            let zo = zt.offset(x as u32, y as u32) as usize;
+                            let zbpp = zt.bytes_per_pixel() as usize;
+                            let Some(zp) = zref.get(zo..zo + zbpp) else { continue };
+                            let z = (0..3).map(|i| pio.bary[i] * tz[i]).sum::<f32>();
+                            let (pass, new) = st.test(zt.format, zp, z, back);
+                            if !pass {
+                                if let Some(n) = new {
+                                    zout.push((zo, n));
+                                }
+                                continue;
+                            }
+                            zpending = new.map(|n| (zo, n));
+                        }
                         pio.frag = [px, py];
                         t.p = fresh_p;
                         t.killed = false;
@@ -1913,6 +1985,9 @@ impl Renderer {
                         }
                         if t.killed {
                             continue;
+                        }
+                        if let Some(z) = zpending {
+                            zout.push(z);
                         }
                         let src: [f32; 4] = std::array::from_fn(|c| f(t.r[c]));
                         let o = rt.offset(x as u32, y as u32) as usize;
@@ -1936,9 +2011,10 @@ impl Renderer {
                     }
                     y += threads as i32;
                 }
-                out
+                (out, zout)
             };
-            let results: Vec<Vec<(usize, [u8; 4])>> = if threads == 1 || maxy - miny < 16 {
+            type Shaded = (Vec<(usize, [u8; 4])>, Vec<(usize, Vec<u8>)>);
+            let results: Vec<Shaded> = if threads == 1 || maxy - miny < 16 {
                 let n = threads as i32;
                 (0..n).map(&shade).collect()
             } else {
@@ -1947,10 +2023,24 @@ impl Renderer {
                     hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
                 })
             };
-            for (o, bytes) in results.into_iter().flatten() {
-                surf[o..o + 4].copy_from_slice(&bytes);
-                self.pixels += 1;
+            for (colours, depths) in results {
+                for (o, bytes) in colours {
+                    surf[o..o + 4].copy_from_slice(&bytes);
+                    self.pixels += 1;
+                }
+                for (o, bytes) in depths {
+                    zsurf[o..o + bytes.len()].copy_from_slice(&bytes);
+                    zdirty = true;
+                }
             }
+        }
+        if let Some((zt, _)) = &zstate {
+            if zdirty {
+                for &(o, n) in &zspans {
+                    gpu_write(io.ctx, inst, zt.va + o as u64, &zsurf[o..o + n]);
+                }
+            }
+            self.zsurfaces.insert(zt.va, std::mem::take(&mut zsurf));
         }
         if std::env::var_os("SL_SHADE_PROFILE").is_some() {
             let key = ps.code.as_ptr() as u64;
@@ -1984,7 +2074,9 @@ impl Renderer {
         if self.memo.values().map(|v| v.len()).sum::<usize>() + result.len() > 64 << 20 {
             self.memo.clear();
         }
-        self.memo.insert(memo_key, result);
+        if zstate.is_none() {
+            self.memo.insert(memo_key, result);
+        }
         self.stage_ns[4] += t_key.elapsed().as_nanos() as u64;
         // SL_DRAW_DUMP=<dir>: save the render target after draws 1, 2, 4,
         // 8, ... and every 64th.
@@ -2019,6 +2111,53 @@ impl Renderer {
 }
 
 /// An RGBA8 render target pixel as 0..1 floats.
+/// Vertices with w at or below this are behind (or at) the eye.
+const NEAR_W: f32 = 1e-5;
+
+/// Cut triangles that reach behind the eye at w = NEAR_W, so the part in
+/// front projects correctly; new vertices (all outputs interpolated) are
+/// appended to `outs`. Triangles wholly behind are dropped.
+fn clip_near(tris: &mut Vec<[usize; 3]>, outs: &mut Vec<[f32; ATTRS]>) {
+    let w = |o: &[f32; ATTRS]| o[0x7c / 4];
+    if !tris.iter().any(|t| t.iter().any(|&i| outs.get(i).is_some_and(|o| w(o) <= NEAR_W))) {
+        return;
+    }
+    let mut out = Vec::with_capacity(tris.len());
+    for &t in tris.iter() {
+        if t.iter().any(|&i| i >= outs.len()) {
+            continue;
+        }
+        let inside = t.map(|i| w(&outs[i]) > NEAR_W);
+        if inside.iter().all(|&b| b) {
+            out.push(t);
+            continue;
+        }
+        if !inside.iter().any(|&b| b) {
+            continue;
+        }
+        // Sutherland-Hodgman against the plane w = NEAR_W.
+        let mut poly: Vec<usize> = Vec::with_capacity(4);
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            let (wa, wb) = (w(&outs[a]), w(&outs[b]));
+            if wa > NEAR_W {
+                poly.push(a);
+            }
+            if (wa > NEAR_W) != (wb > NEAR_W) {
+                let s = (NEAR_W - wa) / (wb - wa);
+                let (oa, ob) = (outs[a], outs[b]);
+                let v: [f32; ATTRS] = std::array::from_fn(|c| oa[c] + (ob[c] - oa[c]) * s);
+                outs.push(v);
+                poly.push(outs.len() - 1);
+            }
+        }
+        for k in 1..poly.len().saturating_sub(1) {
+            out.push([poly[0], poly[k], poly[k + 1]]);
+        }
+    }
+    *tris = out;
+}
+
 fn read_pixel(format: u32, p: &[u8]) -> [f32; 4] {
     let c: [f32; 4] = std::array::from_fn(|i| p.get(i).map_or(0.0, |&b| b as f32 / 255.0));
     match format {
@@ -2071,6 +2210,37 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn near_clipping_cuts_at_the_eye() {
+        let v = |x: f32, w: f32, attr: f32| {
+            let mut o = [0.0f32; ATTRS];
+            o[0x70 / 4] = x;
+            o[0x7c / 4] = w;
+            o[0x80 / 4] = attr;
+            o
+        };
+        // One vertex behind the eye (w < 0): a quad remains, as two triangles.
+        let mut outs = vec![v(0.0, 1.0, 0.0), v(1.0, 1.0, 1.0), v(0.5, -1.0, 2.0)];
+        let mut tris = vec![[0, 1, 2]];
+        clip_near(&mut tris, &mut outs);
+        assert_eq!(tris.len(), 2);
+        assert_eq!(outs.len(), 5);
+        for &i in tris.iter().flatten() {
+            assert!(outs[i][0x7c / 4] > 0.0);
+        }
+        // The new vertices sit on the near plane, outputs interpolated.
+        for o in &outs[3..] {
+            assert!((o[0x7c / 4] - NEAR_W).abs() < 1e-6);
+            assert!(o[0x80 / 4] > 0.0 && o[0x80 / 4] < 2.0);
+        }
+        // Wholly behind: gone. In front: untouched.
+        let mut outs = vec![v(0.0, -1.0, 0.0), v(1.0, -2.0, 0.0), v(0.5, -1.0, 0.0), v(0.0, 1.0, 0.0), v(1.0, 1.0, 0.0), v(0.0, 2.0, 0.0)];
+        let mut tris = vec![[0, 1, 2], [3, 4, 5]];
+        clip_near(&mut tris, &mut outs);
+        assert_eq!(tris, vec![[3, 4, 5]]);
+        assert_eq!(outs.len(), 6);
+    }
 
     #[test]
     fn program_ends_at_exit() {

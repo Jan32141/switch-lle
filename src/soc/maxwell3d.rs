@@ -20,6 +20,8 @@ const RT: usize = 0x200;
 const RT_STRIDE: usize = 0x10;
 const CLEAR_COLOR: usize = 0x360;
 const CLEAR_BUFFERS: usize = 0x674;
+/// The front stencil write mask, which also masks stencil clears.
+const ZETA_STENCIL_WRITE_MASK: usize = 0x4e7;
 /// Draw state (non-indexed vertex range, index buffer range) and the
 /// method that starts a draw.
 const VB_FIRST: usize = 0x35d;
@@ -109,6 +111,9 @@ pub fn block_linear_offset(xb: u32, y: u32, gobs_wide: u32, bh: u32) -> u64 {
 }
 
 pub fn bytes_per_pixel(format: u32) -> u32 {
+    if super::zeta::is_depth_format(format) {
+        return super::zeta::bytes_per_pixel(format);
+    }
     match format {
         0xc0..=0xc3 => 16,  // RGBA32 / RGBX32
         0xc4..=0xcb => 8,   // RGBA16 / RGBX16 / RG32
@@ -204,6 +209,9 @@ pub enum Action {
     Copy(Copy),
     /// A compute grid launch: the compute class registers at LAUNCH.
     Compute { regs: Vec<u32> },
+    /// Clear the depth and/or stencil of a zeta buffer (stencil: value and
+    /// write mask).
+    ClearZeta { rt: RenderTarget, depth: Option<f32>, stencil: Option<(u8, u8)> },
 }
 
 /// The inline-to-memory engine (class A140); the 3D and compute classes
@@ -626,6 +634,16 @@ impl Engines {
     fn clear(&mut self, ch: u32, inst: u64, sub: u32, v: u32) {
         let Some(regs) = self.regs.get(&(ch, sub)) else { return };
         // CLEAR_BUFFERS: [0] Z, [1] S, [5:2] RGBA, [9:6] render target.
+        if v & 3 != 0 {
+            if let Some(zt) = super::zeta::target(regs) {
+                let depth = (v & 1 != 0 && super::zeta::has_depth(zt.format)).then(|| f32::from_bits(regs[super::zeta::CLEAR_DEPTH]));
+                let stencil = (v & 2 != 0 && super::zeta::has_stencil(zt.format))
+                    .then(|| (regs[super::zeta::CLEAR_STENCIL] as u8, regs[ZETA_STENCIL_WRITE_MASK] as u8));
+                if depth.is_some() || stencil.is_some() {
+                    self.actions.push(Action::ClearZeta { rt: zt, depth, stencil });
+                }
+            }
+        }
         if v & 0x3c == 0 {
             return;
         }

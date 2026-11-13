@@ -456,6 +456,33 @@ fn release_copy_semaphore(ctx: &mut Ctx, inst: u64, c: &super::maxwell3d::Copy) 
     }
 }
 
+/// Clear depth and/or stencil of a zeta buffer: one fill when every byte
+/// of each pixel changes, otherwise read, change and write back (the
+/// pixels' component layout does not depend on the tiling).
+fn clear_zeta(ctx: &mut Ctx, inst: u64, rt: &super::maxwell3d::RenderTarget, depth: Option<f32>, stencil: Option<(u8, u8)>) {
+    use super::zeta;
+    let whole = depth.is_some() == zeta::has_depth(rt.format)
+        && stencil.is_none_or(|(_, m)| m == 0xff)
+        && stencil.is_some() == zeta::has_stencil(rt.format);
+    let size = rt.size();
+    if whole {
+        let p = zeta::pattern(rt.format, depth.unwrap_or(0.0), stencil.map_or(0, |s| s.0));
+        gpu_fill(ctx, inst, rt.va, size, &p);
+        return;
+    }
+    let bpp = zeta::bytes_per_pixel(rt.format) as usize;
+    let mut buf = vec![0u8; size as usize];
+    gpu_read(ctx, inst, rt.va, &mut buf);
+    for px in buf.chunks_exact_mut(bpp) {
+        let s = stencil.map(|(v, m)| {
+            let old = zeta::read(rt.format, px).1;
+            (v & m) | (old & !m)
+        });
+        zeta::write(rt.format, px, depth, s);
+    }
+    gpu_write(ctx, inst, rt.va, &buf);
+}
+
 impl GpuBack {
     fn run_actions(&mut self, inst: u64, ctx: &mut Ctx) {
         for a in std::mem::take(&mut self.engines.actions) {
@@ -470,6 +497,7 @@ impl GpuBack {
                     self.renderer.flush_resident(ctx, Some((c.dst.va, c.dst.span(len as u32, c.lines.max(1)))));
                 }
                 super::maxwell3d::Action::Compute { .. } => self.renderer.flush_resident(ctx, None),
+                super::maxwell3d::Action::ClearZeta { rt, .. } => self.renderer.flush_resident(ctx, Some((rt.va, rt.size()))),
                 _ => {}
             }
             match a {
@@ -483,6 +511,7 @@ impl GpuBack {
                 super::maxwell3d::Action::Draw { regs, cbufs, instance } => self.renderer.draw(ctx, inst, &regs, &cbufs, instance),
                 super::maxwell3d::Action::Copy(c) => copy(ctx, inst, &c),
                 super::maxwell3d::Action::Compute { regs } => compute(ctx, inst, &regs),
+                super::maxwell3d::Action::ClearZeta { rt, depth, stencil } => clear_zeta(ctx, inst, &rt, depth, stencil),
             }
         }
         if std::mem::take(&mut self.engines.overlay_drawn) {

@@ -53,6 +53,7 @@ pub mod vic;
 pub mod wifi_net;
 pub mod xudc;
 pub mod xusb_padctl;
+pub mod zeta;
 
 use crate::memory::{Ram, SparseRam};
 
