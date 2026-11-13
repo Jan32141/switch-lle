@@ -1454,7 +1454,18 @@ impl Renderer {
                 }
             }
         };
+        // Points and lines become small quads once the vertices are shaded
+        // (see `expand_points_lines`).
+        let n = indices.len();
+        let points: Vec<usize> = if topology == 0 { (0..n).collect() } else { Vec::new() };
+        let lines: Vec<[usize; 2]> = match topology {
+            1 => (0..n / 2).map(|l| [2 * l, 2 * l + 1]).collect(),
+            2 => (0..n).map(|l| [l, (l + 1) % n]).filter(|_| n >= 2).collect(),
+            3 => (1..n).map(|l| [l - 1, l]).collect(),
+            _ => Vec::new(),
+        };
         let mut tris: Vec<[usize; 3]> = match topology {
+            0..=3 => Vec::new(),
             4 => (0..indices.len() / 3).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect(),
             5 => (0..indices.len().saturating_sub(2)).map(|t| if t % 2 == 0 { [t, t + 1, t + 2] } else { [t + 1, t, t + 2] }).collect(),
             6 => (1..indices.len().saturating_sub(1)).map(|t| [0, t, t + 1]).collect(),
@@ -1534,11 +1545,11 @@ impl Renderer {
 
         let t_verts = std::time::Instant::now();
         self.setup_ns[1] += t_verts.duration_since(t_progs).as_nanos() as u64;
-        // Triangles reaching behind the eye are cut at the near side.
-        clip_near(&mut tris, &mut outs);
-
         // Viewport 0.
         let vp: [f32; 6] = std::array::from_fn(|i| f(regs[VIEWPORT + i]));
+        expand_points_lines(&points, &lines, &mut tris, &mut outs, &vp);
+        // Triangles reaching behind the eye are cut at the near side.
+        clip_near(&mut tris, &mut outs);
         let screen: Vec<[f32; 3]> = outs
             .iter()
             .map(|o| {
@@ -2215,6 +2226,58 @@ impl Renderer {
 }
 
 /// An RGBA8 render target pixel as 0..1 floats.
+/// Points and lines as triangles: each line a quad one pixel wide along
+/// it, each point a one-pixel square, both in window space (offsets are
+/// turned back into clip space with the viewport scale and the vertex's
+/// w). The new vertices keep their source vertex's outputs.
+fn expand_points_lines(points: &[usize], lines: &[[usize; 2]], tris: &mut Vec<[usize; 3]>, outs: &mut Vec<[f32; ATTRS]>, vp: &[f32; 6]) {
+    if points.is_empty() && lines.is_empty() {
+        return;
+    }
+    let (sx, sy) = (if vp[0] == 0.0 { 1.0 } else { vp[0] }, if vp[1] == 0.0 { 1.0 } else { vp[1] });
+    let w_of = |o: &[f32; ATTRS]| if o[0x7c / 4] == 0.0 { 1.0 } else { o[0x7c / 4] };
+    // A copy of vertex `i` moved by (dx, dy) pixels.
+    let moved = |outs: &mut Vec<[f32; ATTRS]>, i: usize, dx: f32, dy: f32| -> usize {
+        let mut v = outs[i];
+        let w = w_of(&v);
+        v[0x70 / 4] += dx / sx * w;
+        v[0x74 / 4] += dy / sy * w;
+        outs.push(v);
+        outs.len() - 1
+    };
+    for &[a, b] in lines {
+        if a >= outs.len() || b >= outs.len() {
+            continue;
+        }
+        let screen = |o: &[f32; ATTRS]| {
+            let w = w_of(o);
+            (o[0x70 / 4] / w * sx, o[0x74 / 4] / w * sy)
+        };
+        let (pa, pb) = (screen(&outs[a]), screen(&outs[b]));
+        let (dx, dy) = (pb.0 - pa.0, pb.1 - pa.1);
+        let len = (dx * dx + dy * dy).sqrt();
+        if !(len > 1e-6) {
+            continue;
+        }
+        // Half a pixel either side of the line.
+        let (nx, ny) = (-dy / len * 0.5, dx / len * 0.5);
+        let a0 = moved(outs, a, nx, ny);
+        let a1 = moved(outs, a, -nx, -ny);
+        let b0 = moved(outs, b, nx, ny);
+        let b1 = moved(outs, b, -nx, -ny);
+        tris.push([a0, a1, b1]);
+        tris.push([a0, b1, b0]);
+    }
+    for &p in points {
+        if p >= outs.len() {
+            continue;
+        }
+        let c = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(dx, dy)| moved(outs, p, dx, dy));
+        tris.push([c[0], c[1], c[2]]);
+        tris.push([c[0], c[2], c[3]]);
+    }
+}
+
 /// Vertices with w at or below this are behind (or at) the eye.
 const NEAR_W: f32 = 1e-5;
 
@@ -2346,6 +2409,30 @@ mod tests {
         assert_eq!(t.sample(0.25, 0.75), [0.0, 0.0, 1.0, 1.0]);
         let a = t.sample(0.75, 0.75)[3];
         assert!((a - 128.0 / 255.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lines_and_points_become_quads() {
+        let v = |x: f32, y: f32| {
+            let mut o = [0.0f32; ATTRS];
+            o[0x70 / 4] = x;
+            o[0x74 / 4] = y;
+            o[0x7c / 4] = 1.0;
+            o
+        };
+        let vp = [640.0, 360.0, 0.5, 640.0, 360.0, 0.5];
+        let mut outs = vec![v(0.0, 0.0), v(0.5, 0.0), v(0.25, 0.5)];
+        let mut tris = Vec::new();
+        expand_points_lines(&[2], &[[0, 1]], &mut tris, &mut outs, &vp);
+        assert_eq!(tris.len(), 4);
+        assert_eq!(outs.len(), 3 + 4 + 4);
+        // The line's quad is one pixel wide in window space: its corners
+        // at the start lie half a pixel above and below the line.
+        let ys: Vec<f32> = outs[3..5].iter().map(|o| o[0x74 / 4] * vp[1]).collect();
+        assert!((ys[0] - 0.5).abs() < 1e-4 && (ys[1] + 0.5).abs() < 1e-4, "{:?}", ys);
+        // The point's square is one pixel across.
+        let xs: Vec<f32> = outs[7..].iter().map(|o| o[0x70 / 4] * vp[0]).collect();
+        assert!((xs.iter().cloned().fold(f32::MIN, f32::max) - xs.iter().cloned().fold(f32::MAX, f32::min) - 1.0).abs() < 1e-3);
     }
 
     #[test]
