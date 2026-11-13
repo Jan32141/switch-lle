@@ -147,6 +147,7 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
                     _ => None,
                 };
                 let (nand, lotus) = crate::nand::build(dir, keys.as_ref(), cfg.firmware.as_deref(), payload.as_deref())?;
+                // A generated PRODINFO gets its later keys after the journal.
                 gamecard_key = lotus.zip(keys);
                 nand
             }
@@ -167,9 +168,12 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
             .filter(|_| !cfg.fresh_nand)
             .map(|dir| crate::soc::sdmmc::Journal::open(dir.join("saved_writes.bin"), &mut user));
         if let Some((lotus, keys)) = gamecard_key {
-            match crate::nand::seal_gamecard_key(&mut user, &keys, lotus) {
-                Ok(()) => crate::info!("PRODINFO: game card key added"),
-                Err(e) => crate::info!("PRODINFO: no game card key ({})", e),
+            match crate::nand::seal_late_keys(&mut user, &keys, lotus) {
+                Ok(()) => crate::info!(
+                    "PRODINFO: TLS client certificate{} added",
+                    if lotus.is_some() { " and game card key" } else { "" }
+                ),
+                Err(e) => crate::info!("PRODINFO: no late keys ({})", e),
             }
         }
         let boot0 = mk(&cfg.boot0, 4 << 20)?;

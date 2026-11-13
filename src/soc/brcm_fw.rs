@@ -299,6 +299,9 @@ impl Firmware {
                 false
             }
             RXBUF_POST => {
+                if std::env::var_os("SL_WIFI_LOG").is_some() && self.rx_bufs.is_empty() {
+                    crate::info!("BCM4356: rx buffer posted: metadata {} bytes, data {} bytes", le16(m, 8), le16(m, 10));
+                }
                 self.rx_bufs.push_back((req_id, le64(m, 24), le16(m, 10) as usize));
                 self.flush_rx(tcm, ctx)
             }
@@ -547,6 +550,9 @@ impl Firmware {
     fn deliver_rx(&mut self, tcm: &mut Tcm, ctx: &mut Ctx, frame: &[u8]) {
         let Some((buf_id, addr, len)) = self.rx_bufs.pop_front() else { return };
         let n = frame.len().min(len);
+        if n < frame.len() {
+            crate::warn!("BCM4356: a {}-byte frame does not fit a {}-byte rx buffer", frame.len(), len);
+        }
         ctx.dma_write(addr, &frame[..n]);
         let mut c = [0u8; 32];
         c[0] = RX_CMPLT;

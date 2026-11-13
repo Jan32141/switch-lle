@@ -81,6 +81,43 @@ const GAMECARD_CERT: usize = 0x2440;
 const EXT_ECC_DEVICE_KEY: usize = 0x3770;
 const EXT_RSA_ETICKET_KEY: usize = 0x3890;
 const EXT_GAMECARD_KEY: usize = 0x3c20;
+const EXT_SSL_KEY: usize = 0x3ae0;
+
+/// The console's TLS client certificate: a self-signed X.509 certificate
+/// (RSA-2048, e = 65537) made for this emulator, and its private exponent.
+/// Nintendo's servers reject it (it is not theirs), but the ssl service
+/// can load it, which nim and others require before going online: an
+/// all-zero certificate made them abort (2123-0011) as soon as the
+/// console had a network. Generated with
+/// `openssl req -x509 -newkey rsa:2048 -nodes -days 36500 -sha256`.
+const SSL_CLIENT_CERT_DER: &[&str] = &[
+    "3082035930820241a00302010202141921699b2913c1be8954a6e0a32f0a5d9b497338300d06092a864886f70d01010b",
+    "0500303b3124302206035504030c1b7377697463682d6c6c6520656d756c6174656420636f6e736f6c65311330110603",
+    "55040a0c0a7377697463682d6c6c653020170d3236313131333232333833385a180f3231323631303230323233383338",
+    "5a303b3124302206035504030c1b7377697463682d6c6c6520656d756c6174656420636f6e736f6c6531133011060355",
+    "040a0c0a7377697463682d6c6c6530820122300d06092a864886f70d01010105000382010f003082010a0282010100be",
+    "f64d398bdc92bef401dc87c1d4a5b5e112716a1c381e6d4c50957af4c38f5f634792e35b5c203aaf4cda12aa153fa03e",
+    "1ee862a069d7fe9dcf3a61896a07361564f409cfb6e380d3818946e64c5eef923ac5b6d6ec2d9b31b197714753b20fd9",
+    "133df2a9da75f776d0e1fccfe205c09686aafbaf22052a49113a9f8c0d147afffb6448f435d52624b82f131c11c52b7f",
+    "2ebdebb36efb08ff263e9e3c66140677df4117e28d8f7f7e4b9f1208aa04cc1107e0da3d005a459f59e16ef03586953c",
+    "772b62513d1e0f37691e0895b912c55bc47665e1cc67084b0dffc05cf35f8a54ef08a3e83414109f800999b0736a7b55",
+    "faf774075a85679f0d65a80f487e710203010001a3533051301d0603551d0e04160414e2365dced3452de1a3cd145622",
+    "049edb0295b13e301f0603551d23041830168014e2365dced3452de1a3cd145622049edb0295b13e300f0603551d1301",
+    "01ff040530030101ff300d06092a864886f70d01010b0500038201010060cf2cbce0cd67a16e717a9e150c40c5a8df5b",
+    "cbd7d70a5d0934132849a2d0e47999759a05c5410f66bd81febefa57c010c32ea7b2660229c578b49898cdd6aa6b25c1",
+    "398d7e80f64c4b196efe3f5a91deb422b33a43b5483cb5ea90155bbbac0ba099fa90c0ad1eade527b376392b07a9da04",
+    "b9fe378cca296a95ce71cfd8651f6a6b62158414c885b405e09c7c9875b941541ea219d5edcd9f9234abb17591cdc24a",
+    "d9e7f3b93a9b6d2f04d542a1a516e8a19b29da184e7c8e99a2d6d6c1feb6c0b6634ebf1100de9fb29976bc5eb406368a",
+    "fe06b4d5cd52870d0f0f52b52af63ca1acdd3eb0e0f56ff39c25e409ae4d03fe7a31286aa69babafd11ef93b80",
+];
+const SSL_CLIENT_PRIVATE_EXPONENT: &[&str] = &[
+    "5b53134f8811aea45fb15c34188087d75992266726a3b7f9715bc08112f94b61c4eaffd67764b18d1f34d3bdc555701e",
+    "445727afb323ab467b5615877bde1720c84e855f03d5652bc0fadc19ea1d6ff186af50cac63221056d588f227f88094a",
+    "06f86ad1d8653fb15f433a305b82ae5992234936206556af084e9308a643c31cd3fb92bcde0fcfca0930ea7bc39b9b45",
+    "e18c5860213802d7d0c0106dd02b9bf5adf99cae2c3818c726f4911a4d025d305e173287858d5103e534894bf0c37f00",
+    "ec1254a4c8dbe236517bb49054d7c82404f81834c6488bd8fbe65f05b6b68f03620943051a9dc3dac868ab5b91e56819",
+    "8b84dfbdff4fcff4d49d029d3bf76fd9",
+];
 
 /// Key derivation seeds for sealed keys (public constants).
 const AES_KEK_SEED_01: [u8; 16] = hex16("a2abbf9c922fbbe378799bc0cceaa574");
@@ -302,6 +339,7 @@ pub fn build(
     keys: &HashMap<String, Vec<u8>>,
     device_id: u64,
     lotus: Option<([u8; 16], [u8; 16])>,
+    tls_client_cert: bool,
 ) -> Result<Vec<u8>, String> {
     let get = |n: &str| keys.get(n).filter(|v| v.len() == 16).ok_or_else(|| format!("key {} missing", n));
     let master_key: [u8; 16] = match keys.get("master_key_00").filter(|v| v.len() == 16) {
@@ -351,8 +389,35 @@ pub fn build(
     for cert in [ECC_B233_DEVICE_CERT, RSA_ETICKET_CERT] {
         cal[cert + 0xc4..cert + 0xc4 + ids.len()].copy_from_slice(ids.as_bytes());
     }
-    // An all-zero SSL certificate of the usual size.
-    cal[SSL_CERT_SIZE..SSL_CERT_SIZE + 4].copy_from_slice(&0x5e9u32.to_le_bytes());
+    // The TLS client certificate and its key, sealed with ssl_rsa_kek
+    // (master_key_00, aes_kek_seed_01, ssl_rsa_kekek_source,
+    // ssl_rsa_kek_source) when the keys allow; else an all-zero
+    // certificate of the usual size.
+    let ssl_kek: Option<[u8; 16]> = if !tls_client_cert {
+        None
+    } else {
+        match keys.get("ssl_rsa_kek").filter(|v| v.len() == 16) {
+        Some(k) => Some(k[..].try_into().unwrap()),
+        None => keys
+            .get("ssl_rsa_kek_source")
+            .filter(|v| v.len() == 16)
+            .map(|y| unseal(&master_key, gen_source, &AES_KEK_SEED_01, ssl_source_x, y)),
+        }
+    };
+    let ssl_cert_len = match ssl_kek {
+        Some(kek) => {
+            let der = hex_bytes(SSL_CLIENT_CERT_DER);
+            cal[SSL_CERT..SSL_CERT + der.len()].copy_from_slice(&der);
+            let mut plain = hex_bytes(SSL_CLIENT_PRIVATE_EXPONENT);
+            plain.resize(0x110, 0);
+            seal(&mut cal, EXT_SSL_KEY, &mut plain, device_id, &kek);
+            // Key generation 0 (master_key_00).
+            cal[EXT_SSL_KEY + 0x130..EXT_SSL_KEY + 0x134].fill(0);
+            der.len()
+        }
+        None => 0x5e9,
+    };
+    cal[SSL_CERT_SIZE..SSL_CERT_SIZE + 4].copy_from_slice(&(ssl_cert_len as u32).to_le_bytes());
     // RandomNumber: device-specific pseudo-random bytes.
     let mut seed = sha256(&device_id.to_le_bytes());
     for chunk in cal[RANDOM_NUMBER..RANDOM_NUMBER + 0x1000].chunks_mut(32) {
@@ -404,7 +469,7 @@ pub fn build(
     cal[RANDOM_NUMBER + 0x1000..RANDOM_NUMBER + 0x1020].copy_from_slice(&h);
     let h = sha256(&cal[GAMECARD_CERT..GAMECARD_CERT + 0x400]);
     cal[GAMECARD_CERT + 0x400..GAMECARD_CERT + 0x420].copy_from_slice(&h);
-    let h = sha256(&cal[SSL_CERT..SSL_CERT + 0x5e9]);
+    let h = sha256(&cal[SSL_CERT..SSL_CERT + ssl_cert_len]);
     cal[SSL_CERT + 0x800..SSL_CERT + 0x820].copy_from_slice(&h);
     let h = sha256(&cal[0x40..0x40 + BODY_SIZE as usize]);
     cal[0x20..0x40].copy_from_slice(&h);
@@ -457,7 +522,7 @@ mod tests {
         ] {
             keys.insert(n.to_string(), v.to_vec());
         }
-        let cal = build(&keys, 0x0012_3456_789a_bcde, None).unwrap();
+        let cal = build(&keys, 0x0012_3456_789a_bcde, None, false).unwrap();
         assert_eq!(&cal[..4], b"CAL0");
         assert_eq!(crc16(&cal[..0x1e]).to_le_bytes(), [cal[0x1e], cal[0x1f]]);
         assert_eq!(sha256(&cal[0x40..0x40 + BODY_SIZE as usize])[..], cal[0x20..0x40]);

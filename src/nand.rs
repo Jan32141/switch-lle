@@ -382,14 +382,16 @@ fn package2_master_key(fw: &Path, keys: &HashMap<String, Vec<u8>>, search: Optio
     None
 }
 
-/// Write the generated PRODINFO again, now with the emulator's game card
-/// key sealed for FS (`lotus`, the key sources `build` found). Done after
-/// the saved-writes journal took the partition's fingerprint, which stays
-/// that of the PRODINFO without it.
-pub fn seal_gamecard_key(s: &mut Storage, keys: &HashMap<String, Vec<u8>>, lotus: ([u8; 16], [u8; 16])) -> Result<(), String> {
+/// Write the generated PRODINFO again, now with what came after the first
+/// version: the TLS client certificate and key, and the emulator's game
+/// card key sealed for FS (`lotus`, the key sources `build` found, if any).
+/// Done after the saved-writes journal took the partition's fingerprint,
+/// which stays that of the PRODINFO without them (so saved consoles keep
+/// their state).
+pub fn seal_late_keys(s: &mut Storage, keys: &HashMap<String, Vec<u8>>, lotus: Option<([u8; 16], [u8; 16])>) -> Result<(), String> {
     let bis = keys.get("bis_key_00").filter(|b| b.len() == 32).ok_or("bis_key_00 missing")?;
     let (_, off, _) = LAYOUT.iter().find(|(n, ..)| *n == "PRODINFO").ok_or("no PRODINFO")?;
-    let mut cal = crate::prodinfo::build(keys, GENERATED_DEVICE_ID, Some(lotus))?;
+    let mut cal = crate::prodinfo::build(keys, GENERATED_DEVICE_ID, lotus, true)?;
     let xts = Xts::new(bis);
     for (i, sector) in cal.chunks_mut(BIS_SECTOR as usize).enumerate() {
         xts.encrypt_sector(i as u64, sector);
@@ -428,7 +430,7 @@ pub fn build(
     keys: Option<&HashMap<String, Vec<u8>>>,
     firmware: Option<&Path>,
     search: Option<&[u8]>,
-) -> Result<(Storage, Option<([u8; 16], [u8; 16])>), String> {
+) -> Result<(Storage, Option<Option<([u8; 16], [u8; 16])>>), String> {
     let len = total_size();
     let mut s = Storage::sparse(len);
     let sectors = len / SECTOR;
@@ -458,6 +460,7 @@ pub fn build(
 
     let mut loaded = Vec::new();
     let mut lotus = None;
+    let mut generated: Option<Option<()>> = None;
     for (name, off, size) in LAYOUT {
         let bis = BIS_KEYS.iter().find(|(n, _)| *n == name).and_then(|(_, k)| keys?.get(*k)).filter(|k| k.len() == 32);
         if let Some(key) = bis {
@@ -520,7 +523,8 @@ pub fn build(
                     if lotus.is_none() {
                         crate::info!("PRODINFO: game card key sources not found in FS; no game card key");
                     }
-                    let mut cal = crate::prodinfo::build(k, GENERATED_DEVICE_ID, None)
+                    generated = Some(None);
+                    let mut cal = crate::prodinfo::build(k, GENERATED_DEVICE_ID, None, false)
                         .map_err(|e| format!("generating PRODINFO: {}", e))?;
                     let xts = Xts::new(bis);
                     for (i, sector) in cal.chunks_mut(BIS_SECTOR as usize).enumerate() {
@@ -550,7 +554,8 @@ pub fn build(
         dir.display(),
         if loaded.is_empty() { "partition table only".to_string() } else { loaded.join(", ") }
     );
-    Ok((s, lotus))
+    // Generated: Some(the game card key sources, if found).
+    Ok((s, generated.map(|_: Option<()>| lotus)))
 }
 
 /// Copy `data` in, skipping all-zero sectors so the image stays sparse.
