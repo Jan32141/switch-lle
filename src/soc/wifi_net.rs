@@ -68,6 +68,14 @@ fn host_ip(dst: [u8; 4]) -> Ipv4Addr {
     }
 }
 
+/// SL_NO_INTERNET=1: the console gets on the network (address, gateway)
+/// but nothing beyond it: names do not resolve, connections are refused,
+/// UDP goes nowhere.
+fn offline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SL_NO_INTERNET").is_ok_and(|v| v != "0"))
+}
+
 fn log_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SL_WIFI_LOG").is_some())
@@ -242,7 +250,9 @@ impl Net {
             crate::info!("wifi-net: DNS {} (type {})", name, qtype);
         }
         std::thread::spawn(move || {
-            let addrs: Vec<[u8; 4]> = if qtype == 1 && local_host() == Some(name.as_str()) {
+            let addrs: Vec<[u8; 4]> = if offline() {
+                Vec::new()
+            } else if qtype == 1 && local_host() == Some(name.as_str()) {
                 vec![LOCAL_ALIAS]
             } else if qtype == 1 {
                 (name.as_str(), 0)
@@ -267,6 +277,9 @@ impl Net {
     // ---- UDP ---------------------------------------------------------
 
     fn udp_out(&mut self, sport: u16, dst: [u8; 4], dport: u16, data: &[u8]) {
+        if offline() {
+            return;
+        }
         let flow = match self.udp.entry(sport) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
@@ -330,6 +343,12 @@ impl Net {
             }
             if log_on() {
                 crate::info!("wifi-net: TCP connect {}:{}", Ipv4Addr::from(dst), dport);
+            }
+            if offline() {
+                // Refused, as by a host that is not listening.
+                let f = self.tcp_frame(key, 0, seq.wrapping_add(1), TCP_RST | TCP_ACK, &[], &[]);
+                self.out.push(f);
+                return;
             }
             let (tx, rx) = channel();
             let addr = SocketAddr::V4(SocketAddrV4::new(host_ip(dst), dport));
