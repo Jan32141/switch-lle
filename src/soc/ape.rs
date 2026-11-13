@@ -325,6 +325,8 @@ pub struct Ape {
     tmr_acks: u64,
     /// TSC low word latched by reading the high word.
     tsc_latch: Option<u32>,
+    /// The audio hub and audio DMA below AMISC.
+    pub audio: super::ahub::AudioHub,
 }
 
 /// A9 private timer / watchdog: counts down at PERIPHCLK / (prescaler + 1).
@@ -602,6 +604,7 @@ impl Default for Ape {
             reads_logged: 0,
             tmr_acks: 0,
             tsc_latch: None,
+            audio: Default::default(),
         }
     }
 }
@@ -1151,6 +1154,22 @@ impl Shared {
     #[inline]
     pub fn lock(&self) -> std::sync::MutexGuard<'_, Ape> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The audio hub / ADMA range (offsets from `ahub::AUDIO_BASE`) on the
+/// CCPLEX's bus.
+pub struct AudioPort<'a>(pub &'a Shared);
+
+impl Mmio for AudioPort<'_> {
+    fn read(&mut self, off: u32, ctx: &mut Ctx) -> u32 {
+        self.0.lock().audio.read(off, ctx)
+    }
+    fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
+        self.0.lock().audio.write(off, val, ctx)
+    }
+    fn peek(&self, off: u32) -> u32 {
+        self.0.lock().audio.peek(off)
     }
 }
 

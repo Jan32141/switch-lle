@@ -134,6 +134,10 @@ impl A9Mem for WorkerMem {
             let (mut ape, mut ctx) = self.ctx();
             return crate::soc::Mmio::read(&mut *ape, ipa - ape::AMISC_BASE as u32, &mut ctx);
         }
+        if (crate::soc::ahub::AUDIO_BASE as u32..ape::AMISC_BASE as u32).contains(&ipa) {
+            let (mut ape, mut ctx) = self.ctx();
+            return ape.audio.read(ipa - crate::soc::ahub::AUDIO_BASE as u32, &mut ctx);
+        }
         let Some(pa) = self.translate(ipa) else {
             self.unmapped(ipa);
             return 0;
@@ -158,6 +162,10 @@ impl A9Mem for WorkerMem {
         if (ape::AMISC_BASE as u32..ape::AGIC_END as u32).contains(&ipa) {
             let (mut ape, mut ctx) = self.ctx();
             return crate::soc::Mmio::write(&mut *ape, ipa - ape::AMISC_BASE as u32, val, &mut ctx);
+        }
+        if (crate::soc::ahub::AUDIO_BASE as u32..ape::AMISC_BASE as u32).contains(&ipa) {
+            let (mut ape, mut ctx) = self.ctx();
+            return ape.audio.write(ipa - crate::soc::ahub::AUDIO_BASE as u32, val, &mut ctx);
         }
         if size == 1 && (LOG_RING..LOG_RING + 0x4000).contains(&ipa) {
             self.log_char(val as u8);

@@ -7,6 +7,7 @@
 
 pub mod apb_misc;
 pub mod apbdma;
+pub mod ahub;
 pub mod ape;
 pub mod bcm4356;
 pub mod bpmp_cache;

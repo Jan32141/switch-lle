@@ -161,6 +161,10 @@ fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> 
         }
         pcie::BASE..pcie::END => at!(&mut dev.pcie, pcie::BASE),
         ape::AMISC_BASE..ape::AGIC_END => at!(&mut dev.ape, ape::AMISC_BASE),
+        ahub::AUDIO_BASE..ape::AMISC_BASE => {
+            let mut p = ape::AudioPort(&dev.ape);
+            return f(&mut p, (a - ahub::AUDIO_BASE) as u32);
+        }
         hda::BASE..hda::END => at!(&mut dev.hda, hda::BASE),
         0x7000_e000..=0x7000_efff => at!(&mut dev.pmc, RTC_BASE),
         0x7000_f800..=0x7000_fbff => at!(&mut dev.fuse, FUSE_BASE),
@@ -854,6 +858,11 @@ impl Bus {
             let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu: REQ_ADSP, iommu };
             return self.dev.ape.lock().read(off, &mut ctx);
         }
+        if (ahub::AUDIO_BASE as u32..ape::AMISC_BASE as u32).contains(&ipa) {
+            let off = ipa - ahub::AUDIO_BASE as u32;
+            let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu: REQ_ADSP, iommu: None };
+            return self.dev.ape.lock().audio.read(off, &mut ctx);
+        }
         match self.adsp_translate(ipa) {
             Some(pa) => self.read(pa, size as usize, REQ_ADSP) as u32,
             None => {
@@ -884,6 +893,12 @@ impl Bus {
             let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu: REQ_ADSP, iommu: None };
             self.dev.ape.lock().write(off, val, &mut ctx);
             self.dev.gic.set_spi(ape::HOST_IRQ, self.dev.ape.lock().host_irq_line());
+            return;
+        }
+        if (ahub::AUDIO_BASE as u32..ape::AMISC_BASE as u32).contains(&ipa) {
+            let off = ipa - ahub::AUDIO_BASE as u32;
+            let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu: REQ_ADSP, iommu: None };
+            self.dev.ape.lock().audio.write(off, val, &mut ctx);
             return;
         }
         if size == 1 && (ADSP_LOG_RING..ADSP_LOG_RING + 0x4000).contains(&ipa) {
