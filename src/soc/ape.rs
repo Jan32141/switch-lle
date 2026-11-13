@@ -730,6 +730,9 @@ impl Ape {
         l.set(INT_MBOX_FULL0, self.amisc.get(MBOX_RECV) & MBOX_VALID != 0);
         l.set(INT_MBOX_FULL1, self.amisc.get(MBOX_SEND) & MBOX_VALID != 0);
         l.set(INT_AMISC_TMR, self.tmr.irq && self.amisc.get(AMISC_TMR_ENABLE) & TMR_STATUS_BIT != 0);
+        for ch in 0..super::ahub::ADMA_CHANNELS {
+            l.set(super::ahub::ADMA_IRQ_BASE + ch, self.audio.adma_irq(ch));
+        }
         l
     }
 

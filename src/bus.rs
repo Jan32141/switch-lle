@@ -405,8 +405,12 @@ impl Bus {
                 u.tick(now);
             }
         }
-        // The Wi-Fi network: hand the console what the host network sent.
+        // The Wi-Fi network: hand the console what the host network sent;
+        // the audio DMA plays on.
         if now >= self.next_net_poll_us {
+            let iommu = self.dev.mc.smmu_client_pd(mc::MC_SMMU_APE_ASID);
+            let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu: crate::soc::REQ_DMA, iommu };
+            self.dev.ape.lock().audio.step(&mut ctx);
             self.next_net_poll_us = now + NET_POLL_US;
             let iommu = self.dev.mc.smmu_client_pd(mc::MC_SMMU_AFI_ASID);
             let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu: crate::soc::REQ_DMA, iommu };

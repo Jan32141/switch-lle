@@ -8,6 +8,7 @@
 #[macro_use]
 pub mod log;
 pub mod adsp_worker;
+pub mod audio_out;
 pub mod bus;
 pub mod cpu;
 pub mod crypto;
