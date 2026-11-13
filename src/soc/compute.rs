@@ -6,8 +6,9 @@
 //! CODE_ADDRESS (0x1608) + the QMD's program start and has no program
 //! header. Each block's threads run one after another up to a barrier
 //! (BAR), then all of them continue, so shared memory between threads
-//! behaves as on the GPU. Texture sampling and image stores from compute
-//! shaders are not emulated yet (they read zeros / are dropped).
+//! behaves as on the GPU. Texture sampling (TEX/TEXS) reads the texture
+//! pools the compute class registers name, as draws do; image loads and
+//! stores (SULD/SUST) are not emulated yet.
 //!
 //! The QMD fields used (32-bit words, as yuzu's KeplerCompute::LaunchParams
 //! lays them out): 8 program start; 12 grid x [30:0]; 13 grid y [15:0], z
@@ -44,6 +45,9 @@ pub struct Launch {
     pub local_bytes: u32,
     /// Enabled constant buffers: (slot, address, size).
     pub cbufs: Vec<(u32, u64, u32)>,
+    /// Texture header pool, sampler pool and the constant buffer slot of
+    /// texture handles.
+    pub tex: (u64, u64, u32),
 }
 
 impl Launch {
@@ -65,6 +69,7 @@ impl Launch {
             shared_bytes: qmd[17] & 0x3ffff,
             local_bytes: qmd[45] & 0xfffff,
             cbufs,
+            tex: super::gpu3d::texture_pools(regs),
         }
     }
 
@@ -127,6 +132,8 @@ struct ComputeIo<'a> {
     ctaid: [u32; 3],
     lane: u32,
     clock: u64,
+    /// Textures used so far in this launch, by handle offset.
+    textures: &'a mut std::collections::HashMap<u32, Option<std::sync::Arc<super::gpu3d::Texture>>>,
 }
 
 impl ComputeIo<'_> {
@@ -172,12 +179,21 @@ impl Io for ComputeIo<'_> {
             .and_then(|b| b.get(offset as usize..offset as usize + 4))
             .map_or(0, |w| u32::from_le_bytes(w.try_into().unwrap()))
     }
-    fn sample(&mut self, _handle: u32, _u: f32, _v: f32) -> [f32; 4] {
-        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            crate::warn!("GPU compute: texture sampling not emulated yet (reads zero)");
+    fn sample(&mut self, handle: u32, u: f32, v: f32) -> [f32; 4] {
+        if !self.textures.contains_key(&handle) {
+            let (tic, tsc, slot) = self.launch.tex;
+            let raw = self.cbuf(slot, handle);
+            let mem = &mut *self.mem;
+            let t = super::gpu3d::texture_for(&mut |va, out| mem.read(va, out), tic, tsc, raw).map(std::sync::Arc::new);
+            if t.is_none() {
+                static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    crate::warn!("GPU compute: texture handle {:#x} (slot {} offset {:#x}) not decodable; it reads zero", raw, slot, handle);
+                }
+            }
+            self.textures.insert(handle, t);
         }
-        [0.0; 4]
+        self.textures[&handle].as_ref().map_or([0.0; 4], |t| t.sample(u, v))
     }
     fn global(&mut self, addr: u64, out: &mut [u8]) {
         self.mem.read(addr, out);
@@ -231,6 +247,7 @@ pub fn run(mem: &mut dyn GpuMem, launch: &Launch, prog: &Program) -> u64 {
     let [gx, gy, gz] = launch.grid.map(|d| d.max(1));
     let [bx, by, bz] = launch.block.map(|d| d.max(1));
     let mut cbufs: [Option<Vec<u8>>; 18] = Default::default();
+    let mut textures = std::collections::HashMap::new();
     let mut threads = 0u64;
     let mut clock = 0u64;
     for cz in 0..gz {
@@ -262,6 +279,7 @@ pub fn run(mem: &mut dyn GpuMem, launch: &Launch, prog: &Program) -> u64 {
                             ctaid: [cx, cy, cz],
                             lane: n as u32 % 32,
                             clock,
+                            textures: &mut textures,
                         };
                         match shader::run_to_barrier(&mut lane.t, prog, &mut io, &mut lane.cur, STEP_LIMIT) {
                             Stop::Barrier => live = true,

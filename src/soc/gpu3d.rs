@@ -471,7 +471,7 @@ pub fn program_code(code: &[u8]) -> Vec<(usize, u64)> {
 
 /// A decoded texture (RGBA8) with its sampler state.
 #[derive(Clone)]
-struct Texture {
+pub(crate) struct Texture {
     /// Hash of the source data and sampler state (for draw memoization).
     hash: u64,
     /// GPU address of the texture data.
@@ -606,7 +606,6 @@ impl DrawIo<'_, '_> {
         let version = (w[2] >> 21) & 7;
         let width = (w[4] & 0xffff) + 1;
         let height = (w[5] & 0xffff) + 1;
-        let swz = [(w[0] >> 19) & 7, (w[0] >> 22) & 7, (w[0] >> 25) & 7, (w[0] >> 28) & 7];
         let block_linear = version == 3 || version == 4;
         let bh = 1 << ((w[3] >> 3) & 7);
         let pitch = (w[3] & 0xffff) << 5;
@@ -643,32 +642,7 @@ impl DrawIo<'_, '_> {
                 return Some(t.clone());
             }
         }
-        let mut rgba = vec![[0u8; 4]; (width * height) as usize];
-        for by in 0..blocks_h {
-            for bx in 0..blocks_w {
-                let o = if block_linear {
-                    block_linear_offset(bx * fmt.bytes, by, row_bytes.div_ceil(64), bh) as usize
-                } else {
-                    (by * pitch + bx * fmt.bytes) as usize
-                };
-                let Some(b) = data.get(o..o + fmt.bytes as usize) else { continue };
-                let texels = decode_block(format, b);
-                for ty in 0..bhp {
-                    for tx in 0..bw {
-                        let (x, y) = (bx * bw + tx, by * bhp + ty);
-                        if x < width && y < height {
-                            let c = texels[(ty * bw + tx) as usize];
-                            let pick = |src: u32| match src {
-                                2..=5 => c[src as usize - 2],
-                                6 | 7 => 255,
-                                _ => 0,
-                            };
-                            rgba[(y * width + x) as usize] = [pick(swz[0]), pick(swz[1]), pick(swz[2]), pick(swz[3])];
-                        }
-                    }
-                }
-            }
-        }
+        let rgba = decode_rgba(&w, &data)?;
         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
             crate::info!("GPU: texture {}x{} format {:#x} at {:#x} ({})", width, height, format, va, if block_linear { "block linear" } else { "pitch" });
@@ -693,6 +667,105 @@ impl DrawIo<'_, '_> {
         self.tex_store.insert(key, (hash, t.clone(), pages));
         Some(t)
     }
+}
+
+/// Where a texture header's data is and how big it is: (GPU VA, bytes).
+fn tic_layout(w: &[u32; 8]) -> Option<(u64, u64)> {
+    let va = (w[2] as u64 & 0xffff) << 32 | w[1] as u64;
+    let fmt = TexFormat::of(w[0] & 0x7f)?;
+    let (width, height) = ((w[4] & 0xffff) + 1, (w[5] & 0xffff) + 1);
+    let (bw, bhp) = fmt.block;
+    let (blocks_w, blocks_h) = (width.div_ceil(bw), height.div_ceil(bhp));
+    let row_bytes = blocks_w * fmt.bytes;
+    let version = (w[2] >> 21) & 7;
+    let size = if version == 3 || version == 4 {
+        let bh = 1u64 << ((w[3] >> 3) & 7);
+        row_bytes.div_ceil(64) as u64 * 512 * bh * (blocks_h as u64).div_ceil(8 * bh)
+    } else {
+        ((w[3] & 0xffff) << 5) as u64 * blocks_h as u64
+    };
+    (va != 0 && size != 0 && size <= 64 << 20).then_some((va, size))
+}
+
+/// The texels of a texture (header words `w`, its `data`) as RGBA, with
+/// the header's component swizzle applied.
+fn decode_rgba(w: &[u32; 8], data: &[u8]) -> Option<Vec<[u8; 4]>> {
+    let format = w[0] & 0x7f;
+    let fmt = TexFormat::of(format)?;
+    let (width, height) = ((w[4] & 0xffff) + 1, (w[5] & 0xffff) + 1);
+    let swz = [(w[0] >> 19) & 7, (w[0] >> 22) & 7, (w[0] >> 25) & 7, (w[0] >> 28) & 7];
+    let version = (w[2] >> 21) & 7;
+    let block_linear = version == 3 || version == 4;
+    let bh = 1 << ((w[3] >> 3) & 7);
+    let pitch = (w[3] & 0xffff) << 5;
+    let (bw, bhp) = fmt.block;
+    let (blocks_w, blocks_h) = (width.div_ceil(bw), height.div_ceil(bhp));
+    let row_bytes = blocks_w * fmt.bytes;
+    let mut rgba = vec![[0u8; 4]; (width * height) as usize];
+    for by in 0..blocks_h {
+        for bx in 0..blocks_w {
+            let o = if block_linear {
+                block_linear_offset(bx * fmt.bytes, by, row_bytes.div_ceil(64), bh) as usize
+            } else {
+                (by * pitch + bx * fmt.bytes) as usize
+            };
+            let Some(b) = data.get(o..o + fmt.bytes as usize) else { continue };
+            let texels = decode_block(format, b);
+            for ty in 0..bhp {
+                for tx in 0..bw {
+                    let (x, y) = (bx * bw + tx, by * bhp + ty);
+                    if x < width && y < height {
+                        let c = texels[(ty * bw + tx) as usize];
+                        let pick = |src: u32| match src {
+                            2..=5 => c[src as usize - 2],
+                            6 | 7 => 255,
+                            _ => 0,
+                        };
+                        rgba[(y * width + x) as usize] = [pick(swz[0]), pick(swz[1]), pick(swz[2]), pick(swz[3])];
+                    }
+                }
+            }
+        }
+    }
+    Some(rgba)
+}
+
+/// The texture pools and handle slot of an engine's registers (at the same
+/// place in the 3D and compute classes): (texture headers, samplers, the
+/// constant buffer slot holding shaders' texture handles).
+pub(crate) fn texture_pools(regs: &[u32]) -> (u64, u64, u32) {
+    (
+        (regs[TEX_HEADER] as u64) << 32 | regs[TEX_HEADER + 1] as u64,
+        (regs[TEX_SAMPLER] as u64) << 32 | regs[TEX_SAMPLER + 1] as u64,
+        regs[BINDLESS_SLOT] & 0x1f,
+    )
+}
+
+/// The texture a shader's handle word names (header index [19:0], sampler
+/// index [31:20] in the pools at `tic_base` / `tsc_base`), read through
+/// `read` (GPU VA). For compute shaders; draws keep decoded textures
+/// across draws (`DrawIo::load_texture`).
+pub(crate) fn texture_for(read: &mut dyn FnMut(u64, &mut [u8]), tic_base: u64, tsc_base: u64, raw_handle: u32) -> Option<Texture> {
+    let (tic_id, tsc_id) = (raw_handle & 0xfffff, raw_handle >> 20);
+    let mut tic = [0u8; 32];
+    read(tic_base + tic_id as u64 * 32, &mut tic);
+    let mut tsc = [0u8; 32];
+    read(tsc_base + tsc_id as u64 * 32, &mut tsc);
+    let w: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(tic[i * 4..i * 4 + 4].try_into().unwrap()));
+    let s: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(tsc[i * 4..i * 4 + 4].try_into().unwrap()));
+    let (va, size) = tic_layout(&w)?;
+    let mut data = vec![0u8; size as usize];
+    read(va, &mut data);
+    let rgba = decode_rgba(&w, &data)?;
+    Some(Texture {
+        va,
+        hash: data_hash(&data) ^ data_hash(&tsc) ^ data_hash(&tic).rotate_left(17),
+        w: (w[4] & 0xffff) + 1,
+        h: (w[5] & 0xffff) + 1,
+        rgba,
+        linear: s[1] & 3 == 2,
+        wrap: [s[0] & 7, (s[0] >> 3) & 7],
+    })
 }
 
 /// Texture format layout: texels per block and bytes per block.
@@ -873,7 +946,7 @@ impl Texture {
         self.rgba[(y * self.w + x) as usize].map(|c| c as f32)
     }
 
-    fn sample(&self, u: f32, v: f32) -> [f32; 4] {
+    pub(crate) fn sample(&self, u: f32, v: f32) -> [f32; 4] {
         let (u, v) = (wrap(u, self.wrap[0]), wrap(v, self.wrap[1]));
         let (x, y) = (u * self.w as f32 - 0.5, v * self.h as f32 - 0.5);
         const UNIT: f32 = 1.0 / 255.0;
@@ -2241,6 +2314,39 @@ mod tests {
     }
 
     use super::*;
+
+    /// A 2x2 RGBA8 pitch texture through its header and sampler pools, as
+    /// compute shaders reach it.
+    #[test]
+    fn texture_for_decodes_and_samples() {
+        let mut mem: HashMap<u64, u8> = HashMap::default();
+        let mut put = |va: u64, data: &[u8]| {
+            for (k, &b) in data.iter().enumerate() {
+                mem.insert(va + k as u64, b);
+            }
+        };
+        let (tic_base, tsc_base, data_va) = (0x1_0000u64, 0x2_0000u64, 0x3_0000u64);
+        // Header 3: A8B8G8R8 (0x08), swizzle R G B A, pitch layout with a
+        // 32-byte row, 2x2.
+        let w0 = 0x08 | 2 << 19 | 3 << 22 | 4 << 25 | 5 << 28;
+        let tic: [u32; 8] = [w0, data_va as u32, 2 << 21, 1, 1, 1, 0, 0];
+        put(tic_base + 3 * 32, &tic.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        put(tsc_base + 32, &[0u8; 32]); // sampler 1: nearest
+        put(data_va, &[255, 0, 0, 255, 0, 255, 0, 255]);
+        put(data_va + 32, &[0, 0, 255, 255, 255, 255, 255, 128]);
+        let mut read = |va: u64, out: &mut [u8]| {
+            for (k, b) in out.iter_mut().enumerate() {
+                *b = mem.get(&(va + k as u64)).copied().unwrap_or(0);
+            }
+        };
+        let t = texture_for(&mut read, tic_base, tsc_base, 3 | 1 << 20).expect("texture");
+        assert_eq!((t.w, t.h), (2, 2));
+        assert_eq!(t.sample(0.25, 0.25), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(t.sample(0.75, 0.25), [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(t.sample(0.25, 0.75), [0.0, 0.0, 1.0, 1.0]);
+        let a = t.sample(0.75, 0.75)[3];
+        assert!((a - 128.0 / 255.0).abs() < 1e-6);
+    }
 
     #[test]
     fn near_clipping_cuts_at_the_eye() {
