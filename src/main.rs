@@ -57,6 +57,8 @@ EXECUTION:
     --mmio-latency <ticks>         extra ticks per BPMP register access (default 40)
     --no-jit                       interpret BPMP code instead of translating it
     --no-timer-skip                emulate busy-waits on the microsecond timer cycle by cycle
+    --no-realtime                  with --window: do not hold emulated time back to the
+                                   real clock (waits and idle time pass at once)
     --dram <MiB>                   DRAM size (default 4096)
     --break-bpmp <addr>            stop when the BPMP reaches addr
     --break-a64 <addr>             stop when any CCPLEX core reaches addr
@@ -150,6 +152,7 @@ struct Options {
     profile: bool,
     fb_raw: bool,
     window: bool,
+    no_realtime: bool,
     no_timer_skip: bool,
     no_jit: bool,
     trace_svc: bool,
@@ -196,6 +199,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         profile: false,
         fb_raw: false,
         window: false,
+        no_realtime: false,
         no_timer_skip: false,
         no_jit: false,
         trace_svc: false,
@@ -296,6 +300,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--profile" => o.profile = true,
             "--fb-raw" => o.fb_raw = true,
             "--window" => o.window = true,
+            "--no-realtime" => o.no_realtime = true,
             "--no-timer-skip" => o.no_timer_skip = true,
             "--no-jit" => o.no_jit = true,
             "--trace-svc" => o.trace_svc = true,
@@ -830,6 +835,12 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
     // Settings menu state: emulation paused, speed shown in the bar (and
     // the last speed sample: host time, emulated µs, display frames).
     let mut paused = false;
+    // With a window, emulated time does not run ahead of the real clock:
+    // waits (boot splash, timers, idle frames) take as long as on the
+    // console. (real start, emulated µs then); re-based when the emulator
+    // falls far behind, so it does not race to catch up afterwards.
+    let realtime = window.is_some() && !o.no_realtime;
+    let mut pace = (std::time::Instant::now(), m.bus.clock.us());
     let mut show_speed = false;
     let mut speed_sample = (std::time::Instant::now(), 0u64, 0u64);
     let mut speed_text = String::new();
@@ -957,9 +968,24 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
         let step = if window.is_some() { 500_000 } else { 1_000_000 };
         let limit = m.total_instructions() + step;
         let limit = o.max_instr.map_or(limit, |max| limit.min(max));
-        let r = if paused {
-            // Paused from the menu: the window stays responsive.
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        let ahead_us = if realtime && !paused {
+            let real = pace.0.elapsed().as_micros() as i64;
+            let emu = m.bus.clock.us() as i64 - pace.1 as i64;
+            if real - emu > 250_000 {
+                pace = (std::time::Instant::now(), m.bus.clock.us());
+            }
+            emu - real
+        } else {
+            0
+        };
+        let r = if paused || ahead_us > 2_000 {
+            // Paused from the menu, or ahead of the real clock: wait a
+            // little; the window stays responsive.
+            let ms = if paused { 10 } else { (ahead_us / 1000).clamp(1, 10) as u64 };
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            if paused {
+                pace = (std::time::Instant::now(), m.bus.clock.us());
+            }
             StopReason::InstructionLimit
         } else {
             m.run(Some(limit))
