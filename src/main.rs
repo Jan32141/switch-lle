@@ -1406,6 +1406,38 @@ fn main() -> ExitCode {
             reg_pa.push(pas);
         }
     }
+    // SL_DUMP_PC: each running core's registers and the code around its
+    // pc, to see where software spins (match the words against a binary).
+    if std::env::var_os("SL_DUMP_PC").is_some() {
+        for i in 0..m.cores.len() {
+            if m.cores[i].halted && m.cores[i].instructions == 0 {
+                continue;
+            }
+            let (pc, el, x) = (m.cores[i].pc, m.cores[i].el, m.cores[i].x);
+            eprintln!("     core{} registers:", i);
+            for (k, row) in x.chunks(4).enumerate() {
+                let line: Vec<String> = row.iter().enumerate().map(|(j, v)| format!("x{:<2}={:016x}", k * 4 + j, v)).collect();
+                eprintln!("       {}", line.join(" "));
+            }
+            let mut words = Vec::new();
+            for k in 0..48u64 {
+                let va = (pc & !3).wrapping_sub(96).wrapping_add(k * 4);
+                let w = m.cores[i]
+                    .translate_raw(&mut m.bus, va, switch_lle::cpu::a64::mmu::Access::Read, el)
+                    .ok()
+                    .map(|pa| {
+                        let mut b = [0u8; 4];
+                        m.bus.mem.read_bytes(pa, &mut b);
+                        u32::from_le_bytes(b)
+                    });
+                words.push(match w {
+                    Some(w) => format!("{:08x}", w),
+                    None => "--------".into(),
+                });
+            }
+            eprintln!("     core{} code from {:#x}: {}", i, (pc & !3).wrapping_sub(96), words.join(" "));
+        }
+    }
     for c in &m.cores {
         if c.instructions > 0 || !c.halted {
             eprintln!(
@@ -1483,7 +1515,7 @@ fn main() -> ExitCode {
         for w in 0..display::NUM_WINDOWS {
             if let Some(fb) = m.bus.dev.display[d].framebuffer(w) {
                 eprintln!(
-                    "     DC{} window {}{}: {}x{} @ {:#x} stride {} depth {}",
+                    "     DC{} window {}{}: {}x{} @ {:#x} stride {} depth {}, block height {:?}, source {}x{}{}",
                     ['A', 'B'][d],
                     ['A', 'B', 'C', 'D'][w],
                     if m.bus.dev.display[d].window_enabled(w) { "" } else { " (disabled)" },
@@ -1491,7 +1523,11 @@ fn main() -> ExitCode {
                     fb.height,
                     fb.addr,
                     fb.stride,
-                    fb.depth
+                    fb.depth,
+                    fb.block_height,
+                    fb.src_w,
+                    fb.src_h,
+                    if fb.scan_column { ", by column" } else { "" }
                 );
                 if std::env::var_os("SL_DC_DUMP").is_some() {
                     let r: Vec<String> = m.bus.dev.display[d].window_regs(w).iter().map(|(i, v)| format!("{:#x}={:#x}", i, v)).collect();

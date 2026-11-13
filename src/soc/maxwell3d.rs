@@ -690,6 +690,10 @@ impl Engines {
             return;
         };
         let code = mme.code.clone();
+        let log = std::env::var_os("SL_MME_LOG").is_some();
+        if log {
+            crate::info!("MME: ch {} macro {} at {:#x} params {:x?}", ch, idx, start, &params[..params.len().min(8)]);
+        }
         let mut r = [0u32; 8];
         r[1] = params.first().copied().unwrap_or(0);
         let mut next_param = 1usize;
@@ -702,9 +706,12 @@ impl Engines {
             let Some(&op) = code.get(pc) else { break };
             let base = pc;
             pc += 1;
+            // This instruction is a delay slot (of a branch or an exit).
+            let in_delay_slot = delayed.is_some() || exit_after_delay;
             if let Some(d) = delayed.take() {
                 pc = d;
             }
+            let mut branch_taken = false;
             let operation = op & 7;
             let result_op = (op >> 4) & 7;
             let is_exit = op & 0x80 != 0;
@@ -749,6 +756,7 @@ impl Engines {
                     // Branch: [4] on not-zero, [5] annul (no delay slot).
                     let taken = if (op >> 4) & 1 == 0 { src_a == 0 } else { src_a != 0 };
                     if taken {
+                        branch_taken = true;
                         let target = (base as i64 + imm as i32 as i64) as usize;
                         if (op >> 5) & 1 != 0 {
                             pc = target;
@@ -784,6 +792,9 @@ impl Engines {
                 }
                 for val in sends {
                     let m = (method_addr & 0xfff) as usize;
+                    if log {
+                        crate::info!("MME:   send {:#x} -> method {:#x}", val, m);
+                    }
                     self.write(ch, inst, sub, m, val);
                     let inc = (method_addr >> 12) & 0x3f;
                     method_addr = (method_addr & !0xfff) | ((m as u32 + inc) & 0xfff);
@@ -792,8 +803,10 @@ impl Engines {
             if exit_after_delay {
                 return;
             }
-            if is_exit {
-                // The exit has a delay slot.
+            // The exit has a delay slot. A taken branch ignores its exit
+            // bit (a conditional exit: exit only if the branch falls
+            // through), and so does an instruction in a delay slot.
+            if is_exit && !branch_taken && !in_delay_slot {
                 exit_after_delay = true;
             }
         }
@@ -874,6 +887,42 @@ mod tests {
         // The same clear again is skipped.
         e.method(0, 0, 0, CLEAR_BUFFERS as u32, 0x3c);
         assert!(e.actions.is_empty());
+    }
+
+    #[test]
+    /// deko3d's ClearColor macro (as its assembler emits it): a branch
+    /// with the exit bit set into a loop that sends CLEAR_BUFFERS once per
+    /// layer. A taken branch must not exit.
+    fn deko3d_clear_macro_clears_every_layer() {
+        let code = [
+            0x210C4212u32, // ei: r2 = target id << 4
+            0x00819215,    // ldr: r2 = RT(r2).array_mode (0x206)
+            0x00015097,    // *bnz r2 CommonClearLoop (exit if not taken)
+            0x019D0021,    // (delay slot) method address = CLEAR_BUFFERS
+            0x01230215,    // ClearDepthStencil: ...
+            0x00009097,
+            0x019D0021,
+            0xFFFFD211,    // CommonClearLoop: r2 -= 1
+            0x00000841,    // send r1
+            0xFFFF9097,    // *bnz r2 CommonClearLoop
+            0x01000911,    // (delay slot) r1 += 1 << layer shift
+        ];
+        let run = |layers: u32| {
+            let mut e = Engines::default();
+            e.method(0, 0, 0, MACRO_UPLOAD_ADDRESS as u32, 0);
+            for c in code {
+                e.method(0, 0, 0, MACRO_UPLOAD_DATA as u32, c);
+            }
+            e.method(0, 0, 0, MACRO_START_ADDR_BIND as u32, 0);
+            e.method(0, 0, 0, MACRO_START_ADDR as u32, 0);
+            e.method(0, 0, 0, 0x206, layers); // RT0 array mode: layers
+            e.method(0, 0, 0, MACRO_CALLS as u32, 0x3c);
+            e.flush(0, 0);
+            e.regs[&(0, 0)][CLEAR_BUFFERS]
+        };
+        // One layer: CLEAR_BUFFERS = 0x3c; two: the last write is layer 1.
+        assert_eq!(run(1), 0x3c);
+        assert_eq!(run(2), 0x3c + (1 << 10));
     }
 
     #[test]

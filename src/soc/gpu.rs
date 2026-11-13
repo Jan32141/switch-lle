@@ -483,6 +483,13 @@ fn clear_zeta(ctx: &mut Ctx, inst: u64, rt: &super::maxwell3d::RenderTarget, dep
     gpu_write(ctx, inst, rt.va, &buf);
 }
 
+/// SL_GPU_KICK_LOG: log channel kicks, their entries, syncpoint increments
+/// and semaphore releases.
+fn kick_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SL_GPU_KICK_LOG").is_some())
+}
+
 impl GpuBack {
     fn run_actions(&mut self, inst: u64, ctx: &mut Ctx) {
         for a in std::mem::take(&mut self.engines.actions) {
@@ -1058,6 +1065,9 @@ impl GpuBack {
         let Some(get_addr) = bar1_address(regs.bar1_block, userd + USERD_GP_GET, ctx, &mut self.bar1_seen) else { return };
         let mut get = rd32(ctx, get_addr) % entries;
         let put = put % entries;
+        if kick_log() {
+            crate::info!("GPU kick: channel {} entries {}..{} of {}", ch, get, put, entries);
+        }
         while get != put {
             let mut e = [0u8; 8];
             if let Some(a) = gmmu_translate(ctx, inst, gp_base + get as u64 * 8) {
@@ -1067,6 +1077,9 @@ impl GpuBack {
             let w1 = u32::from_le_bytes(e[4..8].try_into().unwrap());
             let pb = (w0 & !3) as u64 | ((w1 & 0xff) as u64) << 32;
             let words = (w1 >> 10) & 0x1f_ffff;
+            if kick_log() {
+                crate::info!("GPU kick:   entry {:#x} {} words (flags {:#x})", pb, words, w1 & 0x8000_0300);
+            }
             self.run_pushbuffer(ch, inst, pb, words, ctx);
             get = (get + 1) % entries;
         }
@@ -1146,7 +1159,12 @@ impl GpuBack {
                 }
             }
             // SyncptAction: [11:0] syncpoint, [20] increment.
-            ENGINE_SYNCPT_ACTION if v & (1 << 20) != 0 => self.syncpt_incrs.push(v & 0xfff),
+            ENGINE_SYNCPT_ACTION if v & (1 << 20) != 0 => {
+                if kick_log() {
+                    crate::info!("GPU kick:   channel {} syncpoint {} increment", ch, v & 0xfff);
+                }
+                self.syncpt_incrs.push(v & 0xfff)
+            }
             // SetReportSemaphore D: [1:0] operation (0 release), [28] one word
             // (else four words: payload, 0, 64-bit timestamp).
             ENGINE_REPORT_SEMAPHORE_D if v & 3 == 0 => {
@@ -1159,7 +1177,11 @@ impl GpuBack {
                     data.extend_from_slice(&0u32.to_le_bytes());
                     data.extend_from_slice(&ns.to_le_bytes());
                 }
-                if let Some(a) = gmmu_translate(ctx, inst, va) {
+                let a = gmmu_translate(ctx, inst, va);
+                if kick_log() {
+                    crate::info!("GPU kick:   channel {} semaphore release {:#x} = {} (PA {:x?})", ch, va, payload, a);
+                }
+                if let Some(a) = a {
                     dma_write(ctx, a, &data);
                 }
             }
