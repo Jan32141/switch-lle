@@ -220,7 +220,7 @@ impl Core {
                             "pc {:#x} svc {:#04x} x0={:#x} x1={:#x} x2={:#x} x3={:#x}{}",
                             self.cur_pc, imm, self.x[0], self.x[1], self.x[2], self.x[3], short
                         );
-                        super::svcstate::record(asid, self.tpidrro_el0, bus.clock.us(), line);
+                        super::svcstate::record(asid, self.tpidrro_el0, bus.clock.us(), self.ttbr0[1], self.cur_pc, line);
                     }
                     if traced {
                         crate::info!(

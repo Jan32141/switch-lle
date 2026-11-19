@@ -1572,6 +1572,17 @@ fn main() -> ExitCode {
     if switch_lle::cpu::a64::svcstate::enabled() {
         switch_lle::cpu::a64::svcstate::report(m.bus.clock.us());
     }
+    // SL_DUMP_ASID=<asid>[,<asid>..] with SL_DUMP_MODULE=<dir> and
+    // SL_SVC_STATE=1: save the module of those processes (the one holding
+    // the code of their last system call), whatever the cores run now.
+    if let (Ok(list), Ok(dir)) = (std::env::var("SL_DUMP_ASID"), std::env::var("SL_DUMP_MODULE")) {
+        for a in list.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()) {
+            match switch_lle::cpu::a64::svcstate::space(a) {
+                Some((ttbr0, pc)) => dump_module(&mut m, ttbr0, pc, &format!("{}/asid{:x}", dir, a)),
+                None => eprintln!("     asid {:#x}: no system call seen (needs SL_SVC_STATE=1)", a),
+            }
+        }
+    }
     if m.adsp_running {
         let a = &m.adsp;
         eprintln!(
@@ -1725,6 +1736,42 @@ fn main() -> ExitCode {
 
 /// Atmosphère leaves a fatal error report ("AFE2"/"AFE1") in IRAM or TZRAM
 /// before it reboots to show it: print the first one found.
+/// Save the user module that holds `pc` in the address space `ttbr0`
+/// (read through core 0 with its TTBR0_EL1 switched for the walk).
+fn dump_module(m: &mut switch_lle::machine::Machine, ttbr0: u64, pc: u64, stem: &str) {
+    use switch_lle::cpu::a64::mmu::Access;
+    let c = 0;
+    let saved = m.cores[c].ttbr0[1];
+    m.cores[c].ttbr0[1] = ttbr0;
+    let read_page = |m: &mut switch_lle::machine::Machine, va: u64| -> Option<Vec<u8>> {
+        let pa = m.cores[c].translate_raw(&mut m.bus, va, Access::Read, 0).ok()?;
+        let mut b = vec![0u8; 0x1000];
+        m.bus.mem.read_bytes(pa, &mut b);
+        Some(b)
+    };
+    let start = pc & !0xfff;
+    let mut lo = start;
+    while lo > start.saturating_sub(64 << 20) && read_page(m, lo - 0x1000).is_some() {
+        lo -= 0x1000;
+    }
+    let mut img = Vec::new();
+    let mut va = lo;
+    while va < lo + (32 << 20) {
+        let Some(p) = read_page(m, va) else { break };
+        img.extend_from_slice(&p);
+        va += 0x1000;
+    }
+    m.cores[c].ttbr0[1] = saved;
+    if let Some(d) = std::path::Path::new(stem).parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let path = format!("{}_{:x}.bin", stem, lo);
+    match std::fs::write(&path, &img) {
+        Ok(()) => eprintln!("     module at {:#x} saved to {} ({} KiB)", lo, path, img.len() >> 10),
+        Err(e) => eprintln!("     module at {:#x} not saved: {}", lo, e),
+    }
+}
+
 fn report_ams_fatal(m: &switch_lle::machine::Machine) {
     for (base, ram) in [(0x4000_0000u64, &m.bus.mem.iram.data), (0x7c01_0000, &m.bus.mem.tzram.data)] {
         let w32 = |o: usize| ram.get(o..o + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));

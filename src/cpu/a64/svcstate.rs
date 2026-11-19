@@ -20,6 +20,8 @@ struct State {
     names: HashMap<u64, String>,
     /// CreateProcess names whose process has not made a call yet
     pending: VecDeque<String>,
+    /// asid -> (TTBR0_EL1, pc of its last call): to read its memory later
+    spaces: HashMap<u64, (u64, u64)>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -43,9 +45,10 @@ pub fn created(name: &str) {
 }
 
 /// A thread made a system call (`line` describes it).
-pub fn record(asid: u64, thread: u64, now_us: u64, line: String) {
+pub fn record(asid: u64, thread: u64, now_us: u64, ttbr0: u64, pc: u64, line: String) {
     let mut g = STATE.lock().unwrap();
     let s = g.get_or_insert_with(State::default);
+    s.spaces.insert(asid, (ttbr0, pc));
     if !s.names.contains_key(&asid) {
         // Initial processes run before any CreateProcess.
         let n = s.pending.pop_front().unwrap_or_default();
@@ -55,6 +58,12 @@ pub fn record(asid: u64, thread: u64, now_us: u64, line: String) {
     e.line = line;
     e.at_us = now_us;
     e.calls += 1;
+}
+
+/// The page table base and a code address of an address space seen so far.
+pub fn space(asid: u64) -> Option<(u64, u64)> {
+    let g = STATE.lock().unwrap();
+    g.as_ref().and_then(|s| s.spaces.get(&asid).copied())
 }
 
 pub fn name_of(asid: u64) -> String {
