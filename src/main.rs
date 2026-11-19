@@ -1453,6 +1453,23 @@ fn main() -> ExitCode {
                 });
             }
             eprintln!("     core{} code from {:#x}: {}", i, (pc & !3).wrapping_sub(96), words.join(" "));
+            // The caller chain from the frame records (x29), for user code.
+            if el == 0 {
+                let mut chain = vec![format!("{:#x}", x[30])];
+                let mut fp = x[29];
+                for _ in 0..16 {
+                    let Ok(pa) = m.cores[i].translate_raw(&mut m.bus, fp, switch_lle::cpu::a64::mmu::Access::Read, 0) else { break };
+                    let mut f = [0u8; 16];
+                    m.bus.mem.read_bytes(pa, &mut f);
+                    let lr = u64::from_le_bytes(f[8..16].try_into().unwrap());
+                    if fp == 0 || lr == 0 {
+                        break;
+                    }
+                    chain.push(format!("{:#x}", lr));
+                    fp = u64::from_le_bytes(f[0..8].try_into().unwrap());
+                }
+                eprintln!("     core{} callers: {}", i, chain.join(" "));
+            }
             // Which program user code belongs to: module path strings
             // ("....nss") in the mapped memory around it.
             let user_pc = if el == 0 { Some(pc) } else if m.cores[i].spsr[1] & 0xf == 0 { Some(m.cores[i].elr[1]) } else { None };
