@@ -25,6 +25,8 @@ keys=local/prod.keys
 [ -e "$keys" ] || keys=local/dev.keys
 fuses=""
 [ -e local/fuse_cached.bin ] && fuses="--fuses local/fuse_cached.bin"
+# Dev keys without a fuse dump: tell the emulator it is a dev unit.
+[ -z "$fuses" ] && [ "$keys" = local/dev.keys ] && fuses="--dev"
 # shellcheck disable=SC2086
 exec target/release/switch-lle rcm local/fusee.bin --sd local/sd.img \
   --boot0 local/BOOT0.bin --boot1 local/BOOT1.bin $emmc $fuses \

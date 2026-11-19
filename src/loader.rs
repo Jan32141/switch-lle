@@ -44,6 +44,9 @@ pub struct Config {
     pub keyslots: Vec<(usize, Vec<u8>)>,
     /// Fuse cache words to override (offset from 0x7000F800, value).
     pub fuse_overrides: Vec<(u32, u32)>,
+    /// A development unit (dev kit): its fuses read as development, so the
+    /// boot chain uses the dev key set. A fuse dump decides this itself.
+    pub dev_unit: bool,
     /// APB_MISC_PP_STRAPPING_OPT_A (boot select / recovery straps).
     pub straps: Option<u32>,
     /// A `prod.keys`-style key file (name = hex) for console keys the
@@ -117,6 +120,10 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
         let data = read(f)?;
         m.bus.dev.fuse.load_cache_dump(&data);
         crate::info!("loaded fuse cache dump ({} bytes)", data.len());
+    }
+    if cfg.dev_unit && cfg.fuses.is_none() {
+        m.bus.dev.fuse.set_development(true);
+        crate::info!("fuses: development unit");
     }
     for &(off, v) in &cfg.fuse_overrides {
         m.bus.dev.fuse.set_cache(off, v);

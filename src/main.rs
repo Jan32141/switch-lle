@@ -35,6 +35,9 @@ STORAGE / CONSOLE DATA (all are your own dumps):
     --fresh                        with --nand <dir>: start without the console's saved
                                    writes (<dir>/saved_writes.bin) and do not save them
     --fuses <file>                 fuse cache dump (0x7000F900.., 0x300 bytes)
+    --dev                          a development unit (dev kit): fuses read as
+                                   development, for dev keys and a dev NAND
+                                   (without --fuses)
     --keyslot <n>=<hex>            preload an SE AES key slot
     --keys <prod.keys>             console keys (Lockpick_RCM format) for secrets the
                                    emulator cannot derive: secure_boot_key, tsec_key,
@@ -234,6 +237,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--writable" => cfg.writable_storage = true,
             "--fresh" => cfg.fresh_nand = true,
             "--fuses" => cfg.fuses = Some(next(&mut it, &a)?.into()),
+            "--dev" => cfg.dev_unit = true,
             "--rcm-bootrom" => cfg.bootrom_for_rcm = Some(next(&mut it, &a)?.into()),
             "--mariko" => cfg.mariko = true,
             "--fuse" => {
