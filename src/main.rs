@@ -1490,6 +1490,23 @@ fn main() -> ExitCode {
                 for t in &names {
                     eprintln!("       {:?}", t);
                 }
+                // SL_DUMP_MODULE=<dir>: save the whole mapping (code and
+                // read-only data) for disassembly, as core<n>_<va>.bin.
+                if let Ok(dir) = std::env::var("SL_DUMP_MODULE") {
+                    let mut img = Vec::new();
+                    let mut va = lo;
+                    while va < lo + (32 << 20) {
+                        let Some(page) = read_page(va) else { break };
+                        img.extend_from_slice(&page);
+                        va += 0x1000;
+                    }
+                    let _ = std::fs::create_dir_all(&dir);
+                    let path = format!("{}/core{}_{:x}.bin", dir, i, lo);
+                    match std::fs::write(&path, &img) {
+                        Ok(()) => eprintln!("     core{} module saved to {} ({} KiB)", i, path, img.len() >> 10),
+                        Err(e) => eprintln!("     core{} module not saved: {}", i, e),
+                    }
+                }
             }
             // In the kernel on behalf of user code: where that code was
             // (ELR_EL1 with SPSR_EL1 saying EL0) and its address space.
