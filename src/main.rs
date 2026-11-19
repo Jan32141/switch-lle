@@ -1537,7 +1537,14 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            if c.el == 0 && switch_lle::cpu::a64::svcstate::enabled() {
+                let asid = c.ttbr0[1] >> 48;
+                eprintln!("       runs asid {:#x} {}", asid, switch_lle::cpu::a64::svcstate::name_of(asid));
+            }
         }
+    }
+    if switch_lle::cpu::a64::svcstate::enabled() {
+        switch_lle::cpu::a64::svcstate::report(m.bus.clock.us());
     }
     if m.adsp_running {
         let a = &m.adsp;

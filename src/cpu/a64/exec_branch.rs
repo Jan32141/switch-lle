@@ -96,7 +96,9 @@ impl Core {
                         self.stopped = true;
                     }
                 }
-                if self.trace_svc && self.el == 0 && self.trace_svc_asid.is_none_or(|a| a == self.ttbr0[1] >> 48) {
+                let traced = self.trace_svc && self.el == 0 && self.trace_svc_asid.is_none_or(|a| a == self.ttbr0[1] >> 48);
+                let remember = self.el == 0 && super::svcstate::enabled();
+                if traced || remember {
                     let asid = self.ttbr0[1] >> 48;
                     let mut extra = String::new();
                     if imm == 0x27 {
@@ -116,6 +118,9 @@ impl Core {
                             let end = b[..12].iter().position(|&c| c == 0).unwrap_or(12);
                             let tid = u64::from_le_bytes(b[0x10..0x18].try_into().unwrap());
                             extra = format!(" \"{}\" program {:016x}", String::from_utf8_lossy(&b[..end]), tid);
+                            if remember {
+                                super::svcstate::created(&String::from_utf8_lossy(&b[..end]));
+                            }
                         }
                     } else if (imm == 0x1c || imm == 0x18 && self.x[2] == 0) && self.x[3] == u64::MAX {
                         // A wait without timeout: who waits (frame chain).
@@ -209,24 +214,34 @@ impl Core {
                             }
                         }
                     }
-                    crate::info!(
-                        "SVC core{} asid {:#x} t{:x} pc {:#x} svc {:#04x} x0={:#x} x1={:#x} x2={:#x} x3={:#x}{}",
-                        self.id,
-                        asid,
-                        self.tpidrro_el0 & 0xffff_ffff,
-                        self.cur_pc,
-                        imm,
-                        self.x[0],
-                        self.x[1],
-                        self.x[2],
-                        self.x[3],
-                        extra
-                    );
-                    let pend = (asid, imm, self.cur_pc);
-                    if self.pending_svc.len() >= 256 {
-                        self.pending_svc.remove(0);
+                    if remember {
+                        let short = extra.split(" tls ").next().unwrap_or("").to_string();
+                        let line = format!(
+                            "pc {:#x} svc {:#04x} x0={:#x} x1={:#x} x2={:#x} x3={:#x}{}",
+                            self.cur_pc, imm, self.x[0], self.x[1], self.x[2], self.x[3], short
+                        );
+                        super::svcstate::record(asid, self.tpidrro_el0, bus.clock.us(), line);
                     }
-                    self.pending_svc.push(pend);
+                    if traced {
+                        crate::info!(
+                            "SVC core{} asid {:#x} t{:x} pc {:#x} svc {:#04x} x0={:#x} x1={:#x} x2={:#x} x3={:#x}{}",
+                            self.id,
+                            asid,
+                            self.tpidrro_el0 & 0xffff_ffff,
+                            self.cur_pc,
+                            imm,
+                            self.x[0],
+                            self.x[1],
+                            self.x[2],
+                            self.x[3],
+                            extra
+                        );
+                        let pend = (asid, imm, self.cur_pc);
+                        if self.pending_svc.len() >= 256 {
+                            self.pending_svc.remove(0);
+                        }
+                        self.pending_svc.push(pend);
+                    }
                 }
                 let target = if self.el == 0 { self.default_sync_target() } else { self.el };
                 let esr = ((ec::SVC64 as u64) << 26) | (1 << 25) | imm as u64;

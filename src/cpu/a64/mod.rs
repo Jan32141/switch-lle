@@ -10,6 +10,7 @@
 //!   plus the AES/SHA/PMULL crypto extension.
 
 pub mod ipcnames;
+pub mod svcstate;
 mod exec_branch;
 mod exec_dp;
 mod exec_ldst;
