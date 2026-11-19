@@ -441,7 +441,7 @@ mod imp {
         /// Run up to about `n` instructions (blocks run to their end), with
         /// the same contract as `Core::run`.
         pub fn run(&mut self, core: &mut Core, bus: &mut Bus, n: u64) -> u64 {
-            if core.trace || core.trace_el0.is_some() || !core.breakpoints.is_empty() || !core.watch.is_empty()
+            if core.trace || core.trace_el0.is_some() || !core.watch.is_empty()
                 || core.trace_el0_at.is_some_and(|(pc, _)| {
                     pc != 0 || crate::soc::brcm_fw::TRACE_REQUESTED.load(std::sync::atomic::Ordering::Relaxed)
                 })
@@ -452,6 +452,8 @@ mod imp {
             let hooks: Vec<u64> = core
                 .tracepoints
                 .iter()
+                // Breakpoints too: translated code runs up to them.
+                .chain(core.breakpoints.iter())
                 .chain(core.dumps.iter().map(|d| &d.0))
                 .chain(crate::cpu::a64::alloc_hack::pcs())
                 .chain(crate::cpu::a64::alloc_hack::skip_pcs())
