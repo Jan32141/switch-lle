@@ -435,7 +435,8 @@ impl Machine {
         let mut n = 0;
         while n < self.slice {
             let k = self.run_core(i, chunk().min(self.slice - n));
-            if k == 0 {
+            // Stopped on a breakpoint: running it again would step past.
+            if k == 0 || self.cores[i].hit_breakpoint {
                 break;
             }
             n += k;

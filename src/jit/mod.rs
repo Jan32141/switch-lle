@@ -355,6 +355,12 @@ mod imp {
             if pc & 3 != 0 {
                 return None;
             }
+            // No block (nor fast-table entry, which translated code jumps
+            // through) at or just before a breakpoint: the interpreter
+            // steps there and stops on it.
+            if core.breakpoints.iter().any(|&t| t.wrapping_sub(pc) < (a64::MAX_BLOCK * 4) as u64) {
+                return None;
+            }
             let mode = core.el | (core.spsel as u8) << 2;
             let slot = (((pc >> 2) ^ (pc >> 16) ^ (pc >> 30)) as usize) & (FAST_ENTRIES - 1);
             let f = self.fast[core.id & 3][slot];
@@ -515,6 +521,11 @@ mod imp {
                 let window = (a64::MAX_BLOCK * 4) as u64;
                 if !hooks.is_empty() && hooks.iter().any(|&t| t.wrapping_sub(core.pc) < window) {
                     done += core.run(bus, 1);
+                    if core.hit_breakpoint {
+                        // Stopped on it: hand back to the machine (another
+                        // step here would clear it and run on).
+                        break;
+                    }
                     continue;
                 }
                 let el = core.el as usize & 3;

@@ -475,6 +475,28 @@ fn a64_calls_and_returns_through_the_jump_table() {
 }
 
 #[test]
+fn a64_breakpoint_stops_translated_code() {
+    // mov x9, #50; loop: bl f; subs x9, x9, #1; b.ne loop; hlt #0;
+    // 200 nops; f: add x10, x10, #3; ret  (the breakpoint is on f, out
+    // of reach of the loop's blocks, which get translated)
+    let mut code = vec![0xd280_0649, 0x9400_00cc, 0xf100_0529, 0x54ff_ffc1, 0xd440_0000];
+    code.extend(std::iter::repeat_n(0xd503_201f, 200));
+    code.extend([0x9100_114a, 0xd65f_03c0]);
+    let f = A64_BASE + 205 * 4;
+    for jit in [false, true] {
+        let mut m = a64_setup(&code, 1, jit, false);
+        m.cores[0].breakpoints = vec![f];
+        let r = m.run(Some(100_000));
+        assert!(matches!(r, StopReason::Breakpoint(_)), "jit {}: {:?}", jit, r);
+        assert_eq!(m.cores[0].pc, f, "jit {}", jit);
+        assert_eq!(m.cores[0].x[9], 50, "jit {}: stopped on the first call", jit);
+        if jit {
+            assert!(m.a64_jit.as_ref().unwrap().blocks_compiled > 0, "nothing was translated");
+        }
+    }
+}
+
+#[test]
 fn a64_stores_with_a_reservation_armed() {
     // ldxr x5, [x1]; str x6, [x2] (other granule: fast path);
     // stxr w7, x8, [x1] (succeeds); ldxr x9, [x1]; str x10, [x1] (the
@@ -706,3 +728,4 @@ fn a64_spinlock_hints_and_daif_match_interpreter() {
         a64_compare(&code, seed, false);
     }
 }
+
