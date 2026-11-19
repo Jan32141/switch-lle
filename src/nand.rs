@@ -400,6 +400,47 @@ pub fn seal_late_keys(s: &mut Storage, keys: &HashMap<String, Vec<u8>>, lotus: O
     Ok(())
 }
 
+/// Replace ConfigurationId1 (the board name, such as "SDEV_00_02_00_00")
+/// in the PRODINFO of `nand`, with its CRC and the body hash. An SDEV's
+/// tma waits for the PCIe host bridge FPGA the emulator does not have;
+/// another name makes it use USB like other development units.
+pub fn set_configuration_id(nand: &mut Storage, keys: Option<&HashMap<String, Vec<u8>>>, id: &str) -> Result<String, String> {
+    let (_, off, _) = LAYOUT.iter().find(|(n, ..)| *n == "PRODINFO").ok_or("no PRODINFO")?;
+    let mut cal = vec![0u8; 0x8000];
+    nand.read_at(*off, &mut cal);
+    let xts = if &cal[..4] == b"CAL0" {
+        None
+    } else {
+        let bis = keys.and_then(|k| k.get("bis_key_00")).filter(|k| k.len() == 32).ok_or("PRODINFO is encrypted and bis_key_00 is missing")?;
+        let x = Xts::new(bis);
+        for (i, sector) in cal.chunks_mut(BIS_SECTOR as usize).enumerate() {
+            x.decrypt_sector(i as u64, sector);
+        }
+        if &cal[..4] != b"CAL0" {
+            return Err("PRODINFO does not decrypt with bis_key_00".into());
+        }
+        Some(x)
+    };
+    let body = u32::from_le_bytes(cal[8..12].try_into().unwrap()) as usize;
+    if body == 0 || 0x40 + body > cal.len() || id.len() > 0x1e {
+        return Err("unexpected PRODINFO layout or name too long".into());
+    }
+    let old = String::from_utf8_lossy(&cal[0x40..0x5e]).trim_end_matches('\0').to_string();
+    cal[0x40..0x5e].fill(0);
+    cal[0x40..0x40 + id.len()].copy_from_slice(id.as_bytes());
+    crate::prodinfo::write_crc(&mut cal, 0x40, 0x20);
+    let h = crate::crypto::sha::sha256(&cal[0x40..0x40 + body]);
+    cal[0x20..0x40].copy_from_slice(&h);
+    crate::prodinfo::write_crc(&mut cal, 0, 0x20);
+    if let Some(x) = xts {
+        for (i, sector) in cal.chunks_mut(BIS_SECTOR as usize).enumerate() {
+            x.encrypt_sector(i as u64, sector);
+        }
+    }
+    nand.write_at(*off, &cal);
+    Ok(old)
+}
+
 /// The device id in the PRODINFO of `nand` (from the "NX<16 hex>-0" id in
 /// the ECC B233 device certificate), decrypting it with bis_key_00 when it
 /// is stored encrypted. Exosphère checks sealed calibration keys against
@@ -619,6 +660,23 @@ mod tests {
 #[cfg(test)]
 mod fat12_tests {
     use super::*;
+
+    #[test]
+    fn configuration_id_is_replaced_with_crc_and_hash() {
+        let (_, off, _) = LAYOUT.iter().find(|(n, ..)| *n == "PRODINFO").unwrap();
+        let mut s = Storage::Memory(vec![0; *off as usize + 0x8000]);
+        let mut cal = vec![0u8; 0x8000];
+        cal[..4].copy_from_slice(b"CAL0");
+        cal[8..12].copy_from_slice(&0x7fc0u32.to_le_bytes());
+        cal[0x40..0x50].copy_from_slice(b"SDEV_00_02_00_00");
+        s.write_at(*off, &cal);
+        let old = set_configuration_id(&mut s, None, "EDEV_00_01_00_00").unwrap();
+        assert_eq!(old, "SDEV_00_02_00_00");
+        s.read_at(*off, &mut cal);
+        assert_eq!(&cal[0x40..0x50], b"EDEV_00_01_00_00");
+        assert_eq!(crate::prodinfo::crc16(&cal[0x40..0x5e]).to_le_bytes(), [cal[0x5e], cal[0x5f]]);
+        assert_eq!(crate::crypto::sha::sha256(&cal[0x40..0x40 + 0x7fc0])[..], cal[0x20..0x40]);
+    }
 
     #[test]
     fn empty_fat12_layout() {

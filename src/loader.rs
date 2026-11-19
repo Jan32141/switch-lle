@@ -47,6 +47,9 @@ pub struct Config {
     /// A development unit (dev kit): its fuses read as development, so the
     /// boot chain uses the dev key set. A fuse dump decides this itself.
     pub dev_unit: bool,
+    /// Replace ConfigurationId1 (board name) in the NAND's PRODINFO for
+    /// this run (not saved): an SDEV's tma needs a host bridge FPGA.
+    pub config_id: Option<String>,
     /// APB_MISC_PP_STRAPPING_OPT_A (boot select / recovery straps).
     pub straps: Option<u32>,
     /// A `prod.keys`-style key file (name = hex) for console keys the
@@ -174,6 +177,12 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
             .as_ref()
             .filter(|_| !cfg.fresh_nand)
             .map(|dir| crate::soc::sdmmc::Journal::open(dir.join("saved_writes.bin"), &mut user));
+        if let Some(id) = &cfg.config_id {
+            match crate::nand::set_configuration_id(&mut user, keys.as_ref(), id) {
+                Ok(old) => crate::info!("PRODINFO: board name {:?} replaced by {:?} for this run", old, id),
+                Err(e) => crate::warn!("PRODINFO: board name not replaced ({})", e),
+            }
+        }
         if let Some((lotus, keys)) = gamecard_key {
             match crate::nand::seal_late_keys(&mut user, &keys, lotus) {
                 Ok(()) => crate::info!(

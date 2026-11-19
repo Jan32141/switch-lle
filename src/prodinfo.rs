@@ -317,7 +317,7 @@ fn unseal(master_key: &[u8; 16], gen_source: &[u8], seed: &[u8; 16], source_x: &
     ecb_decrypt(&k, source_y)
 }
 
-fn write_crc(cal: &mut [u8], off: usize, size: usize) {
+pub fn write_crc(cal: &mut [u8], off: usize, size: usize) {
     let crc = crc16(&cal[off..off + size - 2]);
     cal[off + size - 2..off + size].copy_from_slice(&crc.to_le_bytes());
 }

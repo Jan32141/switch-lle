@@ -38,6 +38,9 @@ STORAGE / CONSOLE DATA (all are your own dumps):
     --dev                          a development unit (dev kit): fuses read as
                                    development, for dev keys and a dev NAND
                                    (without --fuses)
+    --config-id <name>             board name (PRODINFO ConfigurationId1) for this
+                                   run, e.g. to run an SDEV NAND without its PCIe
+                                   host bridge: --config-id EDEV_00_01_00_00
     --keyslot <n>=<hex>            preload an SE AES key slot
     --keys <prod.keys>             console keys (Lockpick_RCM format) for secrets the
                                    emulator cannot derive: secure_boot_key, tsec_key,
@@ -238,6 +241,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--fresh" => cfg.fresh_nand = true,
             "--fuses" => cfg.fuses = Some(next(&mut it, &a)?.into()),
             "--dev" => cfg.dev_unit = true,
+            "--config-id" => cfg.config_id = Some(next(&mut it, &a)?),
             "--rcm-bootrom" => cfg.bootrom_for_rcm = Some(next(&mut it, &a)?.into()),
             "--mariko" => cfg.mariko = true,
             "--fuse" => {
