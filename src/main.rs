@@ -1440,6 +1440,29 @@ fn main() -> ExitCode {
                 });
             }
             eprintln!("     core{} code from {:#x}: {}", i, (pc & !3).wrapping_sub(96), words.join(" "));
+            // In the kernel on behalf of user code: where that code was
+            // (ELR_EL1 with SPSR_EL1 saying EL0) and its address space.
+            let (elr, spsr, asid) = (m.cores[i].elr[1], m.cores[i].spsr[1], m.cores[i].ttbr0[1] >> 48);
+            eprintln!("     core{} ELR_EL1 {:#x} SPSR_EL1 {:#x} ESR_EL1 {:#x} ASID {:#x}", i, elr, spsr, m.cores[i].esr[1], asid);
+            if el == 1 && spsr & 0xf == 0 {
+                let mut words = Vec::new();
+                for k in 0..32u64 {
+                    let va = (elr & !3).wrapping_sub(64).wrapping_add(k * 4);
+                    let w = m.cores[i]
+                        .translate_raw(&mut m.bus, va, switch_lle::cpu::a64::mmu::Access::Read, 0)
+                        .ok()
+                        .map(|pa| {
+                            let mut b = [0u8; 4];
+                            m.bus.mem.read_bytes(pa, &mut b);
+                            u32::from_le_bytes(b)
+                        });
+                    words.push(match w {
+                        Some(w) => format!("{:08x}", w),
+                        None => "--------".into(),
+                    });
+                }
+                eprintln!("     core{} user code from {:#x}: {}", i, (elr & !3).wrapping_sub(64), words.join(" "));
+            }
         }
     }
     for c in &m.cores {
@@ -1631,7 +1654,12 @@ fn report_ams_fatal(m: &switch_lle::machine::Machine) {
     for (base, ram) in [(0x4000_0000u64, &m.bus.mem.iram.data), (0x7c01_0000, &m.bus.mem.tzram.data)] {
         let w32 = |o: usize| ram.get(o..o + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
         let w64 = |o: usize| ram.get(o..o + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
-        let Some(o) = (0..ram.len().saturating_sub(0x200)).step_by(4).find(|&o| matches!(&ram[o..o + 4], b"AFE2" | b"AFE1")) else {
+        // The magic, then a program id of Nintendo's or Atmosphère's ranges
+        // (0x01...): the four bytes alone also occur in other data.
+        let Some(o) = (0..ram.len().saturating_sub(0x200))
+            .step_by(4)
+            .find(|&o| matches!(&ram[o..o + 4], b"AFE2" | b"AFE1") && w64(o + 8) >> 56 == 0x01)
+        else {
             continue;
         };
         eprintln!(
