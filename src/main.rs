@@ -446,12 +446,21 @@ fn run_with_profile(m: &mut switch_lle::machine::Machine, o: &Options) -> StopRe
     // SL_PROFILE_FROM=<n>: run the first n instructions unsampled (to
     // profile a later phase, such as the HOME menu).
     if let Some(from) = std::env::var("SL_PROFILE_FROM").ok().and_then(|v| v.parse::<f64>().ok()) {
+        eprintln!("[prof ] running {:.2}e9 instructions before sampling", from / 1e9);
         let r = m.run(Some(from as u64));
+        switch_lle::log::flush();
         if r != StopReason::InstructionLimit {
             return r;
         }
     }
+    let mut last_note = std::time::Instant::now();
     let r = loop {
+        // Profiling prints no progress lines of its own: show that it runs.
+        if last_note.elapsed().as_secs() >= 5 {
+            last_note = std::time::Instant::now();
+            eprintln!("[prof ] {:.2}e9 instr, emulated {} ms", m.total_instructions() as f64 / 1e9, m.bus.clock.us() / 1000);
+            switch_lle::log::flush();
+        }
         let limit = m.total_instructions() + 9973;
         let limit = o.max_instr.map_or(limit, |max| limit.min(max));
         let r = m.run(Some(limit));
