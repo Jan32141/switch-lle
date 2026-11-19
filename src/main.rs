@@ -1455,20 +1455,32 @@ fn main() -> ExitCode {
                 while lo > start.saturating_sub(64 << 20) && read_page(lo - 0x1000).is_some() {
                     lo -= 0x1000;
                 }
+                // Text in the module (its read-only data follows the code):
+                // service names, messages and paths tell which program it is.
                 let mut names: Vec<String> = Vec::new();
                 let mut va = lo;
-                while va < lo + (96 << 20) && names.len() < 4 {
+                let mut run: Vec<u8> = Vec::new();
+                while va < lo + (16 << 20) && names.len() < 60 {
                     let Some(page) = read_page(va) else { break };
-                    for w in page.windows(4).enumerate().filter(|(_, w)| *w == b".nss" || *w == b".nso").map(|(k, _)| k) {
-                        let begin = page[..w].iter().rposition(|&c| !(0x20..0x7f).contains(&c)).map_or(0, |p| p + 1);
-                        let name = String::from_utf8_lossy(&page[begin..w + 4]).into_owned();
-                        if !names.contains(&name) {
-                            names.push(name);
+                    for &c in &page {
+                        if (0x20..0x7f).contains(&c) {
+                            run.push(c);
+                        } else {
+                            if run.len() >= 8 && run.iter().filter(|c| c.is_ascii_alphabetic()).count() * 2 > run.len() {
+                                let t = String::from_utf8_lossy(&run).into_owned();
+                                if !names.contains(&t) && names.len() < 60 {
+                                    names.push(t);
+                                }
+                            }
+                            run.clear();
                         }
                     }
                     va += 0x1000;
                 }
-                eprintln!("     core{} user code at {:#x} in mapping from {:#x}; module names: {:?}", i, upc, lo, names);
+                eprintln!("     core{} user code at {:#x} in mapping from {:#x}; text in the module:", i, upc, lo);
+                for t in &names {
+                    eprintln!("       {:?}", t);
+                }
             }
             // In the kernel on behalf of user code: where that code was
             // (ELR_EL1 with SPSR_EL1 saying EL0) and its address space.
