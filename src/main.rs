@@ -1440,6 +1440,36 @@ fn main() -> ExitCode {
                 });
             }
             eprintln!("     core{} code from {:#x}: {}", i, (pc & !3).wrapping_sub(96), words.join(" "));
+            // Which program user code belongs to: module path strings
+            // ("....nss") in the mapped memory around it.
+            let user_pc = if el == 0 { Some(pc) } else if m.cores[i].spsr[1] & 0xf == 0 { Some(m.cores[i].elr[1]) } else { None };
+            if let Some(upc) = user_pc {
+                let mut read_page = |va: u64| -> Option<Vec<u8>> {
+                    let pa = m.cores[i].translate_raw(&mut m.bus, va, switch_lle::cpu::a64::mmu::Access::Read, 0).ok()?;
+                    let mut b = vec![0u8; 0x1000];
+                    m.bus.mem.read_bytes(pa, &mut b);
+                    Some(b)
+                };
+                let start = upc & !0xfff;
+                let mut lo = start;
+                while lo > start.saturating_sub(64 << 20) && read_page(lo - 0x1000).is_some() {
+                    lo -= 0x1000;
+                }
+                let mut names: Vec<String> = Vec::new();
+                let mut va = lo;
+                while va < lo + (96 << 20) && names.len() < 4 {
+                    let Some(page) = read_page(va) else { break };
+                    for w in page.windows(4).enumerate().filter(|(_, w)| *w == b".nss" || *w == b".nso").map(|(k, _)| k) {
+                        let begin = page[..w].iter().rposition(|&c| !(0x20..0x7f).contains(&c)).map_or(0, |p| p + 1);
+                        let name = String::from_utf8_lossy(&page[begin..w + 4]).into_owned();
+                        if !names.contains(&name) {
+                            names.push(name);
+                        }
+                    }
+                    va += 0x1000;
+                }
+                eprintln!("     core{} user code at {:#x} in mapping from {:#x}; module names: {:?}", i, upc, lo, names);
+            }
             // In the kernel on behalf of user code: where that code was
             // (ELR_EL1 with SPSR_EL1 saying EL0) and its address space.
             let (elr, spsr, asid) = (m.cores[i].elr[1], m.cores[i].spsr[1], m.cores[i].ttbr0[1] >> 48);
