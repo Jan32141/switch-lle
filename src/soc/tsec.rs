@@ -26,6 +26,9 @@ pub const RESULT_SUCCESS: u32 = 0xB0B0_B0B0;
 /// SE key slots the TSEC keygen firmware fills (as used by fusée on a
 /// retail unit; development units use slot 11 for the root key).
 pub const SE_SLOT_TSEC_ROOT_KEY: usize = 13;
+/// Where the root key is on a development unit: fusee and exosphère read
+/// the TSEC root key from slot 11 when the fuses say development.
+pub const SE_SLOT_TSEC_ROOT_KEY_DEV: usize = 11;
 pub const SE_SLOT_TSEC_KEY: usize = 12;
 
 #[derive(Default)]

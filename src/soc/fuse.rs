@@ -126,6 +126,13 @@ impl Fuse {
         self.set_cache(FUSE_RESERVED_ODM4, (odm4 & !ODM4_STATE_MASK) | state);
     }
 
+    /// Whether the hardware state reads as development (as Atmosphère's
+    /// fuse::GetHardwareState: ODM4 bit 9 and bits 1:0 together, 3).
+    pub fn is_development(&self) -> bool {
+        let odm4 = self.get_cache(FUSE_RESERVED_ODM4);
+        (((odm4 >> 7) & 4) | (odm4 & 3)) == 3
+    }
+
     pub fn get_cache(&self, off: u32) -> u32 {
         self.cache[((off - CACHE_START) / 4) as usize]
     }
@@ -213,8 +220,10 @@ mod tests {
     fn hardware_state_bits() {
         let mut f = Fuse::new();
         f.set_development(true);
+        assert!(f.is_development());
         assert_eq!(f.get_cache(FUSE_RESERVED_ODM4), 0b111); // dev, Icosa
         f.set_development(false);
+        assert!(!f.is_development());
         assert_eq!(f.get_cache(FUSE_RESERVED_ODM4), (1 << 9) | (1 << 2));
     }
 }

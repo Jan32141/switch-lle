@@ -305,13 +305,17 @@ fn apply_key_file(m: &mut Machine, path: &std::path::Path) -> Result<(), String>
         m.bus.dev.se.set_aes_key(14, &sbk);
         used.push("secure_boot_key");
     }
-    use crate::soc::tsec::{SE_SLOT_TSEC_KEY, SE_SLOT_TSEC_ROOT_KEY};
+    use crate::soc::tsec::{SE_SLOT_TSEC_KEY, SE_SLOT_TSEC_ROOT_KEY, SE_SLOT_TSEC_ROOT_KEY_DEV};
     if let Some(k) = key16("tsec_key") {
         m.bus.dev.tsec.results.push((SE_SLOT_TSEC_KEY, k));
         used.push("tsec_key");
     }
     if let Some(k) = key16("tsec_root_key_02") {
         m.bus.dev.tsec.results.push((SE_SLOT_TSEC_ROOT_KEY, k));
+        // A development unit's boot chain reads it from its own slot.
+        if m.bus.dev.fuse.is_development() {
+            m.bus.dev.tsec.results.push((SE_SLOT_TSEC_ROOT_KEY_DEV, k));
+        }
         used.push("tsec_root_key_02");
     }
     crate::info!(
