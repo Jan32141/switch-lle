@@ -1122,6 +1122,10 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                     }
                     Event::Key { keycode: 95, pressed: true } => save_screenshot(m),
                     Event::Key { keycode, pressed } => {
+                        if switch_lle::log::flag("SL_KEY_LOG", false) {
+                            let t = m.bus.dev.uart[1].joycon.as_ref().map_or(0, |j| j.now_us / 1000);
+                            eprintln!("[info ] key {} {} at {} ms", keycode, if pressed { "down" } else { "up" }, t);
+                        }
                         if let Some((r, s, l)) = key_button(keycode) {
                             // A repeated press of a key already held (auto-repeat
                             // the window could not filter) must not queue more taps.

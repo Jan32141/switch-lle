@@ -244,6 +244,10 @@ impl Window {
         let del = w.wm_delete.to_le_bytes();
         w.change_property(w.wm_protocols, 4, 32, &del)?; // type ATOM
 
+        if let Err(e) = w.detectable_auto_repeat() {
+            crate::warn!("window: no detectable key auto-repeat ({}); held keys may stutter", e);
+        }
+
         // CreateGC without graphics exposures
         let mut r = vec![55u8, 0, 5, 0];
         r.extend_from_slice(&w.gc.to_le_bytes());
@@ -285,6 +289,31 @@ impl Window {
         self.change_property(prop, typ, 8, s)
     }
 
+    /// Send a request and wait for its reply (only used during setup):
+    /// the 32-byte reply head plus any extra data.
+    fn request(&mut self, r: &[u8]) -> Result<Vec<u8>, String> {
+        self.send(r)?;
+        self.conn.set_nonblocking(false).ok();
+        let res = loop {
+            let mut ev = [0u8; 32];
+            if let Err(e) = self.conn.read_exact(&mut ev) {
+                break Err(e.to_string());
+            }
+            match ev[0] {
+                1 => {
+                    let extra = u32le(&ev, 4) as usize * 4;
+                    let mut v = ev.to_vec();
+                    v.resize(32 + extra, 0);
+                    break self.conn.read_exact(&mut v[32..]).map(|_| v).map_err(|e| e.to_string());
+                }
+                0 => break Err(format!("X11 error {} (request opcode {})", ev[1], ev[10])),
+                _ => self.rx.extend_from_slice(&ev), // keep early events
+            }
+        };
+        self.conn.set_nonblocking(true).ok();
+        res
+    }
+
     /// InternAtom (synchronous; only used during setup).
     fn intern_atom(&mut self, name: &str) -> Result<u32, String> {
         let len = 2 + (name.len() + pad4(name.len())) / 4;
@@ -293,22 +322,39 @@ impl Window {
         r.extend_from_slice(&(name.len() as u16).to_le_bytes());
         r.extend_from_slice(&[0, 0]);
         push_padded(&mut r, name.as_bytes());
-        self.send(&r)?;
-        self.conn.set_nonblocking(false).ok();
-        loop {
-            let mut ev = [0u8; 32];
-            self.conn.read_exact(&mut ev).map_err(|e| e.to_string())?;
-            match ev[0] {
-                1 => {
-                    let extra = u32le(&ev, 4) as usize * 4;
-                    let mut skip = vec![0u8; extra];
-                    self.conn.read_exact(&mut skip).map_err(|e| e.to_string())?;
-                    return Ok(u32le(&ev, 8));
-                }
-                0 => return Err(format!("X11 error {} during setup", ev[1])),
-                _ => self.rx.extend_from_slice(&ev), // keep early events
-            }
+        Ok(u32le(&self.request(&r)?, 8))
+    }
+
+    /// Ask the server (XKB) not to send a release before each auto-repeated
+    /// press, so a held key arrives as one press, repeats of it and one
+    /// release ("detectable auto-repeat", as SDL and GLFW do).
+    fn detectable_auto_repeat(&mut self) -> Result<(), String> {
+        let name = b"XKEYBOARD";
+        let mut r = vec![98u8, 0];
+        r.extend_from_slice(&((2 + (name.len() + pad4(name.len())) / 4) as u16).to_le_bytes());
+        r.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        r.extend_from_slice(&[0, 0]);
+        push_padded(&mut r, name);
+        let q = self.request(&r)?;
+        if q[8] == 0 {
+            return Err("no XKEYBOARD extension".into());
         }
+        let xkb = q[9];
+        // XkbUseExtension 1.0
+        let u = self.request(&[xkb, 0, 2, 0, 1, 0, 0, 0])?;
+        if u[1] == 0 {
+            return Err("XKB 1.0 not supported".into());
+        }
+        // XkbPerClientFlags: core keyboard, change = value = DetectableAutoRepeat.
+        let mut r = vec![xkb, 21, 7, 0, 0x00, 0x01, 0, 0];
+        for v in [1u32, 1, 0, 0, 0] {
+            r.extend_from_slice(&v.to_le_bytes());
+        }
+        let f = self.request(&r)?;
+        if u32le(&f, 12) & 1 == 0 {
+            return Err("the server refused it".into());
+        }
+        Ok(())
     }
 
     /// Show an RGB image of exactly `width`×`height` pixels.
