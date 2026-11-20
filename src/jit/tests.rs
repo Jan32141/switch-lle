@@ -507,13 +507,43 @@ fn a64_stores_with_a_reservation_armed() {
     }
 }
 
+/// A store group over a granule another core has reserved (one host TLB
+/// check for the whole group) must still clear that reservation; a load
+/// group leaves it. A first part fills the host TLB for the page (so the
+/// group's check hits), then the reservation is armed and the group runs.
+#[test]
+fn a64_store_group_with_a_reservation_armed() {
+    // str x9, [x1]; ldr x10, [x1]; hlt #0, then the group and hlt #0:
+    // stp x6, x7, [x1, #-16]; str x8, [x1]; str x9, [x1, #24]
+    let stores = [0xf900_0029, 0xf940_002a, A64_HLT, 0xa93f_1c26, 0xf900_0028, 0xf900_0c29, A64_HLT];
+    // ldp x14, x15, [x1]; ldr x16, [x1, #16]
+    let loads = [0xf900_0029, 0xf940_002a, A64_HLT, 0xa940_3c2e, 0xf940_0830, A64_HLT];
+    for (code, cleared) in [(&stores[..], true), (&loads[..], false)] {
+        for seed in 0..16 {
+            let mut regs = Vec::new();
+            for jit in [false, true] {
+                let mut m = a64_setup(code, seed, jit, true);
+                assert_eq!(m.run(Some(1000)), StopReason::CoreStopped(0));
+                let granule = m.cores[0].x[1] & !63;
+                m.bus.set_exclusive(2, granule);
+                m.cores[0].stopped = false;
+                m.cores[0].pc = A64_BASE + 12;
+                assert_eq!(m.run(Some(1000)), StopReason::CoreStopped(0));
+                assert_eq!(m.bus.exclusive[2] != granule, cleared, "seed {} jit {}", seed, jit);
+                regs.push(m.cores[0].x);
+            }
+            assert_eq!(regs[0], regs[1], "seed {}", seed);
+        }
+    }
+}
+
 /// Instructions the JIT compiles natively since the HOME-menu profile
 /// (vector constants, scalar FP, FCMP, long multiply by element, BFM,
 /// plain system registers, PRFM), with random registers and fields.
 fn random_new_native(rng: &mut Rng) -> u32 {
     let r = |rng: &mut Rng| rng.below(31);
     let v = |rng: &mut Rng| rng.below(32);
-    match rng.below(12) {
+    match rng.below(13) {
         // MOVI / MVNI / FMOV (vector, immediate)
         0 => loop {
             let i = 0x0f00_0400 | rng.below(2) << 30 | rng.below(2) << 29 | rng.below(8) << 16 | rng.below(16) << 12 | rng.below(32) << 5 | v(rng);
@@ -562,6 +592,8 @@ fn random_new_native(rng: &mut Rng) -> u32 {
         9 => 0x1f00_0000 | rng.below(2) << 22 | rng.below(2) << 21 | v(rng) << 16 | rng.below(2) << 15 | v(rng) << 10 | v(rng) << 5 | v(rng),
         // FCSEL (S or D)
         10 => 0x1e20_0c00 | rng.below(2) << 22 | v(rng) << 16 | rng.below(16) << 12 | v(rng) << 5 | v(rng),
+        // [SU]ADDL / [SU]SUBL / [SU]ADDW / [SU]SUBW and their "2" forms
+        11 => 0x0e20_0000 | rng.below(2) << 30 | rng.below(2) << 29 | rng.below(3) << 22 | v(rng) << 16 | rng.below(4) << 12 | v(rng) << 5 | v(rng),
         // plain ALU filler so the block is more than the new instructions
         _ => 0x8b00_0000 | r(rng) << 16 | r(rng) << 5 | r(rng),
     }
@@ -575,6 +607,56 @@ fn a64_new_native_instructions_match_interpreter() {
         let mut code: Vec<u32> = (0..n).map(|_| random_new_native(&mut rng)).collect();
         code.push(A64_HLT);
         a64_compare(&code, seed, false);
+    }
+}
+
+/// Runs of loads / stores on one base register with immediate offsets
+/// (translated as a group with one host TLB check when their bytes share
+/// a page), the last possibly loading the base register itself.
+fn random_a64_group(rng: &mut Rng, out: &mut Vec<u32>, last: bool) {
+    let rn = [0, 1, 2, 3, 31][rng.below(5) as usize];
+    let n = 2 + rng.below(8);
+    for k in 0..n {
+        let rt = 8 + rng.below(23);
+        let rt2 = 8 + rng.below(23);
+        let w = match rng.below(4) {
+            // LDR / STR (unsigned offset), any size; sign-extending loads too
+            0 => {
+                let size = rng.below(4);
+                let opc = if size >= 2 { rng.below(3) } else { rng.below(4) };
+                let opc = if size == 3 && opc == 2 { 1 } else { opc };
+                size << 30 | 0x3900_0000 | opc << 22 | rng.below(48) << 10 | rn << 5 | rt
+            }
+            // LDUR / STUR, negative offsets too
+            1 => {
+                let size = rng.below(4);
+                size << 30 | 0x3800_0000 | rng.below(2) << 22 | (rng.below(160).wrapping_sub(64) & 0x1ff) << 12 | rn << 5 | rt
+            }
+            // LDP / STP (signed offset), W or X
+            _ => [0, 2][rng.below(2) as usize] << 30 | 0x2900_0000 | rng.below(2) << 22
+                | (rng.below(40).wrapping_sub(8) & 0x7f) << 15 | rt2 << 10 | rn << 5 | rt,
+        };
+        // The very last access may load the base register itself.
+        // (LDR Xn, [Xn, #imm])
+        let w = if last && k == n - 1 && rn != 31 && rng.below(2) == 0 { 0xf940_0000 | rng.below(6) << 10 | rn << 5 | rn } else { w };
+        out.push(w);
+    }
+}
+
+#[test]
+fn a64_load_store_groups_match_interpreter() {
+    for seed in 1..3000u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d).wrapping_add(31));
+        let mut code = Vec::new();
+        let runs = 1 + rng.below(4);
+        for r in 0..runs {
+            random_a64_group(&mut rng, &mut code, r == runs - 1);
+            if rng.below(2) == 0 && r != runs - 1 {
+                code.push(random_a64_mem(&mut rng));
+            }
+        }
+        code.push(A64_HLT);
+        a64_compare(&code, seed, true);
     }
 }
 

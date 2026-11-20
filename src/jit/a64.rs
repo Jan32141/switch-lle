@@ -42,6 +42,9 @@ pub struct A64Ctx {
     pub jtable: *const JEntry,
     /// Indirect branches that missed the jump table (statistics).
     pub jmisses: u64,
+    /// The host address of the base register's value while a group of
+    /// loads / stores on it runs (see `Translator::group`), else 0.
+    pub memo: u64,
 }
 
 /// Indirect branches (BR, BLR, RET) look their target up here: entries
@@ -309,6 +312,7 @@ const OFF_CTX_LAST: i32 = std::mem::offset_of!(A64Ctx, last_cell) as i32;
 const OFF_CTX_BUS: i32 = std::mem::offset_of!(A64Ctx, bus) as i32;
 const OFF_CTX_JTABLE: i32 = std::mem::offset_of!(A64Ctx, jtable) as i32;
 const OFF_CTX_JMISSES: i32 = std::mem::offset_of!(A64Ctx, jmisses) as i32;
+const OFF_CTX_MEMO: i32 = std::mem::offset_of!(A64Ctx, memo) as i32;
 /// Host registers that hold guest registers inside a block (callee-saved,
 /// so they survive helper calls; written back before them). R15 counts
 /// the chain's instructions.
@@ -410,6 +414,142 @@ struct Translator<'a> {
     /// Cached guest registers written so far in the block (bit g): only
     /// these need writing back; the others still match the core.
     dirty: u32,
+    /// The block's instruction words (as far as it may reach).
+    words: Vec<u32>,
+    /// A group of loads / stores on one base register being translated:
+    /// its first access checked the whole range and left the host address
+    /// in `A64Ctx::memo`.
+    group: Option<Group>,
+}
+
+/// Consecutive loads / stores with immediate offsets from the same base
+/// register (which none of them changes before the last): one host TLB
+/// check covers them all when their bytes lie in one page.
+#[derive(Clone, Copy)]
+struct Group {
+    rn: u32,
+    /// Index of the next member and of the last.
+    next: u32,
+    last: u32,
+}
+
+/// The parts of an integer load / store the translator needs.
+#[derive(Clone, Copy)]
+struct LdSt {
+    rt: u32,
+    rt2: u32,
+    rn: u32,
+    /// Bytes per register.
+    size: u32,
+    pair: bool,
+    load: bool,
+    /// Sign extension of loads (0, 32 or 64 bits).
+    sx: u8,
+    off: Off,
+    /// 0 none, 1 post-index, 2 pre-index.
+    wbmode: u32,
+    /// LDTR / STTR (unprivileged when run at EL1).
+    unpriv: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Off {
+    Imm(i64),
+    Reg(u32, u32, u32),
+}
+
+/// Decode the integer loads / stores `ldst` translates.
+fn decode_ldst(i: u32) -> Option<LdSt> {
+    if bit(i, 26) {
+        return None;
+    }
+    let rt = bits(i, 4, 0);
+    let rn = bits(i, 9, 5);
+    let mut unpriv = false;
+    let (size, pair, load, sx, wbmode, rt2);
+    let off;
+    if i & 0x3a00_0000 == 0x2800_0000 {
+        let opc = bits(i, 31, 30);
+        size = match opc {
+            0 => 4u32,
+            2 => 8,
+            _ => return None,
+        };
+        pair = true;
+        load = bit(i, 22);
+        sx = 0;
+        rt2 = bits(i, 14, 10);
+        off = Off::Imm(sext(bits(i, 21, 15) as u64, 7) as i64 * size as i64);
+        wbmode = match bits(i, 24, 23) {
+            1 => 1,
+            3 => 2,
+            _ => 0,
+        };
+        if load && rt == rt2 {
+            return None;
+        }
+        if wbmode != 0 && rn != 31 && (rn == rt || rn == rt2) {
+            return None;
+        }
+    } else {
+        let sz = bits(i, 31, 30);
+        let opc = bits(i, 23, 22);
+        size = 1 << sz;
+        pair = false;
+        rt2 = 0;
+        (load, sx) = match opc {
+            0 => (false, 0),
+            1 => (true, 0),
+            2 if sz < 3 => (true, 64),
+            3 if sz < 2 => (true, 32),
+            _ => return None,
+        };
+        if i & 0x3b00_0000 == 0x3900_0000 {
+            off = Off::Imm((bits(i, 21, 10) as i64) << sz);
+            wbmode = 0;
+        } else if i & 0x3b20_0000 == 0x3800_0000 {
+            off = Off::Imm(sext(bits(i, 20, 12) as u64, 9) as i64);
+            wbmode = match bits(i, 11, 10) {
+                0 => 0,
+                1 => 1,
+                3 => 2,
+                // LDTR / STTR
+                _ => {
+                    unpriv = true;
+                    0
+                }
+            };
+        } else if i & 0x3b20_0c00 == 0x3820_0800 {
+            let option = bits(i, 15, 13);
+            if !matches!(option, 2 | 3 | 6 | 7) {
+                return None;
+            }
+            off = Off::Reg(bits(i, 20, 16), option, if bit(i, 12) { sz } else { 0 });
+            wbmode = 0;
+        } else {
+            return None;
+        }
+        if wbmode != 0 && rn == rt && rn != 31 {
+            return None;
+        }
+    }
+    Some(LdSt { rt, rt2, rn, size, pair, load, sx: sx as u8, off, wbmode, unpriv })
+}
+
+impl LdSt {
+    /// A plain access at base + immediate (a group member), as (offset,
+    /// bytes).
+    fn plain_imm(&self) -> Option<(i64, i64)> {
+        match self.off {
+            Off::Imm(v) if self.wbmode == 0 && !self.unpriv => Some((v, (if self.pair { 2 } else { 1 }) * self.size as i64)),
+            _ => None,
+        }
+    }
+
+    /// Whether it changes register `r` (31: never, loads write XZR).
+    fn writes(&self, r: u32) -> bool {
+        r != 31 && self.load && (self.rt == r || (self.pair && self.rt2 == r))
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -683,6 +823,10 @@ impl Translator<'_> {
 
     fn insn(&mut self, i: u32, pc: u64, idx: u32) -> Flow {
         self.flags_now = self.flags_next.take();
+        // A group only holds for its consecutive members.
+        if self.group.is_some_and(|g| g.next != idx) {
+            self.group = None;
+        }
         match self.native(i, pc, idx) {
             Some(f) => f,
             None => {
@@ -702,6 +846,22 @@ impl Translator<'_> {
     /// returned labels when the slow path must be taken. Clobbers rcx, rdx.
     fn fast_access(&mut self, span: u32, write: bool) -> Vec<Label> {
         self.fast_access_with(span, write, true)
+    }
+
+    /// `fast_access` for a group's whole range: with any exclusive
+    /// reservation armed, a store group takes the slow path (its range
+    /// may cover several granules).
+    fn fast_access_group(&mut self, span: u32, write: bool) -> Vec<Label> {
+        let mut slow = Vec::new();
+        if write {
+            let e = &mut self.e;
+            e.load64(R9, R12, OFF_CTX_BUS);
+            e.load_sized(RAX, R9, OFF_EXCL_FREE, 1, 0);
+            e.test_rr(RAX, RAX);
+            slow.push(e.jcc_fwd(cc::E));
+        }
+        slow.extend(self.fast_access_with(span, write, false));
+        slow
     }
 
     /// `fast_access`; `check_resv` = false skips the exclusive reservation
@@ -953,83 +1113,53 @@ impl Translator<'_> {
         if bit(i, 26) {
             return if simd_enabled() { self.ldst_simd(i, pc, idx) } else { None };
         }
-        let rt = bits(i, 4, 0);
-        let rn = bits(i, 9, 5);
-        let mut unpriv = false;
-        // (bytes per register, pair, load, sign extension, offset, writeback mode)
-        // writeback: 0 none, 1 post-index, 2 pre-index
-        let (size, pair, load, sx, wbmode, rt2);
-        enum Off {
-            Imm(i64),
-            Reg(u32, u32, u32),
-        }
-        let off;
-        if i & 0x3a00_0000 == 0x2800_0000 {
-            let opc = bits(i, 31, 30);
-            size = match opc {
-                0 => 4u32,
-                2 => 8,
-                _ => return None,
-            };
-            pair = true;
-            load = bit(i, 22);
-            sx = 0;
-            rt2 = bits(i, 14, 10);
-            off = Off::Imm(sext(bits(i, 21, 15) as u64, 7) as i64 * size as i64);
-            wbmode = match bits(i, 24, 23) {
-                1 => 1,
-                3 => 2,
-                _ => 0,
-            };
-            if load && rt == rt2 {
-                return None;
-            }
-            if wbmode != 0 && rn != 31 && (rn == rt || rn == rt2) {
-                return None;
-            }
-        } else {
-            let sz = bits(i, 31, 30);
-            let opc = bits(i, 23, 22);
-            size = 1 << sz;
-            pair = false;
-            rt2 = 0;
-            (load, sx) = match opc {
-                0 => (false, 0),
-                1 => (true, 0),
-                2 if sz < 3 => (true, 64),
-                3 if sz < 2 => (true, 32),
-                _ => return None,
-            };
-            if i & 0x3b00_0000 == 0x3900_0000 {
-                off = Off::Imm((bits(i, 21, 10) as i64) << sz);
-                wbmode = 0;
-            } else if i & 0x3b20_0000 == 0x3800_0000 {
-                off = Off::Imm(sext(bits(i, 20, 12) as u64, 9) as i64);
-                wbmode = match bits(i, 11, 10) {
-                    0 => 0,
-                    1 => 1,
-                    3 => 2,
-                    // LDTR / STTR: as EL0 from EL1.
-                    _ => {
-                        if self.el == 1 {
-                            unpriv = true;
-                        }
-                        0
-                    }
-                };
-            } else if i & 0x3b20_0c00 == 0x3820_0800 {
-                let option = bits(i, 15, 13);
-                if !matches!(option, 2 | 3 | 6 | 7) {
-                    return None;
-                }
-                off = Off::Reg(bits(i, 20, 16), option, if bit(i, 12) { sz } else { 0 });
-                wbmode = 0;
+        let d = decode_ldst(i)?;
+        let LdSt { rt, rt2, rn, size, pair, load, sx, off, wbmode, .. } = d;
+        // LDTR / STTR: as EL0 from EL1.
+        let unpriv = d.unpriv && self.el == 1;
+        // A member of a group whose first access left the host address in
+        // ctx.memo: no host TLB lookup of its own (unless the first one
+        // took its slow path: then memo is 0 and this one does its own).
+        let mut grouped = None;
+        if let Some(g) = self.group {
+            if g.next == idx && g.rn == rn && d.plain_imm().is_some() {
+                self.group = (idx < g.last).then_some(Group { next: idx + 1, ..g });
+                let (v, _) = d.plain_imm().unwrap();
+                let e = &mut self.e;
+                e.load64(RAX, R12, OFF_CTX_MEMO);
+                e.test_rr64(RAX, RAX);
+                let own = e.jcc_fwd(cc::E);
+                self.access_at(&d, v as i32);
+                grouped = Some((own, self.e.jmp_fwd()));
+                self.e.bind(own);
             } else {
-                return None;
+                self.group = None;
             }
-            if wbmode != 0 && rn == rt && rn != 31 {
-                return None;
+        } else if let Some((lo, hi, last)) = self.group_ahead(&d, idx) {
+            // The first member: check the whole range, then do its own
+            // access from the address found.
+            let (v, _) = d.plain_imm().unwrap();
+            let store = !self.words[idx as usize..=last as usize].iter().all(|&w| decode_ldst(w).is_some_and(|m| m.load));
+            let e = &mut self.e;
+            e.mov_ri(RAX, 0);
+            e.store64(R12, OFF_CTX_MEMO, RAX);
+            self.ld(RSI, rn, true);
+            if lo != 0 {
+                self.e.alu_ri64(Alu::Add, RSI, lo as i32);
             }
+            let slow = self.fast_access_group((hi - lo) as u32, store);
+            let e = &mut self.e;
+            e.mov_rr64(RDX, RAX);
+            if lo != 0 {
+                e.alu_ri64(Alu::Sub, RDX, lo as i32);
+            }
+            e.store64(R12, OFF_CTX_MEMO, RDX);
+            self.access_at(&d, (v - lo) as i32);
+            self.group = Some(Group { rn, next: idx + 1, last });
+            // The slow path: fill the host TLB and run this one in the
+            // interpreter (memo stays 0: the others do their own).
+            self.slow_path(slow, Vec::new(), !load as u32, i, pc, idx);
+            return Some(Flow::Continue);
         }
         // rsi = base (+ offset unless post-indexed)
         self.ld(RSI, rn, true);
@@ -1081,7 +1211,57 @@ impl Translator<'_> {
             self.st(rn, RSI, true, true);
         }
         self.slow_path(slow, Vec::new(), !load as u32 | (unpriv as u32) << 1, i, pc, idx);
+        if let Some((_, done)) = grouped {
+            self.e.bind(done);
+        }
         Some(Flow::Continue)
+    }
+
+    /// A group of loads / stores starting with `d` (at `idx`): its byte
+    /// range relative to the base register and its last member, when it
+    /// has at least two.
+    fn group_ahead(&self, d: &LdSt, idx: u32) -> Option<(i64, i64, u32)> {
+        let (v, n) = d.plain_imm()?;
+        if d.writes(d.rn) {
+            return None;
+        }
+        let (mut lo, mut hi, mut last) = (v, v + n, idx);
+        for (k, &w) in self.words.iter().enumerate().skip(idx as usize + 1) {
+            let Some(m) = decode_ldst(w).filter(|m| m.rn == d.rn) else { break };
+            let Some((v, n)) = m.plain_imm() else { break };
+            let (l, h) = (lo.min(v), hi.max(v + n));
+            // Bytes that may well share a page.
+            if h - l > 0x400 {
+                break;
+            }
+            (lo, hi, last) = (l, h, k as u32);
+            if m.writes(d.rn) {
+                break;
+            }
+        }
+        (last > idx).then_some((lo, hi, last))
+    }
+
+    /// The load / store `d` at host address rax + `disp`.
+    fn access_at(&mut self, d: &LdSt, disp: i32) {
+        let sz = d.size as u8;
+        if d.load {
+            self.e.load_sized(RCX, RAX, disp, sz, d.sx);
+            if d.pair {
+                self.e.load_sized(RDX, RAX, disp + d.size as i32, sz, 0);
+            }
+            self.st(d.rt, RCX, false, true);
+            if d.pair {
+                self.st(d.rt2, RDX, false, true);
+            }
+        } else {
+            self.ld(RCX, d.rt, false);
+            self.e.store_sized(RAX, disp, RCX, sz);
+            if d.pair {
+                self.ld(RCX, d.rt2, false);
+                self.e.store_sized(RAX, disp + d.size as i32, RCX, sz);
+            }
+        }
     }
 
     /// Jump to the returned label unless FP/SIMD is enabled for this EL
@@ -1399,6 +1579,34 @@ impl Translator<'_> {
             e.store64(RBX, v(rd), RSI);
             e.mov_ri(RSI, 0);
             e.store64(RBX, v(rd) + 8, RSI);
+            self.fp_tail(slow, i, pc, idx);
+            return Some(Flow::Continue);
+        }
+        // [SU]ADDL / [SU]SUBL / [SU]ADDW / [SU]SUBW (and the "2" forms, on
+        // the upper halves): elements widened with pmovzx / pmovsx, then
+        // added or subtracted at double width.
+        if i & 0x9f20_cc00 == 0x0e20_0000 && bits(i, 23, 22) < 3 && host_sse41() {
+            let size = bits(i, 23, 22) as usize;
+            let (wide, sub) = (bit(i, 12), bit(i, 13));
+            let ext = if bit(i, 29) { [0x30, 0x33, 0x35] } else { [0x20, 0x23, 0x25] }[size];
+            let slow = self.fp_guard();
+            let e = &mut self.e;
+            let widen = |e: &mut Emitter, x: u8, r: u32| {
+                e.movdqu_load(x, RBX, v(r));
+                if q {
+                    e.pshufd(x, x, 0xee); // upper half down
+                }
+                e.sse38_rr(ext, x, x);
+            };
+            if wide {
+                e.movdqu_load(XMM0, RBX, v(rn));
+            } else {
+                widen(e, XMM0, rn);
+            }
+            widen(e, XMM1, rm);
+            let op = if sub { [0xf9, 0xfa, 0xfb] } else { [0xfd, 0xfe, 0xd4] }[size]; // psub / padd w d q
+            e.pop_rr(op, XMM0, XMM1);
+            e.movdqu_store(RBX, v(rd), XMM0);
             self.fp_tail(slow, i, pc, idx);
             return Some(Flow::Continue);
         }
@@ -2315,10 +2523,11 @@ impl Translator<'_> {
 /// current EL/SPSel.
 pub fn compile(core: &Core, bus: &mut Bus, pc: u64, pa: u64, cells: &mut LinkCells) -> Compiled {
     let sp_index = if core.spsel { core.el as i32 } else { 0 };
-    let mut t = Translator { e: Emitter::new(), cells, start: pc, exits: Vec::new(), sp_off: OFF_SP + 8 * sp_index, el: core.el, cached: Vec::new(), dirty: 0, flags_next: None, flags_now: None, fp_ok: false, cold: Vec::new(), acc_el: None, next_op: None, skip_next: false };
+    let mut t = Translator { e: Emitter::new(), cells, start: pc, exits: Vec::new(), sp_off: OFF_SP + 8 * sp_index, el: core.el, cached: Vec::new(), dirty: 0, flags_next: None, flags_now: None, fp_ok: false, cold: Vec::new(), acc_el: None, next_op: None, skip_next: false, words: Vec::new(), group: None };
     t.prologue();
     let page_left = ((0x1000 - (pc & 0xfff)) / 4) as usize;
     let max = MAX_BLOCK.min(page_left);
+    t.words = (0..max).map(|k| bus.read(pa + 4 * k as u64, 4, core.id) as u32).collect();
     // Cache the guest registers the block names most often (a register
     // field counts once per instruction field naming it).
     if cache_enabled() {
@@ -2445,7 +2654,7 @@ fn fused_cc(op: FlagOp, cond: u32) -> Option<u8> {
 /// Offset of a block's chain entry: just past the prologue.
 pub fn chain_offset() -> usize {
     let mut cells = LinkCells::new(0);
-    let mut t = Translator { e: Emitter::new(), cells: &mut cells, start: 0, exits: Vec::new(), sp_off: 0, el: 0, cached: Vec::new(), dirty: 0, flags_next: None, flags_now: None, fp_ok: false, cold: Vec::new(), acc_el: None, next_op: None, skip_next: false };
+    let mut t = Translator { e: Emitter::new(), cells: &mut cells, start: 0, exits: Vec::new(), sp_off: 0, el: 0, cached: Vec::new(), dirty: 0, flags_next: None, flags_now: None, fp_ok: false, cold: Vec::new(), acc_el: None, next_op: None, skip_next: false, words: Vec::new(), group: None };
     t.prologue();
     t.e.code.len()
 }

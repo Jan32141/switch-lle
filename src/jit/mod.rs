@@ -581,7 +581,7 @@ mod imp {
                         let jt = &mut self.jtable[core.id & 3];
                         jt[a64::jtable_slot(core.pc)] = a64::JEntry::new(core.pc, stamp, f as usize as u64 + self.chain_offset as u64);
                         let jtable = jt.as_ptr();
-                        let mut ctx = A64Ctx { core, bus, htlb, epoch: stamp, budget, last_cell: std::ptr::null_mut(), jtable, jmisses: 0 };
+                        let mut ctx = A64Ctx { core, bus, htlb, epoch: stamp, budget, last_cell: std::ptr::null_mut(), jtable, jmisses: 0, memo: 0 };
                         // SAFETY: ctx points at live, exclusively borrowed state.
                         let k = (unsafe { f(&mut ctx) }) as u64;
                         let cell = ctx.last_cell;
