@@ -400,6 +400,24 @@ pub fn seal_late_keys(s: &mut Storage, keys: &HashMap<String, Vec<u8>>, lotus: O
     Ok(())
 }
 
+/// ConfigurationId1 (the board name, such as "SDEV_00_02_00_00") in the
+/// PRODINFO of `nand`, decrypting it with bis_key_00 when needed.
+pub fn configuration_id(nand: &mut Storage, keys: Option<&HashMap<String, Vec<u8>>>) -> Option<String> {
+    let (_, off, _) = LAYOUT.iter().find(|(n, ..)| *n == "PRODINFO")?;
+    let mut cal = vec![0u8; BIS_SECTOR as usize];
+    nand.read_at(*off, &mut cal);
+    if &cal[..4] != b"CAL0" {
+        let bis = keys?.get("bis_key_00").filter(|k| k.len() == 32)?;
+        Xts::new(bis).decrypt_sector(0, &mut cal);
+        if &cal[..4] != b"CAL0" {
+            return None;
+        }
+    }
+    let id = &cal[0x40..0x5e];
+    let end = id.iter().position(|&c| c == 0).unwrap_or(id.len());
+    Some(String::from_utf8_lossy(&id[..end]).into_owned())
+}
+
 /// Replace ConfigurationId1 (the board name, such as "SDEV_00_02_00_00")
 /// in the PRODINFO of `nand`, with its CRC and the body hash. An SDEV's
 /// tma waits for the PCIe host bridge FPGA the emulator does not have;

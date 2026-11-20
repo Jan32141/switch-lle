@@ -177,6 +177,17 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
             .as_ref()
             .filter(|_| !cfg.fresh_nand)
             .map(|dir| crate::soc::sdmmc::Journal::open(dir.join("saved_writes.bin"), &mut user));
+        // An SDEV development unit has a PCIe host bridge (an FPGA) to the
+        // developer's PC; its tma waits for it. SL_HOSTBRIDGE=0/1 overrides.
+        let board = crate::nand::configuration_id(&mut user, keys.as_ref());
+        let sdev = board.as_deref().is_some_and(|b| b.starts_with("SDEV"));
+        if crate::log::flag("SL_HOSTBRIDGE", sdev && cfg.config_id.is_none()) {
+            m.bus.dev.pcie.attach_sdev_hostbridge();
+            crate::info!(
+                "PCIe: SDEV host bridge (10ee:7021) behind root port 0, no PC attached (board {})",
+                board.as_deref().unwrap_or("?")
+            );
+        }
         if let Some(id) = &cfg.config_id {
             match crate::nand::set_configuration_id(&mut user, keys.as_ref(), id) {
                 Ok(old) => crate::info!("PRODINFO: board name {:?} replaced by {:?} for this run", old, id),

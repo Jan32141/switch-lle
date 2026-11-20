@@ -5,7 +5,10 @@
 //! Root port 1 is where the Switch's Wi-Fi chip sits: its link trains as
 //! soon as the driver looks, and the chip (a Broadcom BCM4356) answers
 //! configuration cycles on the port's secondary bus. Port 0 has nothing
-//! attached. Everything not modelled keeps what is written.
+//! attached, except on an SDEV development unit: there its PCIe host
+//! bridge to the developer's PC (a Xilinx FPGA, 10ee:7021) sits behind
+//! it, modelled as a device with no PC attached (see [`HostBridge`]).
+//! Everything not modelled keeps what is written.
 //!
 //! Configuration space is a flat window at +0x0100_0000 (0x02000000):
 //! bus << 16 | device << 11 | function << 8 | register[7:0], with
@@ -46,9 +49,53 @@ pub struct Endpoint {
     /// (BAR register, size) of each 64-bit BAR; the next register holds
     /// the upper half.
     bars: Vec<(u32, u32)>,
+    /// Type bits of the BARs (64-bit memory, maybe prefetchable).
+    bar_type: u32,
 }
 
 const BAR_MEM64: u32 = 0x4;
+const BAR_PREFETCH: u32 = 0x8;
+
+/// SDEV host bridge FPGA ids and its register BAR.
+const HB_VENDOR: u32 = 0x10ee;
+const HB_DEVICE: u32 = 0x7021;
+const HB_BAR0: (u32, u64) = (0x10, 0x20_0000);
+const HB_BAR0_SIZE: u64 = HB_BAR0.1;
+/// Root port the host bridge sits behind.
+const HB_PORT: usize = 0;
+
+/// The SDEV host bridge ("TICSPlug", connection type "HBX") with no
+/// developer PC attached: config space plus a BAR whose registers keep
+/// what is written. tma maps it and then polls, sleeping between polls,
+/// for a PC that never comes; without the device at all its transport
+/// polls without sleeping and starves every other service on core 3.
+pub struct HostBridge {
+    pub ep: Endpoint,
+    regs: Vec<u32>,
+}
+
+impl HostBridge {
+    fn new() -> HostBridge {
+        HostBridge { ep: Endpoint::sdev_hostbridge(), regs: vec![0; (HB_BAR0_SIZE / 4) as usize] }
+    }
+
+    fn read(&self, off: u32) -> u32 {
+        let v = self.regs.get(off as usize / 4).copied().unwrap_or(0);
+        if crate::log::flag("SL_HB_LOG", false) {
+            crate::info!("hostbridge: read {:#x} -> {:#x}", off, v);
+        }
+        v
+    }
+
+    fn write(&mut self, off: u32, val: u32) {
+        if crate::log::flag("SL_HB_LOG", false) {
+            crate::info!("hostbridge: write {:#x} <- {:#x}", off, val);
+        }
+        if let Some(r) = self.regs.get_mut(off as usize / 4) {
+            *r = val;
+        }
+    }
+}
 
 impl Endpoint {
     /// Broadcom BCM4356 802.11ac (PCIe): BAR0 = 32 KiB of backplane
@@ -67,7 +114,27 @@ impl Endpoint {
         cfg[0xb8 / 4] = 0x0011 << 16; // link status: x1, 2.5 GT/s
         cfg[0x10 / 4] = BAR_MEM64;
         cfg[0x18 / 4] = BAR_MEM64;
-        Endpoint { cfg, bars: vec![(0x10, 0x8000), (0x18, 0x40_0000)] }
+        Endpoint { cfg, bars: vec![(0x10, 0x8000), (0x18, 0x40_0000)], bar_type: BAR_MEM64 }
+    }
+
+    /// The SDEV host bridge FPGA (Xilinx 10ee:7021): one 64-bit
+    /// prefetchable memory BAR. Its class code is what tma's class driver
+    /// asks pcie for (programming interface 0x0c).
+    pub fn sdev_hostbridge() -> Endpoint {
+        let mut cfg = vec![0u32; 0x400];
+        cfg[0x00 / 4] = HB_DEVICE << 16 | HB_VENDOR;
+        cfg[0x04 / 4] = 0x0010 << 16; // capability list
+        cfg[0x08 / 4] = 0x0000_0c00; // class 00:00, programming interface 0x0c, rev 0
+        cfg[0x2c / 4] = HB_DEVICE << 16 | HB_VENDOR;
+        cfg[0x34 / 4] = 0x48;
+        cfg[0x3c / 4] = 1 << 8; // INTA
+        cfg[0x48 / 4] = 0x0003 << 16 | 0x58 << 8 | 0x01; // power management
+        cfg[0x58 / 4] = 0x0080 << 16 | 0xac << 8 | 0x05; // MSI, 64-bit
+        cfg[0xac / 4] = 0x0002 << 16 | 0x10; // PCIe endpoint
+        cfg[0xb8 / 4] = 0x0011 << 16; // link status: x1, 2.5 GT/s
+        let bar_type = BAR_MEM64 | BAR_PREFETCH;
+        cfg[0x10 / 4] = bar_type;
+        Endpoint { cfg, bars: vec![(0x10, HB_BAR0_SIZE as u32)], bar_type }
     }
 
     pub fn read(&self, reg: u32) -> u32 {
@@ -81,7 +148,7 @@ impl Endpoint {
             0x00 | 0x08 | 0x2c | 0x34 | 0x48 | 0xac | 0xb8 => {}
             0x04 => *slot = (*slot & 0xffff_0000) | (val & 0xffff),
             _ => match self.bars.iter().find(|b| b.0 == reg) {
-                Some(&(_, size)) => *slot = (val & !(size - 1)) | BAR_MEM64,
+                Some(&(_, size)) => *slot = (val & !(size - 1)) | self.bar_type,
                 None => *slot = val,
             },
         }
@@ -101,11 +168,13 @@ pub struct Pcie {
     /// The chip's interrupt level when last looked at (MSIs fire on its
     /// rising edge).
     chip_irq: bool,
+    /// An SDEV development unit's host bridge behind root port 0.
+    pub hostbridge: Option<HostBridge>,
 }
 
 impl Default for Pcie {
     fn default() -> Self {
-        Pcie { regs: RegFile::default(), wifi: Endpoint::bcm4356(), chip: Bcm4356::new(), chip_irq: false }
+        Pcie { regs: RegFile::default(), wifi: Endpoint::bcm4356(), chip: Bcm4356::new(), chip_irq: false, hostbridge: None }
     }
 }
 
@@ -132,18 +201,48 @@ const WIFI_BAR0: (u32, u64) = (0x10, 0x8000);
 const WIFI_BAR2: (u32, u64) = (0x18, 0x40_0000);
 
 impl Pcie {
-    /// Secondary bus number the host gave root port 1.
-    fn wifi_bus(&self) -> u32 {
-        self.regs.get(LINKED_PORT as u32 * RP_SIZE + RP_BUS_NUMBERS) >> 8 & 0xff
+    /// Put an SDEV host bridge behind root port 0.
+    pub fn attach_sdev_hostbridge(&mut self) {
+        self.hostbridge = Some(HostBridge::new());
     }
 
-    /// The endpoint register a configuration-window offset addresses, if a
-    /// device answers there.
-    fn config_target(&self, off: u32) -> Option<u32> {
+    /// Secondary bus number the host gave root port `port`.
+    fn secondary_bus(&self, port: usize) -> u32 {
+        self.regs.get(port as u32 * RP_SIZE + RP_BUS_NUMBERS) >> 8 & 0xff
+    }
+
+    fn wifi_bus(&self) -> u32 {
+        self.secondary_bus(LINKED_PORT)
+    }
+
+    fn port_linked(&self, port: usize) -> bool {
+        port == LINKED_PORT || port == HB_PORT && self.hostbridge.is_some()
+    }
+
+    /// The device (false: Wi-Fi, true: host bridge) and its register a
+    /// configuration-window offset addresses, if a device answers there.
+    fn config_target(&self, off: u32) -> Option<(bool, u32)> {
         let w = off.checked_sub(CFG_WINDOW).filter(|_| off < CFG_WINDOW_END)?;
         let (bus, devfn) = (w >> 16 & 0xff, w >> 8 & 0xff);
         let reg = (w >> 24 & 0xf) << 8 | (w & 0xfc);
-        (bus != 0 && bus == self.wifi_bus() && devfn == 0).then_some(reg)
+        if bus == 0 || devfn != 0 {
+            return None;
+        }
+        if bus == self.wifi_bus() {
+            return Some((false, reg));
+        }
+        (self.hostbridge.is_some() && bus == self.secondary_bus(HB_PORT)).then_some((true, reg))
+    }
+
+    /// Register offset in the host bridge's BAR a CPU access at `off` hits.
+    fn hostbridge_target(&self, off: u32) -> Option<u32> {
+        let hb = self.hostbridge.as_ref()?;
+        if hb.ep.read(0x04) & 2 == 0 {
+            return None;
+        }
+        let addr = BASE + off as u64;
+        let base = hb.ep.bar(HB_BAR0.0);
+        (base != 0 && (base..base + HB_BAR0.1).contains(&addr)).then(|| (addr - base) as u32)
     }
 
     fn msi_enabled(&self) -> bool {
@@ -210,8 +309,15 @@ impl Mmio for Pcie {
     }
 
     fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
-        if let Some(reg) = self.config_target(off) {
-            self.wifi.write(reg, val);
+        if let Some((hb, reg)) = self.config_target(off) {
+            match (hb, self.hostbridge.as_mut()) {
+                (true, Some(h)) => h.ep.write(reg, val),
+                _ => self.wifi.write(reg, val),
+            }
+        } else if let Some(o) = self.hostbridge_target(off) {
+            if let Some(h) = self.hostbridge.as_mut() {
+                h.write(o, val);
+            }
         } else if let Some(a) = self.wifi_target(off) {
             self.chip.write(a, val);
             self.chip.service(ctx);
@@ -227,14 +333,21 @@ impl Mmio for Pcie {
     fn peek(&self, off: u32) -> u32 {
         if (CFG_WINDOW..CFG_WINDOW_END).contains(&off) {
             // Nobody answers: master abort reads as all ones.
-            return self.config_target(off).map_or(u32::MAX, |reg| self.wifi.read(reg));
+            return match self.config_target(off) {
+                None => u32::MAX,
+                Some((true, reg)) => self.hostbridge.as_ref().map_or(u32::MAX, |h| h.ep.read(reg)),
+                Some((false, reg)) => self.wifi.read(reg),
+            };
+        }
+        if let Some(o) = self.hostbridge_target(off) {
+            return self.hostbridge.as_ref().map_or(0, |h| h.read(o));
         }
         if let Some(a) = self.wifi_target(off) {
             return self.chip.read(a);
         }
         let v = self.regs.get(off);
         let Some((port, reg)) = Self::root_port(off) else { return v };
-        let linked = port == LINKED_PORT;
+        let linked = self.port_linked(port);
         match reg {
             RP_ID => RP_DEVICE_IDS[port] << 16 | NVIDIA,
             // PCI-to-PCI bridge.
@@ -258,6 +371,46 @@ mod tests {
         assert_eq!(p.peek(RP_VEND_XP) & RP_VEND_XP_DL_UP, 0);
         assert_eq!(p.peek(RP_SIZE + RP_LINK_CONTROL_STATUS) >> 29 & 1, 1);
         assert_eq!(p.peek(RP_ID), 0x0e1c_10de);
+    }
+
+    #[test]
+    fn sdev_hostbridge_answers_on_port_0s_bus() {
+        use crate::soc::{Clock, PhysMem, Ram, Signals, SparseRam};
+        let mut mem = PhysMem {
+            irom: Ram::new(0x100),
+            iram: Ram::new(0x100),
+            dram: SparseRam::new(0x1000),
+            tzram: Ram::new(0x100),
+            irom_enabled: false,
+            code_pages: Default::default(),
+            code_pages_a64: Default::default(),
+            code_pages_a9: Default::default(),
+            gpu_pages: Default::default(),
+            gmmu_cache: Default::default(),
+        };
+        let clock = Clock { ticks: 0, ticks_per_us: 1 };
+        let mut sig = Signals::default();
+        let mut ctx = Ctx { mem: &mut mem, clock: &clock, sig: &mut sig, cpu: 3, iommu: None };
+        let mut p = Pcie::default();
+        let cfg = |bus: u32, reg: u32| CFG_WINDOW + (bus << 16) + reg;
+        // Without one, port 0 stays down and its bus empty.
+        p.write(RP_BUS_NUMBERS, 0x010100, &mut ctx);
+        assert_eq!(p.peek(RP_VEND_XP) & RP_VEND_XP_DL_UP, 0);
+        assert_eq!(p.peek(cfg(1, 0)), u32::MAX);
+        p.attach_sdev_hostbridge();
+        p.write(RP_SIZE + RP_BUS_NUMBERS, 0x020200, &mut ctx);
+        assert_eq!(p.peek(RP_VEND_XP) & RP_VEND_XP_DL_UP, RP_VEND_XP_DL_UP);
+        assert_eq!(p.peek(cfg(1, 0)), 0x7021_10ee);
+        assert_eq!(p.peek(cfg(1, 0x08)) >> 8, 0x0c);
+        assert_eq!(p.peek(cfg(2, 0)), 0x43ec_14e4); // Wi-Fi still on port 1
+        // BAR0: 2 MiB, 64-bit prefetchable; registers keep what is written.
+        p.write(cfg(1, 0x10), u32::MAX, &mut ctx);
+        assert_eq!(p.peek(cfg(1, 0x10)), 0xffe0_000c);
+        p.write(cfg(1, 0x10), 0x1200_0000, &mut ctx);
+        p.write(cfg(1, 0x04), 0x6, &mut ctx);
+        let reg = (0x1200_0000 - BASE) as u32 + 0x104;
+        p.write(reg, 0xff, &mut ctx);
+        assert_eq!(p.peek(reg), 0xff);
     }
 
     #[test]
