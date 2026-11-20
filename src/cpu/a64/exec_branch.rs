@@ -215,6 +215,10 @@ impl Core {
                         }
                     }
                     if remember {
+                        if imm == 0x21 {
+                            let tls = self.read_el0_bytes(bus, self.tpidrro_el0, 16);
+                            super::svcstate::note_request(asid, &tls);
+                        }
                         let short = extra.split(" tls ").next().unwrap_or("").to_string();
                         let line = format!(
                             "pc {:#x} svc {:#04x} x0={:#x} x1={:#x} x2={:#x} x3={:#x}{}",

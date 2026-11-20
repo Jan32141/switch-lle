@@ -520,7 +520,18 @@ impl Machine {
                     return StopReason::InstructionLimit;
                 }
             }
+            let slice_start = self.bus.clock.us();
             let ran = self.run_slice();
+            // SL_SVC_STATE: charge the slice to the thread each core runs
+            // in EL0, to spot busy loops.
+            if crate::cpu::a64::svcstate::enabled() {
+                let delta = self.bus.clock.us().saturating_sub(slice_start);
+                for c in &self.cores {
+                    if c.el == 0 && !c.halted && !c.waiting {
+                        crate::cpu::a64::svcstate::sample(c.id, c.ttbr0[1] >> 48, c.tpidrro_el0, c.pc, delta);
+                    }
+                }
+            }
             if self.bus.sig.poll_wait != 0 {
                 self.skip_poll_wait();
             }

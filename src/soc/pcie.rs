@@ -72,14 +72,46 @@ const HB_PORT: usize = 0;
 pub struct HostBridge {
     pub ep: Endpoint,
     regs: Vec<u32>,
+    /// What was reported already: found by a scan, BAR assigned, memory
+    /// decoding on, first register access.
+    seen: std::cell::Cell<u8>,
 }
 
 impl HostBridge {
     fn new() -> HostBridge {
-        HostBridge { ep: Endpoint::sdev_hostbridge(), regs: vec![0; (HB_BAR0_SIZE / 4) as usize] }
+        HostBridge { ep: Endpoint::sdev_hostbridge(), regs: vec![0; (HB_BAR0_SIZE / 4) as usize], seen: Default::default() }
+    }
+
+    /// Log a step of the bring-up once.
+    fn note(&self, bit: u8, what: std::fmt::Arguments) {
+        if self.seen.get() & bit == 0 {
+            self.seen.set(self.seen.get() | bit);
+            crate::info!("PCIe host bridge: {}", what);
+        }
+    }
+
+    fn config_read(&self, reg: u32) -> u32 {
+        if reg == 0 {
+            self.note(1, format_args!("found by a bus scan (10ee:7021)"));
+        }
+        self.ep.read(reg)
+    }
+
+    fn config_write(&mut self, reg: u32, val: u32) {
+        self.ep.write(reg, val);
+        if reg == HB_BAR0.0 + 4 || reg == HB_BAR0.0 && val != u32::MAX {
+            let b = self.ep.bar(HB_BAR0.0);
+            if (BASE..END).contains(&b) {
+                self.note(2, format_args!("BAR0 at {:#x} ({} KiB)", b, HB_BAR0_SIZE >> 10));
+            }
+        }
+        if reg == 0x04 && val & 2 != 0 {
+            self.note(4, format_args!("memory decoding on (command {:#x})", val & 0xffff));
+        }
     }
 
     fn read(&self, off: u32) -> u32 {
+        self.note(8, format_args!("first register access (read {:#x})", off));
         let v = self.regs.get(off as usize / 4).copied().unwrap_or(0);
         if crate::log::flag("SL_HB_LOG", false) {
             crate::info!("hostbridge: read {:#x} -> {:#x}", off, v);
@@ -88,6 +120,7 @@ impl HostBridge {
     }
 
     fn write(&mut self, off: u32, val: u32) {
+        self.note(8, format_args!("first register access (write {:#x} <- {:#x})", off, val));
         if crate::log::flag("SL_HB_LOG", false) {
             crate::info!("hostbridge: write {:#x} <- {:#x}", off, val);
         }
@@ -311,7 +344,7 @@ impl Mmio for Pcie {
     fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
         if let Some((hb, reg)) = self.config_target(off) {
             match (hb, self.hostbridge.as_mut()) {
-                (true, Some(h)) => h.ep.write(reg, val),
+                (true, Some(h)) => h.config_write(reg, val),
                 _ => self.wifi.write(reg, val),
             }
         } else if let Some(o) = self.hostbridge_target(off) {
@@ -335,7 +368,7 @@ impl Mmio for Pcie {
             // Nobody answers: master abort reads as all ones.
             return match self.config_target(off) {
                 None => u32::MAX,
-                Some((true, reg)) => self.hostbridge.as_ref().map_or(u32::MAX, |h| h.ep.read(reg)),
+                Some((true, reg)) => self.hostbridge.as_ref().map_or(u32::MAX, |h| h.config_read(reg)),
                 Some((false, reg)) => self.wifi.read(reg),
             };
         }
