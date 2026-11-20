@@ -449,6 +449,9 @@ impl Bus {
                 }
                 let mut buf = vec![0u8; (len - c.done) as usize];
                 self.apbdma_access(addr, &mut buf, false);
+                if self.dev.uart[u].bt.is_some() {
+                    crate::soc::uart::bt_log(format_args!("apbdma: ch{} memory -> uartD {} bytes", n, buf.len()));
+                }
                 if std::env::var_os("SL_UART_LOG").is_some() {
                     crate::info!("apbdma: ch{} -> uart{} {:02x?}", n, u, &buf[..buf.len().min(48)]);
                 }
@@ -463,6 +466,9 @@ impl Bus {
                     continue;
                 }
                 let data: Vec<u8> = self.dev.uart[u].rx.drain(..take as usize).collect();
+                if self.dev.uart[u].bt.is_some() {
+                    crate::soc::uart::bt_log(format_args!("apbdma: ch{} uartD -> memory {} of {} bytes: {:02x?}", n, take, room, &data[..data.len().min(16)]));
+                }
                 let mut data = data;
                 self.apbdma_access(addr, &mut data, true);
                 let ch = &mut self.dev.apbdma.ch[n];

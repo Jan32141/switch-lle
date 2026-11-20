@@ -127,7 +127,11 @@ impl Uart {
             self.tx_busy_until = start + data.len() as u64 * BYTE_US;
             let reply = match (self.joycon.as_mut(), self.bt.as_mut()) {
                 (Some(jc), _) => jc.receive(data),
-                (None, Some(bt)) => bt.receive(data),
+                (None, Some(bt)) => {
+                    let r = bt.receive(data);
+                    bt_log(format_args!("uartD: host sent {} bytes, controller answers {:02x?}", data.len(), &r[..r.len().min(32)]));
+                    r
+                }
                 _ => Vec::new(),
             };
             if !reply.is_empty() {
@@ -234,6 +238,9 @@ impl Uart {
 impl Mmio for Uart {
     fn read(&mut self, off: u32, _ctx: &mut Ctx) -> u32 {
         let v = self.read_reg(off);
+        if self.bt.is_some() {
+            bt_log(format_args!("uartD: read {:#04x} -> {:#x} (rx {} queued {})", off, v, self.rx.len(), self.rx_sched.len()));
+        }
         if self.joycon.is_some() && off != MSR && std::env::var_os("SL_UART_LOG").is_some() {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < log_limit() {
@@ -245,6 +252,9 @@ impl Mmio for Uart {
     }
 
     fn write(&mut self, off: u32, val: u32, _ctx: &mut Ctx) {
+        if self.bt.is_some() {
+            bt_log(format_args!("uartD: write {:#04x} <- {:#x}", off, val));
+        }
         // SL_UART_LOG=1: register writes and bytes sent on UARTs B-D
         // (the Joy-Con rails), the first few thousand.
         if self.port != 'A' && std::env::var_os("SL_UART_LOG").is_some() {
@@ -292,6 +302,18 @@ impl Mmio for Uart {
             SPR => self.spr,
             _ => 0,
         }
+    }
+}
+
+/// SL_BT_LOG=1: the Bluetooth controller's UART traffic (the first 20000
+/// lines).
+pub fn bt_log(what: std::fmt::Arguments) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if *ON.get_or_init(|| crate::log::flag("SL_BT_LOG", false))
+        && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20000
+    {
+        crate::info!("{}", what);
     }
 }
 
