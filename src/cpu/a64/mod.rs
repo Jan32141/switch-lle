@@ -703,6 +703,24 @@ impl Core {
         out
     }
 
+    /// The start of the program module (NSO) holding `va`: the nearest page
+    /// at or below it whose second word is the offset of a "MOD0" header.
+    pub fn module_base(&mut self, bus: &mut Bus, va: u64) -> Option<u64> {
+        let mut page = va & !0xfff;
+        for _ in 0..0x4000 {
+            let w = self.read_el0_bytes(bus, page, 8);
+            if w.len() < 8 {
+                return None;
+            }
+            let off = u32::from_le_bytes(w[4..8].try_into().unwrap()) as u64;
+            if off != 0 && off < 0x400_0000 && off & 3 == 0 && self.read_el0_bytes(bus, page + off, 4) == b"MOD0" {
+                return Some(page);
+            }
+            page = page.checked_sub(0x1000)?;
+        }
+        None
+    }
+
     // --- execution ----------------------------------------------------------
 
     /// Execute up to `n` instructions; returns how many ran.

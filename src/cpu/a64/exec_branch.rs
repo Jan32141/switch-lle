@@ -117,6 +117,39 @@ impl Core {
                         self.x[2],
                         hex.join(" ")
                     );
+                    // Where it broke from: the info pointer, the frame
+                    // record chain (as offsets into the module, which a
+                    // disassembly of the program can be matched against),
+                    // and the callee-saved registers, which often hold the
+                    // result code that was checked.
+                    let base = self.module_base(bus, self.cur_pc);
+                    let rel = |a: u64| match base {
+                        Some(b) if a >= b && a - b < 0x400_0000 => format!("{:#x}(+{:#x})", a, a - b),
+                        _ => format!("{:#x}", a),
+                    };
+                    let mut chain = vec![rel(self.x[30])];
+                    let mut fp = self.x[29];
+                    for _ in 0..16 {
+                        let f = self.read_el0_bytes(bus, fp, 16);
+                        if fp == 0 || f.len() < 16 {
+                            break;
+                        }
+                        let lr = u64::from_le_bytes(f[8..16].try_into().unwrap());
+                        if lr == 0 {
+                            break;
+                        }
+                        chain.push(rel(lr));
+                        fp = u64::from_le_bytes(f[0..8].try_into().unwrap());
+                    }
+                    crate::warn!(
+                        "  info at {:#x}, module base {}, pc {}, callers {}",
+                        self.x[1],
+                        base.map_or("?".into(), |b| format!("{:#x}", b)),
+                        rel(self.cur_pc),
+                        chain.join(" ")
+                    );
+                    let regs: Vec<String> = (19..29).map(|r| format!("x{}={:#x}", r, self.x[r])).collect();
+                    crate::warn!("  {}", regs.join(" "));
                     for m in super::svcstate::debug_strings(asid) {
                         crate::warn!("  its last debug output: {}", m);
                     }

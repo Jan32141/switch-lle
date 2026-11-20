@@ -82,7 +82,7 @@ impl BtController {
 
     fn command(&mut self, op: u16, params: &[u8]) -> Vec<u8> {
         self.commands += 1;
-        if crate::log::flag("SL_BT_LOG", false) {
+        if std::env::var("SL_BT_LOG").is_ok_and(|v| v != "0") {
             crate::info!("bluetooth: HCI command {:#06x} ({} bytes)", op, params.len());
         }
         let ok = |ret: &[u8]| {

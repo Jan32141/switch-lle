@@ -239,7 +239,7 @@ impl Mmio for Uart {
     fn read(&mut self, off: u32, _ctx: &mut Ctx) -> u32 {
         let v = self.read_reg(off);
         if self.bt.is_some() {
-            bt_log(format_args!("uartD: read {:#04x} -> {:#x} (rx {} queued {})", off, v, self.rx.len(), self.rx_sched.len()));
+            bt_log_regs(format_args!("uartD: read {:#04x} -> {:#x} (rx {} queued {})", off, v, self.rx.len(), self.rx_sched.len()));
         }
         if self.joycon.is_some() && off != MSR && std::env::var_os("SL_UART_LOG").is_some() {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -253,7 +253,7 @@ impl Mmio for Uart {
 
     fn write(&mut self, off: u32, val: u32, _ctx: &mut Ctx) {
         if self.bt.is_some() {
-            bt_log(format_args!("uartD: write {:#04x} <- {:#x}", off, val));
+            bt_log_regs(format_args!("uartD: write {:#04x} <- {:#x}", off, val));
         }
         // SL_UART_LOG=1: register writes and bytes sent on UARTs B-D
         // (the Joy-Con rails), the first few thousand.
@@ -305,15 +305,24 @@ impl Mmio for Uart {
     }
 }
 
-/// SL_BT_LOG=1: the Bluetooth controller's UART traffic (the first 20000
-/// lines).
+/// SL_BT_LOG=1 (or 2): the Bluetooth controller's UART traffic (the first
+/// 20000 lines).
 pub fn bt_log(what: std::fmt::Arguments) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if *ON.get_or_init(|| crate::log::flag("SL_BT_LOG", false))
+    if *ON.get_or_init(|| std::env::var("SL_BT_LOG").is_ok_and(|v| v != "0"))
         && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20000
     {
         crate::info!("{}", what);
+    }
+}
+
+/// SL_BT_LOG=2: also every register access on the Bluetooth UART (very
+/// many lines: the driver polls).
+pub fn bt_log_regs(what: std::fmt::Arguments) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("SL_BT_LOG").as_deref() == Ok("2")) {
+        bt_log(what);
     }
 }
 
