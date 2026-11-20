@@ -53,6 +53,13 @@ const WINBUF_SURFACE_KIND: u32 = 0x80b * 4;
 /// WIN_OPTIONS [4]: scan column (the source is read column by column: the
 /// 90 degree rotation for the Switch's portrait-mounted panel).
 const WIN_OPTIONS_SCAN_COLUMN: u32 = 1 << 4;
+/// WIN_OPTIONS [0] H_DIRECTION, [2] V_DIRECTION: scan the source backwards
+/// along a line / across lines. With column scanning a line runs down a
+/// source column, so H flips the landscape picture vertically and V
+/// horizontally.
+const WIN_OPTIONS_H_DIRECTION: u32 = 1 << 0;
+const WIN_OPTIONS_V_DIRECTION: u32 = 1 << 2;
+const WIN_OPTIONS_DIRECTIONS: u32 = WIN_OPTIONS_H_DIRECTION | WIN_OPTIONS_V_DIRECTION;
 
 pub struct Display {
     regs: RegFile,
@@ -64,6 +71,11 @@ pub struct Display {
     /// Framebuffer address writes so far: each is a new frame handed to
     /// the display (the window shows frames as they come).
     pub flips: u64,
+    /// Direction bits of the first column-scanned frame (the boot logo,
+    /// which is upright on the panel): the orientation the window shows as
+    /// is. Frames with other bits are mirrored relative to it.
+    upright_dirs: Option<u32>,
+    last_dirs: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -83,6 +95,9 @@ pub struct FbInfo {
     /// Layer depth (255 = bottom) and whether blending is bypassed.
     pub layer_depth: u32,
     pub opaque: bool,
+    /// Mirror the landscape picture left-right / top-bottom.
+    pub flip_x: bool,
+    pub flip_y: bool,
 }
 
 impl FbInfo {
@@ -132,7 +147,7 @@ impl FbInfo {
 
 impl Display {
     pub fn new() -> Display {
-        Display { regs: RegFile::default(), win: Default::default(), syncpt_incrs: Vec::new(), pending_incrs: Vec::new(), flips: 0 }
+        Display { regs: RegFile::default(), win: Default::default(), syncpt_incrs: Vec::new(), pending_incrs: Vec::new(), flips: 0, upright_dirs: None, last_dirs: 0 }
     }
 
     /// A frame has been scanned out: raise frame end and vertical blank.
@@ -186,6 +201,7 @@ impl Display {
             _ => (pre_px, pre_lines),
         };
         let blend = r.get(WIN_BLEND_LAYER_CONTROL);
+        let mirror = if scan_column { (r.get(WIN_OPTIONS) ^ self.upright_dirs.unwrap_or(0)) & WIN_OPTIONS_DIRECTIONS } else { 0 };
         Some(FbInfo {
             addr,
             width,
@@ -198,6 +214,8 @@ impl Display {
             src_h,
             layer_depth: blend & 0xff,
             opaque: blend & (1 << 24) != 0,
+            flip_x: mirror & WIN_OPTIONS_V_DIRECTION != 0,
+            flip_y: mirror & WIN_OPTIONS_H_DIRECTION != 0,
         })
     }
 
@@ -297,9 +315,15 @@ impl Display {
             let opaque = i == 0 || fb.opaque;
             // The source offset is a column part plus a row part (in both
             // layouts): look both up instead of computing per pixel.
-            let cols: Vec<usize> = (0..w).map(|x| fb.offset((x as u64 * fb.src_w as u64 / w as u64) as u32, 0) as usize).collect();
+            let cols: Vec<usize> = (0..w)
+                .map(|x| {
+                    let sx = (x as u64 * fb.src_w as u64 / w as u64) as u32;
+                    fb.offset(if fb.flip_x { fb.src_w - 1 - sx } else { sx }, 0) as usize
+                })
+                .collect();
             for y in 0..h {
                 let sy = (y as u64 * fb.src_h as u64 / h as u64) as u32;
+                let sy = if fb.flip_y { fb.src_h - 1 - sy } else { sy };
                 let row = fb.offset(0, sy) as usize;
                 let line = &mut img[(y * w * 3) as usize..((y + 1) * w * 3) as usize];
                 for (x, &c) in cols.iter().enumerate() {
@@ -340,6 +364,21 @@ impl Mmio for Display {
         if (WIN_FIRST..=WIN_LAST).contains(&off) {
             let w = self.selected();
             self.win[w].set(off, val);
+            if off == WINBUF_START_ADDR || off == WIN_OPTIONS {
+                let opts = self.win[w].get(WIN_OPTIONS);
+                if opts & (WIN_OPTIONS_ENABLE | WIN_OPTIONS_SCAN_COLUMN) == WIN_OPTIONS_ENABLE | WIN_OPTIONS_SCAN_COLUMN && self.win[w].get(WINBUF_START_ADDR) != 0 {
+                    let dirs = opts & WIN_OPTIONS_DIRECTIONS;
+                    match self.upright_dirs {
+                        None => {
+                            self.upright_dirs = Some(dirs);
+                            crate::info!("DC: window {} scans by column, direction bits {:#x} taken as upright", (b'A' + w as u8) as char, dirs);
+                        }
+                        Some(u) if dirs != self.last_dirs => crate::info!("DC: window {} direction bits now {:#x} (upright {:#x})", (b'A' + w as u8) as char, dirs, u),
+                        _ => {}
+                    }
+                    self.last_dirs = dirs;
+                }
+            }
             if off == WINBUF_START_ADDR {
                 self.flips += 1;
                 crate::debug!("DC: window {} framebuffer at {:#x}", (b'A' + w as u8) as char, val);
@@ -403,8 +442,19 @@ mod pixel_tests {
     use super::*;
 
     #[test]
+    fn mirrored_windows_compose_flipped() {
+        // 2x2 landscape source, top row red, bottom row blue.
+        let fb = FbInfo { addr: 0x1000, width: 2, height: 2, stride: 8, depth: 13, block_height: None, scan_column: true, src_w: 2, src_h: 2, layer_depth: 0, opaque: true, flip_x: false, flip_y: false };
+        let src = [[255u8, 0, 0, 255]; 2].concat().into_iter().chain([[0u8, 0, 255, 255]; 2].concat()).collect::<Vec<u8>>();
+        let (_, _, img) = Display::compose_layers(&[(fb, src.clone())]);
+        assert_eq!(&img[..3], &[255, 0, 0]);
+        let (_, _, img) = Display::compose_layers(&[(FbInfo { flip_y: true, ..fb }, src)]);
+        assert_eq!(&img[..3], &[0, 0, 255]);
+    }
+
+    #[test]
     fn block_linear_offsets_split_into_column_and_row() {
-        let fb = FbInfo { addr: 0, width: 720, height: 1280, stride: 5120, depth: 13, block_height: Some(16), scan_column: true, src_w: 1280, src_h: 720, layer_depth: 255, opaque: true };
+        let fb = FbInfo { addr: 0, width: 720, height: 1280, stride: 5120, depth: 13, block_height: Some(16), scan_column: true, src_w: 1280, src_h: 720, layer_depth: 255, opaque: true, flip_x: false, flip_y: false };
         for (x, y) in [(0, 0), (17, 9), (1279, 719), (640, 130), (63, 127)] {
             assert_eq!(fb.offset(x, y), fb.offset(x, 0) + fb.offset(0, y), "({}, {})", x, y);
         }
@@ -412,7 +462,7 @@ mod pixel_tests {
 
     #[test]
     fn sixteen_bit_framebuffers_decode() {
-        let fb = FbInfo { addr: 0, width: 2, height: 1, stride: 4, depth: 6, block_height: None, scan_column: false, src_w: 2, src_h: 1, layer_depth: 0, opaque: true };
+        let fb = FbInfo { addr: 0, width: 2, height: 1, stride: 4, depth: 6, block_height: None, scan_column: false, src_w: 2, src_h: 1, layer_depth: 0, opaque: true, flip_x: false, flip_y: false };
         // RGB565: pure red, then pure blue; a third pixel is past the line.
         let line = [0x00, 0xf8, 0x1f, 0x00];
         assert_eq!(fb.pixel(&line, 0), [255, 0, 0, 255]);
