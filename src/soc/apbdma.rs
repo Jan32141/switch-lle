@@ -5,7 +5,8 @@
 //!               continuous), [21] flow control, [20:16] request (device)
 //!   STA   0x04  [31] busy, [30] end-of-transfer interrupt (write 1 clears)
 //!   AHB_PTR 0x10 memory address, APB_PTR 0x18 device FIFO address
-//!   WCOUNT  0x20 32-bit words to move, minus one
+//!   WCOUNT  0x20 bytes to move minus 4, in [15:2] (whole words; Horizon's
+//!               UART driver moves a packet's last 1-3 bytes by PIO)
 //!   BYTE_STA 0x08 bytes transferred so far (counts up)
 //!   WORD_TRANSFER 0x24 the hardware word counter: it counts down from
 //!               WCOUNT, so bytes moved = length - 4 - value (as Linux's
@@ -44,9 +45,10 @@ pub struct Channel {
 }
 
 impl Channel {
-    /// Bytes per transfer.
+    /// Bytes per transfer. (Reading WCOUNT as words minus one moved four
+    /// times the data: a 208-byte Bluetooth packet went out as 820 bytes.)
     pub fn len(&self) -> u32 {
-        ((self.wcount & 0xffff) + 1) * 4
+        (self.wcount & 0xfffc) + 4
     }
 
     /// The down-counting word counter (WCOUNT encoding: bytes left - 4).
@@ -167,6 +169,22 @@ impl Mmio for ApbDma {
             0x20 => c.wcount,
             0x24 => c.count(),
             _ => 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wcount_is_bytes_minus_four() {
+        // Horizon's UART driver: a 208-byte packet, then 180 of 183 bytes
+        // (the last 3 go by PIO), and a 4 KiB receive buffer.
+        for (wcount, len) in [(204, 208), (176, 180), (4092, 4096)] {
+            let c = Channel { wcount, ..Default::default() };
+            assert_eq!(c.len(), len);
+            assert_eq!(c.count(), wcount);
         }
     }
 }
