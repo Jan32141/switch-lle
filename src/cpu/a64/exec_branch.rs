@@ -191,6 +191,10 @@ impl Core {
                         crate::warn!("  its last debug output: {}", m);
                     }
                 }
+                if imm == 0x21 && self.el == 0 && super::ipcnames::err_watch() {
+                    let full = self.read_el0_bytes(bus, self.tpidrro_el0, 0x80);
+                    super::ipcnames::err_watch_request(self.ttbr0[1] >> 48, self.tpidrro_el0, self.x[0] as u32, &full);
+                }
                 let traced = self.trace_svc && self.el == 0 && self.trace_svc_asid.is_none_or(|a| a == self.ttbr0[1] >> 48);
                 let remember = self.el == 0 && super::svcstate::enabled();
                 if traced || remember {

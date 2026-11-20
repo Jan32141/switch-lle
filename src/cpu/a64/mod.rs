@@ -598,6 +598,17 @@ impl Core {
                 );
             }
         }
+        if new_el == 0 && ipcnames::err_watch() && ipcnames::err_watch_pending(self.ttbr0[1] >> 48, self.tpidrro_el0) {
+            let asid = self.ttbr0[1] >> 48;
+            let b = self.read_el0_bytes(bus, self.tpidrro_el0, 0x40);
+            if let Some(line) = ipcnames::err_watch_reply(asid, self.tpidrro_el0, self.x[0], &b) {
+                crate::warn!("IPC error: {} (asid {:#x}): {}", svcstate::name_of(asid), asid, line);
+            }
+            if self.x[0] == 0 && self.pending_svc.is_empty() {
+                // Learn the names of handles replies carry (as the trace does).
+                ipcnames::reply(asid, self.id, &b);
+            }
+        }
         if new_el == 0 && !self.pending_svc.is_empty() {
             // Match the return to the SVC by address space and return address.
             let asid = self.ttbr0[1] >> 48;

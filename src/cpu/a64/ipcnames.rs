@@ -10,6 +10,47 @@ use std::sync::Mutex;
 static NAMES: Mutex<Option<HashMap<(u64, u32), String>>> = Mutex::new(None);
 /// (address space, core) -> name for the handles the pending reply carries.
 static PENDING: Mutex<Option<HashMap<(u64, usize), String>>> = Mutex::new(None);
+/// SL_IPC_ERR: (address space, thread TLS) -> the request awaiting its
+/// reply, to report replies that carry an error result.
+static ERR_WATCH: Mutex<Option<HashMap<(u64, u64), String>>> = Mutex::new(None);
+
+/// Whether failed IPC replies are reported (SL_IPC_ERR=1, with
+/// SL_SVC_STATE=1 for process and service names).
+pub fn err_watch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::log::flag("SL_IPC_ERR", false))
+}
+
+/// A request on `handle` from the thread whose TLS is at `tls_addr`.
+pub fn err_watch_request(asid: u64, tls_addr: u64, handle: u32, tls: &[u8]) {
+    let w = words(tls);
+    let session = name_of(asid, handle).unwrap_or_else(|| format!("handle {:x}", handle));
+    let label = match cmif_command(&w) {
+        Some(c) => format!("{}#{}", session, c),
+        None => session,
+    };
+    ERR_WATCH.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert((asid, tls_addr), label);
+}
+
+/// Whether the thread at `tls_addr` awaits a watched reply.
+pub fn err_watch_pending(asid: u64, tls_addr: u64) -> bool {
+    ERR_WATCH.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&(asid, tls_addr)))
+}
+
+/// The reply has arrived (back in user mode): the failure line if the
+/// kernel (`svc_result`) or the CMIF result in `tls` reports an error.
+pub fn err_watch_reply(asid: u64, tls_addr: u64, svc_result: u64, tls: &[u8]) -> Option<String> {
+    let label = ERR_WATCH.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&(asid, tls_addr))?;
+    let code = |r: u32| format!("{:#x} = {}-{:04}", r, 2000 + (r & 0x1ff), (r >> 9) & 0x1fff);
+    if svc_result != 0 {
+        return Some(format!("{} -> svcSendSyncRequest failed {}", label, code(svc_result as u32)));
+    }
+    let w = words(tls);
+    // CMIF reply: "SFCO", version, result.
+    let i = w.iter().position(|&v| v == 0x4f43_4653)?;
+    let r = *w.get(i + 2)?;
+    (r != 0).then(|| format!("{} -> {}", label, code(r)))
+}
 
 fn words(tls: &[u8]) -> Vec<u32> {
     tls.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect()
