@@ -150,6 +150,43 @@ impl Core {
                     );
                     let regs: Vec<String> = (19..29).map(|r| format!("x{}={:#x}", r, self.x[r])).collect();
                     crate::warn!("  {}", regs.join(" "));
+                    // Text the saved registers and the stack point at: an
+                    // assertion's expression, function and file name.
+                    let sp = self.sp();
+                    let stack = self.read_el0_bytes(bus, sp, 0x200);
+                    let mut cands: Vec<(String, u64)> = (19..29).map(|r| (format!("x{}", r), self.x[r])).collect();
+                    for (i, w) in stack.chunks_exact(8).enumerate() {
+                        cands.push((format!("sp+{:#x}", i * 8), u64::from_le_bytes(w.try_into().unwrap())));
+                    }
+                    let mut seen = std::collections::HashSet::new();
+                    for (who, p) in cands {
+                        if p < 0x1000 || !seen.insert(p) {
+                            continue;
+                        }
+                        let b = self.read_el0_bytes(bus, p, 160);
+                        let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+                        if n >= 4 && b[..n].iter().all(|&c| (0x20..0x7f).contains(&c) || c == b'\n' || c == b'\t') {
+                            crate::warn!("  {} -> \"{}\"", who, String::from_utf8_lossy(&b[..n]));
+                        }
+                    }
+                    // SL_BREAK_DUMP=1: write the breaking program's module
+                    // (from its base up to the first unmapped page) to
+                    // break_<name>_<base>.bin for disassembly.
+                    if let (Some(b), true) = (base, std::env::var("SL_BREAK_DUMP").is_ok_and(|v| v != "0")) {
+                        let mut img = Vec::new();
+                        while img.len() < 0x400_0000 {
+                            let page = self.read_el0_bytes(bus, b + img.len() as u64, 0x1000);
+                            if page.len() < 0x1000 {
+                                break;
+                            }
+                            img.extend_from_slice(&page);
+                        }
+                        let name = format!("break_{}_{:x}.bin", super::svcstate::name_of(asid), b);
+                        match std::fs::write(&name, &img) {
+                            Ok(()) => crate::warn!("  wrote {} ({} KiB)", name, img.len() / 1024),
+                            Err(e) => crate::warn!("  could not write {}: {}", name, e),
+                        }
+                    }
                     for m in super::svcstate::debug_strings(asid) {
                         crate::warn!("  its last debug output: {}", m);
                     }
