@@ -128,6 +128,12 @@ impl Uart {
             }
             return;
         }
+        // SL_UART_LOG: what goes out on a port with nothing attached (such
+        // as the Bluetooth controller's HCI UART).
+        if self.port != 'A' && std::env::var_os("SL_UART_LOG").is_some() && !data.is_empty() {
+            let hex: Vec<String> = data.iter().take(64).map(|b| format!("{:02x}", b)).collect();
+            crate::info!("uart{}: sent {} bytes, nothing attached: {}", self.port, data.len(), hex.join(" "));
+        }
         for &b in data {
             self.tx(b);
         }

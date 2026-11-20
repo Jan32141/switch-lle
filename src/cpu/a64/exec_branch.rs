@@ -96,6 +96,31 @@ impl Core {
                         self.stopped = true;
                     }
                 }
+                // A process breaking (crashing on purpose): always worth a
+                // line, with its reason and info (often a result code).
+                if self.el == 0 && imm == 0x26 {
+                    let asid = self.ttbr0[1] >> 48;
+                    let info = self.read_el0_bytes(bus, self.x[1], (self.x[2] as usize).min(0x40));
+                    let hex: Vec<String> = info.chunks(4).map(|w| {
+                        let mut b = [0u8; 4];
+                        b[..w.len()].copy_from_slice(w);
+                        format!("{:08x}", u32::from_le_bytes(b))
+                    }).collect();
+                    crate::warn!(
+                        "svcBreak: core{} asid {:#x} {} pc {:#x} lr {:#x} reason {:#x} info[{}] {}",
+                        self.id,
+                        asid,
+                        super::svcstate::name_of(asid),
+                        self.cur_pc,
+                        self.x[30],
+                        self.x[0],
+                        self.x[2],
+                        hex.join(" ")
+                    );
+                    for m in super::svcstate::debug_strings(asid) {
+                        crate::warn!("  its last debug output: {}", m);
+                    }
+                }
                 let traced = self.trace_svc && self.el == 0 && self.trace_svc_asid.is_none_or(|a| a == self.ttbr0[1] >> 48);
                 let remember = self.el == 0 && super::svcstate::enabled();
                 if traced || remember {
@@ -106,6 +131,9 @@ impl Core {
                         let n = (self.x[1] as usize).min(512);
                         let b = self.read_el0_bytes(bus, self.x[0], n);
                         extra = format!(" \"{}\"", String::from_utf8_lossy(&b).trim_end());
+                        if remember {
+                            super::svcstate::debug_string(asid, String::from_utf8_lossy(&b).trim_end());
+                        }
                     } else if imm == 0x1f || imm == 0x71 {
                         // ConnectToNamedPort(_, name) / ManageNamedPort(_, name, ..)
                         let b = self.read_el0_bytes(bus, self.x[1], 12);

@@ -32,6 +32,8 @@ struct State {
     spaces: HashMap<u64, (u64, u64)>,
     /// Service names registered with sm, and by which address space.
     registered: HashMap<String, u64>,
+    /// The last debug output (svcOutputDebugString) of each address space.
+    debug: HashMap<u64, VecDeque<String>>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -76,6 +78,22 @@ pub fn record(asid: u64, thread: u64, now_us: u64, ttbr0: u64, pc: u64, line: St
     e.calls += 1;
     e.run_us = 0;
     e.warned = false;
+}
+
+/// Debug output of a process (svcOutputDebugString): the last few are
+/// kept to show with a crash.
+pub fn debug_string(asid: u64, text: &str) {
+    let mut g = STATE.lock().unwrap();
+    let q = g.get_or_insert_with(State::default).debug.entry(asid).or_default();
+    if q.len() == 8 {
+        q.pop_front();
+    }
+    q.push_back(text.chars().take(300).collect());
+}
+
+pub fn debug_strings(asid: u64) -> Vec<String> {
+    let g = STATE.lock().unwrap();
+    g.as_ref().and_then(|s| s.debug.get(&asid)).map(|q| q.iter().cloned().collect()).unwrap_or_default()
 }
 
 /// A service registration with sm (TIPC RegisterService: header 0x12,
