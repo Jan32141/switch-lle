@@ -44,6 +44,8 @@ pub struct Uart {
     /// A Joy-Con on this port's rail: transmitted bytes go to it and its
     /// replies come back as received data.
     pub joycon: Option<super::joycon::JoyCon>,
+    /// The Bluetooth controller (on UART-D): HCI over H4.
+    pub bt: Option<super::bthci::BtController>,
     /// End of receive data: a burst of received bytes has ended.
     pub eord: bool,
     /// Transmit holding register empty interrupt pending.
@@ -78,6 +80,7 @@ impl Uart {
             rx: VecDeque::new(),
             echo: true,
             joycon: None,
+            bt: None,
             eord: false,
             thre: false,
             now_us: 0,
@@ -86,6 +89,12 @@ impl Uart {
             eord_at: None,
             last_rx_us: 0,
         }
+    }
+
+    /// Something is attached that talks back (a Joy-Con, the Bluetooth
+    /// controller): the line, its DMA and its interrupts are modelled.
+    pub fn attached(&self) -> bool {
+        self.joycon.is_some() || self.bt.is_some()
     }
 
     /// Advance the rail's line timing to `now` (microseconds).
@@ -113,10 +122,14 @@ impl Uart {
 
     /// Bytes sent by the CPU or a DMA channel.
     pub fn transmit(&mut self, data: &[u8]) {
-        if let Some(jc) = self.joycon.as_mut() {
+        if self.joycon.is_some() || self.bt.is_some() {
             let start = self.tx_busy_until.max(self.now_us);
             self.tx_busy_until = start + data.len() as u64 * BYTE_US;
-            let reply = jc.receive(data);
+            let reply = match (self.joycon.as_mut(), self.bt.as_mut()) {
+                (Some(jc), _) => jc.receive(data),
+                (None, Some(bt)) => bt.receive(data),
+                _ => Vec::new(),
+            };
             if !reply.is_empty() {
                 // The Joy-Con answers after the request has gone out.
                 let mut t = self.tx_busy_until.max(self.rx_sched.back().map_or(0, |b| b.0)) + 50;
@@ -169,8 +182,8 @@ impl Uart {
 
     /// The interrupt identification: the highest priority pending source.
     fn iir_id(&self) -> u32 {
-        // Interrupts are only modelled on the Joy-Con rails so far.
-        if self.joycon.is_none() {
+        // Interrupts are only modelled where something is attached.
+        if !self.attached() {
             return 0x01;
         }
         // Receive data at the FIFO trigger level (FCR [7:6]: 1, 4, 8, 16

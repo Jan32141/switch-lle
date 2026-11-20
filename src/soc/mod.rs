@@ -32,6 +32,7 @@ pub mod max77620_rtc;
 pub mod compute;
 pub mod gcasic;
 pub mod gpu3d;
+pub mod bthci;
 pub mod joycon;
 pub mod shader;
 pub mod maxwell3d;

@@ -228,6 +228,10 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
         let z = crate::soc::gpio::port_index("Z");
         m.bus.dev.gpio.set_input(z, 1, false);
     }
+    // The Bluetooth controller on UART-D (SL_BT=0: none, as before).
+    if crate::log::flag("SL_BT", true) {
+        m.bus.dev.uart[3].bt = Some(crate::soc::bthci::BtController::new());
+    }
     // SL_JOYCON=1: Joy-Con attached on both rails at boot; L or R: only
     // that one. The window's menu bar attaches and detaches them live.
     // Default: both attached (as if docked in the console's rails).

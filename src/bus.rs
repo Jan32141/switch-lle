@@ -401,7 +401,7 @@ impl Bus {
         use crate::soc::apbdma::{CSR_DIR, IRQ_BASE, NUM_CHANNELS};
         let now = self.clock.us();
         for u in self.dev.uart.iter_mut() {
-            if u.joycon.is_some() {
+            if u.attached() {
                 u.tick(now);
             }
         }
@@ -431,8 +431,8 @@ impl Bus {
                 19 => 3,
                 _ => continue,
             };
-            // Only the Joy-Con rails are serviced so far.
-            if self.dev.uart[u].joycon.is_none() {
+            // Only ports with something attached are serviced.
+            if !self.dev.uart[u].attached() {
                 continue;
             }
             let len = c.len();
@@ -475,9 +475,9 @@ impl Bus {
         for n in 0..NUM_CHANNELS {
             self.dev.gic.set_spi(IRQ_BASE + n, self.dev.apbdma.irq(n));
         }
-        // Only rails with a Joy-Con have modelled interrupts so far.
+        // Only ports with something attached have modelled interrupts.
         for (u, irq) in UART_IRQS.iter().enumerate() {
-            if self.dev.uart[u].joycon.is_some() {
+            if self.dev.uart[u].attached() {
                 self.dev.gic.set_spi(*irq, self.dev.uart[u].interrupt_line());
             }
         }
