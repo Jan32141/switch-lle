@@ -32,6 +32,8 @@ STORAGE / CONSOLE DATA (all are your own dumps):
     --gamecard <file.xci>          a game card in the slot (game card ASIC on SDMMC2;
                                    the ASIC handshake is not emulated yet)
     --writable                     let the guest write to the images
+    --sd-writable                  let the guest write to the SD card image only (the
+                                   eMMC images stay untouched)
     --fresh                        with --nand <dir>: start without the console's saved
                                    writes (<dir>/saved_writes.bin) and do not save them
     --fuses <file>                 fuse cache dump (0x7000F900.., 0x300 bytes)
@@ -238,6 +240,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--sd" => cfg.sd = Some(next(&mut it, &a)?.into()),
             "--gamecard" => cfg.gamecard = Some(next(&mut it, &a)?.into()),
             "--writable" => cfg.writable_storage = true,
+            "--sd-writable" => cfg.writable_sd = true,
             "--fresh" => cfg.fresh_nand = true,
             "--fuses" => cfg.fuses = Some(next(&mut it, &a)?.into()),
             "--dev" => cfg.dev_unit = true,

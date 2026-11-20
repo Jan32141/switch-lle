@@ -36,6 +36,8 @@ pub struct Config {
     /// Game card image (XCI) in the card slot.
     pub gamecard: Option<PathBuf>,
     pub writable_storage: bool,
+    /// Write the guest's changes into the SD card image (only it).
+    pub writable_sd: bool,
     /// Generated NAND: ignore and do not write `saved_writes.bin`.
     pub fresh_nand: bool,
     /// Extra blobs: (path, physical address)
@@ -223,7 +225,7 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
         insert_gamecard(&mut m, Some(xci))?;
     }
     if let Some(sd) = &cfg.sd {
-        m.bus.dev.sdmmc[0].attach(Card::new(CardKind::Sd, vec![storage(sd, cfg.writable_storage)?]));
+        m.bus.dev.sdmmc[0].attach(Card::new(CardKind::Sd, vec![storage(sd, cfg.writable_storage || cfg.writable_sd)?]));
         // SD card detect (GPIO Z1) is active low.
         let z = crate::soc::gpio::port_index("Z");
         m.bus.dev.gpio.set_input(z, 1, false);
