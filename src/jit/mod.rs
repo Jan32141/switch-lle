@@ -454,8 +454,17 @@ mod imp {
             {
                 return core.run(bus, n);
             }
-            // Debugging hooks need the interpreter around their pcs.
-            let hooks: Vec<u64> = core
+            // Debugging hooks need the interpreter around their pcs (usually
+            // there are none: then nothing is collected).
+            use crate::cpu::a64::alloc_hack;
+            let any_hooks = !(core.tracepoints.is_empty()
+                && core.breakpoints.is_empty()
+                && core.dumps.is_empty()
+                && alloc_hack::pcs().is_empty()
+                && alloc_hack::skip_pcs().is_empty()
+                && alloc_hack::ret_pcs().is_empty()
+                && alloc_hack::jumps().is_empty());
+            let hooks: Vec<u64> = if !any_hooks { Vec::new() } else { core
                 .tracepoints
                 .iter()
                 // Breakpoints too: translated code runs up to them.
@@ -466,7 +475,7 @@ mod imp {
                 .chain(crate::cpu::a64::alloc_hack::ret_pcs())
                 .chain(crate::cpu::a64::alloc_hack::jumps().iter().map(|j| &j.0))
                 .copied()
-                .collect();
+                .collect() };
             let mut done = 0;
             while done < n && !core.stopped {
                 if core.halted {

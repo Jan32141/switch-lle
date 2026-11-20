@@ -332,6 +332,7 @@ const OFF_CPTR3: i32 = std::mem::offset_of!(Core, cptr_el3) as i32;
 /// xmm register numbers.
 const XMM0: u8 = 0;
 const XMM1: u8 = 1;
+const XMM2: u8 = 2;
 const OFF_N: i32 = std::mem::offset_of!(Core, n) as i32;
 const OFF_Z: i32 = std::mem::offset_of!(Core, z) as i32;
 const OFF_C: i32 = std::mem::offset_of!(Core, c) as i32;
@@ -1352,6 +1353,55 @@ impl Translator<'_> {
             self.e.bind(done);
             return Some(Flow::Continue);
         }
+        // FMADD / FMSUB / FNMADD / FNMSUB, single and double, with the
+        // host's fused multiply-add: rounded once, like the interpreter's
+        // mul_add. A NaN result goes to the interpreter (which NaN).
+        if i & 0xff00_0000 == 0x1f00_0000 && ftype <= 1 && host_fma() {
+            let ra = bits(i, 14, 10);
+            // (o1, o0): FMADD a + n*m, FMSUB a - n*m, FNMADD -a - n*m,
+            // FNMSUB n*m - a.
+            let op = [0xb9, 0xbd, 0xbf, 0xbb][((bit(i, 21) as usize) << 1) | bit(i, 15) as usize];
+            let slow = self.fp_guard();
+            let e = &mut self.e;
+            let load = |e: &mut Emitter, x: u8, r: u32| if ftype == 0 { e.movd_load(x, RBX, v(r)) } else { e.movq_load(x, RBX, v(r)) };
+            load(e, XMM0, ra);
+            load(e, XMM1, rn);
+            load(e, XMM2, rm);
+            e.vfma231(op, ftype == 1, XMM0, XMM1, XMM2);
+            if ftype == 0 {
+                e.sse_rr(0xf3, 0x5a, XMM1, XMM0); // cvtss2sd xmm1, xmm0
+                e.pop_rr(0x2e, XMM1, XMM1);
+            } else {
+                e.pop_rr(0x2e, XMM0, XMM0);
+            }
+            let nan = e.jcc_fwd(cc::P);
+            e.movdqu_store(RBX, v(rd), XMM0);
+            let done = self.e.jmp_fwd();
+            self.e.bind(nan);
+            self.e.bind(slow);
+            self.interp(i, pc, idx, false);
+            self.e.bind(done);
+            return Some(Flow::Continue);
+        }
+        // FCSEL, single and double: the selected register's low bits, the
+        // rest of Vd cleared.
+        if i & 0xff20_0c00 == 0x1e20_0c00 && ftype <= 1 {
+            let size = if ftype == 0 { 4 } else { 8 };
+            // The condition before the FP check (which changes the x86 flags).
+            self.cond(bits(i, 15, 12));
+            self.e.mov_rr(RDX, RAX);
+            let slow = self.fp_guard();
+            let e = &mut self.e;
+            e.load_sized(RSI, RBX, v(rn), size, 0);
+            e.load_sized(RDI, RBX, v(rm), size, 0);
+            e.test_rr(RDX, RDX);
+            e.cmov64(cc::E, RSI, RDI);
+            e.store64(RBX, v(rd), RSI);
+            e.mov_ri(RSI, 0);
+            e.store64(RBX, v(rd) + 8, RSI);
+            self.fp_tail(slow, i, pc, idx);
+            return Some(Flow::Continue);
+        }
         // FCMP / FCMPE (with a register or #0.0), single and double: ucomisd
         // (singles widened exactly first), NZCV as the interpreter sets
         // them: equal 0110, less 1000, greater 0010, unordered 0011.
@@ -2066,6 +2116,21 @@ impl Translator<'_> {
             self.st(rd, RAX, false, sf);
             return Some(Flow::Continue);
         }
+        // EXTR (ROR immediate when Rn = Rm): (Rn:Rm) >> lsb.
+        if i & 0x7fa0_0000 == 0x1380_0000 && bit(i, 22) == sf && (sf || bits(i, 15, 10) < 32) {
+            let (rm, lsb, rn, rd) = (bits(i, 20, 16), bits(i, 15, 10) as u8, bits(i, 9, 5), bits(i, 4, 0));
+            self.ld(RAX, rm, false);
+            if rn == rm {
+                if lsb != 0 {
+                    self.e.shift_ri_w(Shift::Ror, RAX, lsb, sf);
+                }
+            } else {
+                self.ld(RCX, rn, false);
+                self.e.shrd_ri(RAX, RCX, lsb, sf);
+            }
+            self.st(rd, RAX, false, sf);
+            return Some(Flow::Continue);
+        }
         // SBFM / UBFM
         if i & 0x1f80_0000 == 0x1300_0000 {
             let opc = bits(i, 30, 29);
@@ -2312,6 +2377,11 @@ fn host_sse41() -> bool {
 fn host_ssse3() -> bool {
     static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *HAS.get_or_init(|| std::arch::is_x86_feature_detected!("ssse3"))
+}
+
+fn host_fma() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| std::arch::is_x86_feature_detected!("fma") && std::arch::is_x86_feature_detected!("avx"))
 }
 
 fn host_lzcnt() -> bool {

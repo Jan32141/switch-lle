@@ -12,6 +12,10 @@ A57_CFLAGS    := --target=aarch64-none-elf -march=armv8-a -mgeneral-regs-only -m
 
 all: $(BUILD)/demo.bin
 
+# Benchmark: build/bench.bin (see bench/)
+bench: $(BUILD)/bench.bin
+# make bench BENCH_FLAGS=-DPHASES=0x20: only phase 6 (rebuild with -B)
+
 $(BUILD):
 	mkdir -p $@
 
@@ -35,7 +39,23 @@ $(BUILD)/demo.bin: $(BUILD)/bpmp-start.o $(BUILD)/bpmp-main.o $(BUILD)/bpmp-lib.
 	$(LD) -T bpmp/link.ld -o $(BUILD)/demo.elf $(filter %.o,$^)
 	$(OBJCOPY) -O binary $(BUILD)/demo.elf $@
 
+# The benchmark's A57 image: kernel at EL1, workload at EL0 (with SIMD).
+$(BUILD)/bench-start.o: bench/start.S | $(BUILD)
+	$(CC) $(A57_CFLAGS) -c -o $@ $<
+$(BUILD)/bench-kernel.o: bench/kernel.c common/regs.h | $(BUILD)
+	$(CC) $(A57_CFLAGS) -c -o $@ $<
+$(BUILD)/bench-user.o: bench/user.c | $(BUILD)
+	$(CC) --target=aarch64-none-elf -march=armv8-a -O2 -ffreestanding -fno-builtin -nostdlib -Wall -Wextra -std=c11 $(BENCH_FLAGS) -c -o $@ $<
+$(BUILD)/bench-a57.bin: $(BUILD)/bench-start.o $(BUILD)/bench-kernel.o $(BUILD)/bench-user.o $(BUILD)/a57-lib.o bench/link.ld
+	$(LD) -T bench/link.ld -o $(BUILD)/bench-a57.elf $(filter %.o,$^)
+	$(OBJCOPY) -O binary $(BUILD)/bench-a57.elf $@
+$(BUILD)/bpmp-start-bench.o: bpmp/start.S $(BUILD)/bench-a57.bin | $(BUILD)
+	$(CC) $(BPMP_CFLAGS) -DA57_BLOB='"$(BUILD)/bench-a57.bin"' -c -o $@ $<
+$(BUILD)/bench.bin: $(BUILD)/bpmp-start-bench.o $(BUILD)/bpmp-main.o $(BUILD)/bpmp-lib.o bpmp/link.ld
+	$(LD) -T bpmp/link.ld -o $(BUILD)/bench.elf $(filter %.o,$^)
+	$(OBJCOPY) -O binary $(BUILD)/bench.elf $@
+
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all clean
+.PHONY: bench all clean

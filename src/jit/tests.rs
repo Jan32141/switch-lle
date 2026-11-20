@@ -513,7 +513,7 @@ fn a64_stores_with_a_reservation_armed() {
 fn random_new_native(rng: &mut Rng) -> u32 {
     let r = |rng: &mut Rng| rng.below(31);
     let v = |rng: &mut Rng| rng.below(32);
-    match rng.below(9) {
+    match rng.below(12) {
         // MOVI / MVNI / FMOV (vector, immediate)
         0 => loop {
             let i = 0x0f00_0400 | rng.below(2) << 30 | rng.below(2) << 29 | rng.below(8) << 16 | rng.below(16) << 12 | rng.below(32) << 5 | v(rng);
@@ -551,6 +551,17 @@ fn random_new_native(rng: &mut Rng) -> u32 {
         }
         // PRFM (immediate)
         7 => 0xf980_0000 | rng.below(4096) << 10 | r(rng) << 5 | rng.below(32),
+        // EXTR / ROR (immediate), 32 or 64 bits
+        8 => {
+            let sf = rng.below(2);
+            let rn = r(rng);
+            let rm = if rng.below(2) == 0 { rn } else { r(rng) };
+            (sf << 31) | 0x1380_0000 | (sf << 22) | rm << 16 | rng.below(if sf == 1 { 64 } else { 32 }) << 10 | rn << 5 | r(rng)
+        }
+        // FMADD / FMSUB / FNMADD / FNMSUB (S or D)
+        9 => 0x1f00_0000 | rng.below(2) << 22 | rng.below(2) << 21 | v(rng) << 16 | rng.below(2) << 15 | v(rng) << 10 | v(rng) << 5 | v(rng),
+        // FCSEL (S or D)
+        10 => 0x1e20_0c00 | rng.below(2) << 22 | v(rng) << 16 | rng.below(16) << 12 | v(rng) << 5 | v(rng),
         // plain ALU filler so the block is more than the new instructions
         _ => 0x8b00_0000 | r(rng) << 16 | r(rng) << 5 | r(rng),
     }
@@ -595,6 +606,9 @@ fn random_flag_pair(rng: &mut Rng, out: &mut Vec<u32>) {
         1 => out.push(rng.below(2) << 31 | rng.below(2) << 30 | 0x1a80_0000 | r(rng) << 16 | cond << 12 | rng.below(2) << 10 | r(rng) << 5 | r(rng)),
         // CCMP / CCMN (register)
         2 => out.push(rng.below(2) << 31 | rng.below(2) << 30 | 0x3a40_0000 | r(rng) << 16 | cond << 12 | r(rng) << 5 | rng.below(16)),
+        // FCSEL (S or D): the first FP instruction of the block checks
+        // FP access, which changes the x86 flags
+        3 if rng.below(2) == 0 => out.push(0x1e20_0c00 | rng.below(2) << 22 | rng.below(32) << 16 | cond << 12 | rng.below(32) << 5 | rng.below(32)),
         // CSET (CSINC xd, xzr, xzr, invert(cond))
         _ => out.push(sf | 0x1a9f_07e0 | (cond ^ 1) << 12 | r(rng)),
     }

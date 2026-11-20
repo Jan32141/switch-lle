@@ -422,6 +422,27 @@ impl Emitter {
         self.modrm(3, dst, src);
     }
 
+    /// VEX.LIG.66.0F38 op /r with three xmm registers (0..=7): the FMA3
+    /// "231" forms, dst = ±(a * b) ± dst (vfmadd231 B9, vfmsub231 BB,
+    /// vfnmadd231 BD, vfnmsub231 BF; `w64` = sd, else ss).
+    pub fn vfma231(&mut self, op: u8, w64: bool, dst: u8, a: u8, b: u8) {
+        debug_assert!(dst < 8 && a < 8 && b < 8);
+        self.b(0xc4);
+        self.b(0xe2); // R X B inverted (all low registers), map 0F38
+        self.b(((w64 as u8) << 7) | ((!a & 0xf) << 3) | 0x01); // W, vvvv = a, L0, pp = 66
+        self.b(op);
+        self.modrm(3, dst, b);
+    }
+
+    /// shrd dst, src, n: dst = (src:dst) >> n.
+    pub fn shrd_ri(&mut self, dst: u8, src: u8, n: u8, w64: bool) {
+        self.rex(w64, src, 0, dst, false);
+        self.b(0x0f);
+        self.b(0xac);
+        self.modrm(3, src, dst);
+        self.b(n);
+    }
+
     /// imul r64, r64
     pub fn imul_rr64(&mut self, dst: u8, src: u8) {
         self.rex(true, dst, 0, src, false);

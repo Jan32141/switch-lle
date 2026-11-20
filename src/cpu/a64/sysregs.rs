@@ -133,7 +133,8 @@ impl Core {
             // EL0 may read some EL1-encoded counters only through *_EL0 names.
             return Err(self.undefined());
         }
-        let count = bus.clock.cntpct();
+        // Only the counter registers need the time (a division).
+        let count = || bus.clock.cntpct();
         Ok(match key {
             MIDR_EL1 => MIDR_VALUE,
             MPIDR_EL1 => 0x8000_0000 | self.id as u64,
@@ -209,26 +210,26 @@ impl Core {
             TPIDR_EL3 => self.tpidr[3],
             TPIDRRO_EL0 => self.tpidrro_el0,
             CNTFRQ_EL0 => self.cntfrq,
-            CNTPCT_EL0 => count,
-            CNTVCT_EL0 => count.wrapping_sub(self.cntvoff_el2),
+            CNTPCT_EL0 => count(),
+            CNTVCT_EL0 => count().wrapping_sub(self.cntvoff_el2),
             CNTKCTL_EL1 => self.cntkctl_el1,
             CNTHCTL_EL2 => self.cnthctl_el2,
             CNTVOFF_EL2 => self.cntvoff_el2,
-            CNTP_CTL_EL0 => self.cntp.ctl | ((self.cntp.istatus(count) as u64) << 2),
+            CNTP_CTL_EL0 => self.cntp.ctl | ((self.cntp.istatus(count()) as u64) << 2),
             CNTP_CVAL_EL0 => self.cntp.cval,
-            CNTP_TVAL_EL0 => Self::tval_read(count, self.cntp.cval),
+            CNTP_TVAL_EL0 => Self::tval_read(count(), self.cntp.cval),
             CNTV_CTL_EL0 => {
-                let vc = count.wrapping_sub(self.cntvoff_el2);
+                let vc = count().wrapping_sub(self.cntvoff_el2);
                 self.cntv.ctl | ((self.cntv.istatus(vc) as u64) << 2)
             }
             CNTV_CVAL_EL0 => self.cntv.cval,
-            CNTV_TVAL_EL0 => Self::tval_read(count.wrapping_sub(self.cntvoff_el2), self.cntv.cval),
-            CNTHP_CTL_EL2 => self.cnthp.ctl | ((self.cnthp.istatus(count) as u64) << 2),
+            CNTV_TVAL_EL0 => Self::tval_read(count().wrapping_sub(self.cntvoff_el2), self.cntv.cval),
+            CNTHP_CTL_EL2 => self.cnthp.ctl | ((self.cnthp.istatus(count()) as u64) << 2),
             CNTHP_CVAL_EL2 => self.cnthp.cval,
-            CNTHP_TVAL_EL2 => Self::tval_read(count, self.cnthp.cval),
-            CNTPS_CTL_EL1 => self.cntps.ctl | ((self.cntps.istatus(count) as u64) << 2),
+            CNTHP_TVAL_EL2 => Self::tval_read(count(), self.cnthp.cval),
+            CNTPS_CTL_EL1 => self.cntps.ctl | ((self.cntps.istatus(count()) as u64) << 2),
             CNTPS_CVAL_EL1 => self.cntps.cval,
-            CNTPS_TVAL_EL1 => Self::tval_read(count, self.cntps.cval),
+            CNTPS_TVAL_EL1 => Self::tval_read(count(), self.cntps.cval),
             L2CTLR_EL1 => self.sysreg_store.get(&key).copied().unwrap_or(0x0300_0000),
             _ => {
                 self.report_sysreg(key, "read");
@@ -241,7 +242,7 @@ impl Core {
         if self.el < Self::sysreg_min_el(key) {
             return Err(self.undefined());
         }
-        let count = bus.clock.cntpct();
+        let count = || bus.clock.cntpct();
         match key {
             SCTLR_EL1 => {
                 self.sctlr[1] = v;
@@ -352,16 +353,16 @@ impl Core {
             CNTVOFF_EL2 => self.cntvoff_el2 = v,
             CNTP_CTL_EL0 => self.cntp.ctl = v & 3,
             CNTP_CVAL_EL0 => self.cntp.cval = v,
-            CNTP_TVAL_EL0 => self.cntp.cval = Self::tval_write(count, v),
+            CNTP_TVAL_EL0 => self.cntp.cval = Self::tval_write(count(), v),
             CNTV_CTL_EL0 => self.cntv.ctl = v & 3,
             CNTV_CVAL_EL0 => self.cntv.cval = v,
-            CNTV_TVAL_EL0 => self.cntv.cval = Self::tval_write(count.wrapping_sub(self.cntvoff_el2), v),
+            CNTV_TVAL_EL0 => self.cntv.cval = Self::tval_write(count().wrapping_sub(self.cntvoff_el2), v),
             CNTHP_CTL_EL2 => self.cnthp.ctl = v & 3,
             CNTHP_CVAL_EL2 => self.cnthp.cval = v,
-            CNTHP_TVAL_EL2 => self.cnthp.cval = Self::tval_write(count, v),
+            CNTHP_TVAL_EL2 => self.cnthp.cval = Self::tval_write(count(), v),
             CNTPS_CTL_EL1 => self.cntps.ctl = v & 3,
             CNTPS_CVAL_EL1 => self.cntps.cval = v,
-            CNTPS_TVAL_EL1 => self.cntps.cval = Self::tval_write(count, v),
+            CNTPS_TVAL_EL1 => self.cntps.cval = Self::tval_write(count(), v),
             MIDR_EL1 | MPIDR_EL1 | CTR_EL0 | DCZID_EL0 | CURRENT_EL | ISR_EL1 | CNTPCT_EL0 | CNTVCT_EL0 | CLIDR_EL1
             | CCSIDR_EL1 | ID_AA64PFR0_EL1 | ID_AA64ISAR0_EL1 | ID_AA64MMFR0_EL1 => {
                 return Err(self.undefined());

@@ -571,7 +571,10 @@ impl GlobalTimer {
 
 /// PERIPHCLK cycles at emulated time `clock`.
 fn periph_cycles(clock: &crate::soc::Clock) -> u64 {
-    (clock.ticks as u128 * PERIPH_MHZ as u128 / clock.ticks_per_us as u128) as u64
+    match clock.ticks.checked_mul(PERIPH_MHZ as u64) {
+        Some(t) => t / clock.ticks_per_us,
+        None => (clock.ticks as u128 * PERIPH_MHZ as u128 / clock.ticks_per_us as u128) as u64,
+    }
 }
 
 impl Default for Ape {

@@ -72,8 +72,12 @@ impl Clock {
 
     /// ARM generic timer counter (CNTPCT): 19.2 MHz oscillator on the Switch.
     pub fn cntpct(&self) -> u64 {
-        // ticks * 19.2 / ticks_per_us, done in integers
-        (self.ticks as u128 * 192 / (self.ticks_per_us as u128 * 10)) as u64
+        // ticks * 19.2 / ticks_per_us, done in integers (64-bit while the
+        // product fits: years of emulated time; a 128-bit division is slow).
+        match self.ticks.checked_mul(192) {
+            Some(t) => t / (self.ticks_per_us * 10),
+            None => (self.ticks as u128 * 192 / (self.ticks_per_us as u128 * 10)) as u64,
+        }
     }
 
     /// Number of ticks until CNTPCT reaches `target` (for WFI fast-forward).
