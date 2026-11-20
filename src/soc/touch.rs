@@ -13,6 +13,12 @@
 //!   chip ID (0x36 0x70 = FTM4CD60D), 0x0023 the pending event count << 1;
 //!   writing 0x80 to 0x0028 resets the controller.
 //!
+//! * 0xD0 <addr16>: framebuffer read, again a dummy byte first. 0x0060
+//!   holds a little-endian pointer to the firmware info block, which
+//!   starts with the firmware version as a big-endian word followed by two
+//!   16-bit config fields. hid reads this and aborts on versions it does
+//!   not know (old-format words need byte 2 = 0x05, 0x12 or 0x1A).
+//!
 //! Event layout (8 bytes): [0] = touch id << 4 | type (3 enter, 4 leave,
 //! 5 motion, 0x10 controller ready, 0x16 status), [1] x[11:4], [2] y[11:4],
 //! [3] x[3:0] << 4 | y[3:0], [4..5] pressure, [6] area. Panel coordinates
@@ -52,7 +58,12 @@ pub struct Stmfts {
     latest: [u8; 8],
     sensing: bool,
     hw_regs: [u8; 256],
+    framebuffer: Vec<u8>,
 }
+
+const FB_SIZE: usize = 0x800;
+const FB_INFO_PTR: usize = 0x0060;
+const FB_INFO: usize = 0x0400;
 
 impl Stmfts {
     pub fn new(input: SharedTouch) -> Stmfts {
@@ -64,7 +75,21 @@ impl Stmfts {
         hw_regs[0x05] = 0x70;
         hw_regs[0x06] = 0x00; // firmware version
         hw_regs[0x07] = 0x5a;
-        Stmfts { input, fifo, last_cmd: Vec::new(), reported_down: false, latest: [0; 8], sensing: false, hw_regs }
+        let mut framebuffer = vec![0u8; FB_SIZE];
+        framebuffer[FB_INFO_PTR..FB_INFO_PTR + 2].copy_from_slice(&(FB_INFO as u16).to_le_bytes());
+        // Firmware version 0x001A0000 (a known old-format release), then the
+        // config ID and config version.
+        framebuffer[FB_INFO..FB_INFO + 8].copy_from_slice(&[0x00, 0x1a, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00]);
+        Stmfts {
+            input,
+            fifo,
+            last_cmd: Vec::new(),
+            reported_down: false,
+            latest: [0; 8],
+            sensing: false,
+            hw_regs,
+            framebuffer,
+        }
     }
 
     fn push(&mut self, ev: [u8; 8]) {
@@ -112,6 +137,13 @@ impl Stmfts {
                 self.push(ev);
             }
             self.latest = ev;
+        }
+    }
+
+    /// Answer a 0xD0 framebuffer read: a dummy byte, then data from `base`.
+    fn read_framebuffer(&self, base: usize, out: &mut [u8]) {
+        for (i, b) in out.iter_mut().enumerate().skip(1) {
+            *b = self.framebuffer.get(base + i - 1).copied().unwrap_or(0);
         }
     }
 
@@ -200,7 +232,28 @@ impl I2cDevice for Stmfts {
                     *b = self.hw_regs.get(base + i - 1).copied().unwrap_or(0);
                 }
             }
+            [0xd0, hi, lo] => self.read_framebuffer(((*hi as usize) << 8) | *lo as usize, out),
             other => crate::debug!("touch: read of {} bytes after unknown command {:02x?}", out.len(), other),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn firmware_info_via_framebuffer() {
+        let t = Stmfts::new(Default::default());
+        // hid: D0 00 60 -> 3 bytes (dummy + LE pointer).
+        let mut ptr = [0u8; 3];
+        t.read_framebuffer(0x0060, &mut ptr);
+        let info = u16::from_le_bytes([ptr[1], ptr[2]]) as usize;
+        assert_ne!(info, 0);
+        // D0 <info> -> 9 bytes: dummy, BE version word, two u16 fields.
+        let mut blk = [0u8; 9];
+        t.read_framebuffer(info, &mut blk);
+        let ver = u32::from_be_bytes(blk[1..5].try_into().unwrap());
+        assert!(ver >> 24 > 0x31 || matches!((ver >> 16) & 0xff, 0x05 | 0x12 | 0x1a), "{ver:#x}");
     }
 }
