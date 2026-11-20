@@ -55,8 +55,8 @@ const WINBUF_SURFACE_KIND: u32 = 0x80b * 4;
 const WIN_OPTIONS_SCAN_COLUMN: u32 = 1 << 4;
 /// WIN_OPTIONS [0] H_DIRECTION, [2] V_DIRECTION: scan the source backwards
 /// along a line / across lines. With column scanning a line runs down a
-/// source column, so H flips the landscape picture vertically and V
-/// horizontally.
+/// source column; on the Switch's panel H mirrors the landscape picture
+/// left-right and V top-bottom (seen with DevMenu).
 const WIN_OPTIONS_H_DIRECTION: u32 = 1 << 0;
 const WIN_OPTIONS_V_DIRECTION: u32 = 1 << 2;
 const WIN_OPTIONS_DIRECTIONS: u32 = WIN_OPTIONS_H_DIRECTION | WIN_OPTIONS_V_DIRECTION;
@@ -214,8 +214,8 @@ impl Display {
             src_h,
             layer_depth: blend & 0xff,
             opaque: blend & (1 << 24) != 0,
-            flip_x: mirror & WIN_OPTIONS_V_DIRECTION != 0,
-            flip_y: mirror & WIN_OPTIONS_H_DIRECTION != 0,
+            flip_x: mirror & WIN_OPTIONS_H_DIRECTION != 0,
+            flip_y: mirror & WIN_OPTIONS_V_DIRECTION != 0,
         })
     }
 
