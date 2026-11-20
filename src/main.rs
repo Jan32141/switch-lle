@@ -1123,6 +1123,10 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                     Event::Key { keycode: 95, pressed: true } => save_screenshot(m),
                     Event::Key { keycode, pressed } => {
                         if let Some((r, s, l)) = key_button(keycode) {
+                            // A repeated press of a key already held (auto-repeat
+                            // the window could not filter) must not queue more taps.
+                            let held = keys.right & r == r && keys.shared & s == s && keys.left & l == l;
+                            let pressed_now = pressed && !held;
                             let set = |v: &mut u8, bits: u8| if pressed { *v |= bits } else { *v &= !bits };
                             set(&mut keys.right, r);
                             set(&mut keys.shared, s);
@@ -1132,7 +1136,7 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                                 if let Some(jc) = m.bus.dev.uart[u].joycon.as_mut() {
                                     jc.buttons = keys;
                                     // However short the tap, the console sees it.
-                                    if pressed {
+                                    if pressed_now {
                                         jc.hold(tap, 50_000);
                                     }
                                 }

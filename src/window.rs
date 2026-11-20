@@ -363,38 +363,55 @@ impl Window {
                 Err(_) => return vec![Event::Close],
             }
         }
-        let mut out = Vec::new();
-        let mut consumed = 0;
-        while self.rx.len() - consumed >= 32 {
-            let ev = &self.rx[consumed..consumed + 32];
-            let code = ev[0] & 0x7f;
-            let mut size = 32;
-            match code {
-                0 => crate::debug!("X11 error code {} (request opcode {})", ev[1], ev[10]),
-                1 => size += u32le(ev, 4) as usize * 4,
-                2 | 3 => out.push(Event::Key { keycode: ev[1], pressed: code == 2 }),
-                4 | 5 => out.push(Event::Button {
-                    x: u16le(ev, 24) as i16 as i32,
-                    y: u16le(ev, 26) as i16 as i32,
-                    button: ev[1],
-                    pressed: code == 4,
-                }),
-                6 => out.push(Event::Motion {
-                    x: u16le(ev, 24) as i16 as i32,
-                    y: u16le(ev, 26) as i16 as i32,
-                    buttons: u16le(ev, 28),
-                }),
-                33 if u32le(ev, 8) == self.wm_protocols && u32le(ev, 12) == self.wm_delete => out.push(Event::Close),
-                _ => {}
-            }
-            if self.rx.len() - consumed < size {
-                break;
-            }
-            consumed += size;
-        }
+        let (out, consumed) = parse_events(&self.rx, self.wm_protocols, self.wm_delete);
         self.rx.drain(..consumed);
         out
     }
+}
+
+/// Decode the complete X11 events at the start of `rx`; returns them and
+/// the number of bytes they took.
+fn parse_events(rx: &[u8], wm_protocols: u32, wm_delete: u32) -> (Vec<Event>, usize) {
+    let mut out = Vec::new();
+    let mut consumed = 0;
+    while rx.len() - consumed >= 32 {
+        let ev = &rx[consumed..consumed + 32];
+        let code = ev[0] & 0x7f;
+        let mut size = 32;
+        match code {
+            0 => crate::debug!("X11 error code {} (request opcode {})", ev[1], ev[10]),
+            1 => size += u32le(ev, 4) as usize * 4,
+            // A held key auto-repeats as a release immediately followed
+            // by a press of the same key with the same timestamp: drop
+            // both, or a long press turns into a string of short taps.
+            3 if rx.len() - consumed >= 64 && {
+                let next = &rx[consumed + 32..consumed + 64];
+                next[0] & 0x7f == 2 && next[1] == ev[1] && next[4..8] == ev[4..8]
+            } =>
+            {
+                size = 64
+            }
+            2 | 3 => out.push(Event::Key { keycode: ev[1], pressed: code == 2 }),
+            4 | 5 => out.push(Event::Button {
+                x: u16le(ev, 24) as i16 as i32,
+                y: u16le(ev, 26) as i16 as i32,
+                button: ev[1],
+                pressed: code == 4,
+            }),
+            6 => out.push(Event::Motion {
+                x: u16le(ev, 24) as i16 as i32,
+                y: u16le(ev, 26) as i16 as i32,
+                buttons: u16le(ev, 28),
+            }),
+            33 if u32le(ev, 8) == wm_protocols && u32le(ev, 12) == wm_delete => out.push(Event::Close),
+            _ => {}
+        }
+        if rx.len() - consumed < size {
+            break;
+        }
+        consumed += size;
+    }
+    (out, consumed)
 }
 
 #[cfg(test)]
@@ -405,5 +422,35 @@ mod tests {
         assert_eq!(super::parse_display(":1.0"), Some((String::new(), 1)));
         assert_eq!(super::parse_display("localhost:10.0"), Some(("localhost".into(), 10)));
         assert_eq!(super::parse_display("unix:2"), Some((String::new(), 2)));
+    }
+
+    fn key(code: u8, keycode: u8, time: u32) -> [u8; 32] {
+        let mut e = [0u8; 32];
+        e[0] = code;
+        e[1] = keycode;
+        e[4..8].copy_from_slice(&time.to_le_bytes());
+        e
+    }
+
+    #[test]
+    fn auto_repeat_pairs_are_dropped() {
+        use super::Event;
+        // Press, two auto-repeat release+press pairs, real release later.
+        let mut rx = Vec::new();
+        for e in [key(2, 43, 10), key(3, 43, 500), key(2, 43, 500), key(3, 43, 530), key(2, 43, 530), key(3, 43, 900)] {
+            rx.extend_from_slice(&e);
+        }
+        let (ev, used) = super::parse_events(&rx, 0, 0);
+        assert_eq!(used, rx.len());
+        let keys: Vec<_> = ev.iter().map(|e| match e {
+            Event::Key { keycode, pressed } => (*keycode, *pressed),
+            _ => panic!(),
+        }).collect();
+        assert_eq!(keys, [(43, true), (43, false)]);
+        // A real release and a later press stay separate.
+        let mut rx = Vec::new();
+        rx.extend_from_slice(&key(3, 43, 100));
+        rx.extend_from_slice(&key(2, 43, 140));
+        assert_eq!(super::parse_events(&rx, 0, 0).0.len(), 2);
     }
 }
