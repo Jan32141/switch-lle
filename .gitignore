@@ -6,3 +6,12 @@
 *.keys
 BOOT0*
 BOOT1*
+# Console dumps and images that live next to the checkout: never commit.
+/dev_nand
+/test_dev
+PRODINFO*
+BCPKG2-*
+saved_writes.bin
+*.img
+*.img.xz
+boot.log*
