@@ -144,6 +144,9 @@ pub struct Core {
     /// Instructions left to trace after an SL_TRACE_SVC trigger (then the
     /// trace stops by itself).
     pub trace_left: u64,
+    /// SL_TRACE_SVC with `:calls`: log only calls, returns, exception
+    /// entries and returns, WFI/WFE (and count only those).
+    pub trace_calls: bool,
     /// Log supervisor calls made from EL0 (Horizon system calls).
     pub trace_svc: bool,
     /// Only trace the system calls of this address space.
@@ -245,6 +248,7 @@ impl Core {
             instructions: 0,
             trace: false,
             trace_left: 0,
+            trace_calls: false,
             trace_svc: false,
             trace_svc_asid: None,
             trace_el0: None,
@@ -911,7 +915,18 @@ impl Core {
         }
         self.cur_instr = instr;
         if self.trace {
-            if self.trace_left > 0 {
+            // Calls-only: BL, BLR, BR, RET, ERET, WFI/WFE, SVC/HVC/SMC, and
+            // the first instruction at an exception vector.
+            let flow = instr >> 26 == 0x25
+                || instr & 0xff9f_fc1f == 0xd61f_0000
+                || instr & 0xffff_fc1f == 0xd65f_0000
+                || instr == 0xd69f_03e0
+                || instr & 0xffff_ffdf == 0xd503_205f
+                || instr & 0xffe0_001c == 0xd400_0000
+                || (pc.wrapping_sub(self.vbar[self.el as usize & 3]) < 0x800 && pc & 0x7f == 0);
+            if self.trace_calls && !flow {
+                // not logged
+            } else if self.trace_left > 0 {
                 crate::info!(
                     "core{} EL{} {:016x}: {:08x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} x30={:#x} sp={:#x}",
                     self.id,
@@ -929,6 +944,7 @@ impl Core {
                 self.trace_left -= 1;
                 if self.trace_left == 0 {
                     self.trace = false;
+                    self.trace_calls = false;
                     crate::info!("core{}: SL_TRACE_SVC trace ends", self.id);
                 }
             } else {
