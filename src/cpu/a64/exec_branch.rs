@@ -195,6 +195,22 @@ impl Core {
                     let full = self.read_el0_bytes(bus, self.tpidrro_el0, 0x80);
                     super::ipcnames::err_watch_request(self.ttbr0[1] >> 48, self.tpidrro_el0, self.x[0] as u32, &full);
                 }
+                // SL_TRACE_SVC=<process name or asid>:<svc>[:<count>]: from
+                // that call on, trace this core's next instructions (the
+                // kernel's handling of it too), 20000 by default, once.
+                if self.el == 0 && !self.trace {
+                    if let Some((who, svc, count)) = trace_svc_trigger() {
+                        let asid = self.ttbr0[1] >> 48;
+                        let hit = svc == imm as u64
+                            && (who == super::svcstate::name_of(asid) || u64::from_str_radix(who.trim_start_matches("0x"), 16).is_ok_and(|a| a == asid));
+                        static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if hit && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            crate::info!("core{}: SL_TRACE_SVC: asid {:#x} svc {:#x} at {:#x}: tracing {} instructions", self.id, asid, imm, self.cur_pc, count);
+                            self.trace = true;
+                            self.trace_left = count;
+                        }
+                    }
+                }
                 let traced = self.trace_svc && self.el == 0 && self.trace_svc_asid.is_none_or(|a| a == self.ttbr0[1] >> 48);
                 let remember = self.el == 0 && super::svcstate::enabled();
                 if traced || remember {
@@ -409,4 +425,19 @@ impl Core {
         }
         Err(Abort)
     }
+}
+
+/// SL_TRACE_SVC=<name or asid>:<svc>[:<count>], parsed once.
+fn trace_svc_trigger() -> Option<(&'static str, u64, u64)> {
+    static T: std::sync::OnceLock<Option<(String, u64, u64)>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let v = std::env::var("SL_TRACE_SVC").ok()?;
+        let mut it = v.split(':');
+        let who = it.next()?.to_string();
+        let svc = u64::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?;
+        let count = it.next().and_then(|c| c.parse().ok()).unwrap_or(20000);
+        Some((who, svc, count))
+    })
+    .as_ref()
+    .map(|(w, s, c)| (w.as_str(), *s, *c))
 }

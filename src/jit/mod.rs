@@ -481,6 +481,11 @@ mod imp {
                 if core.halted {
                     break;
                 }
+                // A trace switched on meanwhile (SL_TRACE_SVC): interpret.
+                if core.trace {
+                    done += core.run(bus, n - done);
+                    break;
+                }
                 if core.fault_dump.is_some() {
                     core.log_fault_dump(bus);
                 }

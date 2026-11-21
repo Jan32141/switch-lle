@@ -141,6 +141,9 @@ pub struct Core {
     pub fiq_line: bool,
     pub instructions: u64,
     pub trace: bool,
+    /// Instructions left to trace after an SL_TRACE_SVC trigger (then the
+    /// trace stops by itself).
+    pub trace_left: u64,
     /// Log supervisor calls made from EL0 (Horizon system calls).
     pub trace_svc: bool,
     /// Only trace the system calls of this address space.
@@ -241,6 +244,7 @@ impl Core {
             fiq_line: false,
             instructions: 0,
             trace: false,
+            trace_left: 0,
             trace_svc: false,
             trace_svc_asid: None,
             trace_el0: None,
@@ -907,7 +911,29 @@ impl Core {
         }
         self.cur_instr = instr;
         if self.trace {
-            crate::info!("core{} EL{} {:016x}: {:08x}", self.id, self.el, pc, instr);
+            if self.trace_left > 0 {
+                crate::info!(
+                    "core{} EL{} {:016x}: {:08x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} x30={:#x} sp={:#x}",
+                    self.id,
+                    self.el,
+                    pc,
+                    instr,
+                    self.x[0],
+                    self.x[1],
+                    self.x[2],
+                    self.x[3],
+                    self.x[8],
+                    self.x[30],
+                    if self.el == 0 { self.sp_el[0] } else { self.sp_el[self.el as usize] }
+                );
+                self.trace_left -= 1;
+                if self.trace_left == 0 {
+                    self.trace = false;
+                    crate::info!("core{}: SL_TRACE_SVC trace ends", self.id);
+                }
+            } else {
+                crate::info!("core{} EL{} {:016x}: {:08x}", self.id, self.el, pc, instr);
+            }
         }
         self.pc = pc.wrapping_add(4);
         let _ = self.execute(bus, instr);
