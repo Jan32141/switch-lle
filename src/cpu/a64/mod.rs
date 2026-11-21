@@ -487,6 +487,29 @@ impl Core {
             let regs: Vec<String> = (0..31).map(|i| format!("x{}={:#x}", i, self.x[i])).collect();
             crate::info!("  {}", regs.join(" "));
             self.fault_dump = Some(ret);
+        } else if self.el == 0 && ec != 0x15 && ec != 0x07 && crate::log::flag("SL_EL0_FAULTS", true) {
+            // A program crashing (abort, undefined instruction, BRK): what
+            // creport would report, also when it cannot write its file.
+            // The first ones only (SL_EL0_FAULTS=0: none).
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                let asid = self.ttbr0[1] >> 48;
+                crate::warn!(
+                    "EL0 exception in {} (asid {:#x}) on core {}: pc {:#x} ec {:#x} iss {:#x} far {:#x} sp {:#x} lr {:#x}",
+                    svcstate::name_of(asid),
+                    asid,
+                    self.id,
+                    ret,
+                    ec,
+                    iss,
+                    far.unwrap_or(0),
+                    self.sp_el[0],
+                    self.x[30]
+                );
+                let regs: Vec<String> = (0..31).map(|i| format!("x{}={:#x}", i, self.x[i])).collect();
+                crate::warn!("  {}", regs.join(" "));
+                self.fault_dump = Some(ret);
+            }
         }
         let esr = ((ec as u64) << 26) | (1 << 25) | iss as u64;
         self.take_exception(target, ExcKind::Sync, esr, far, ret);
