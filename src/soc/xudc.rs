@@ -68,7 +68,6 @@ const ECPHI: u32 = 0x044;
 /// TRB types (`control` bits 15:10).
 const TRB_NORMAL: u32 = 1;
 const TRB_DATA_STAGE: u32 = 3;
-#[cfg_attr(not(test), allow(dead_code))]
 const TRB_STATUS_STAGE: u32 = 4;
 const TRB_LINK: u32 = 6;
 const TRB_TRANSFER_EVENT: u32 = 32;
@@ -95,11 +94,69 @@ pub struct Xudc {
     pub in_data: Vec<u8>,
     /// Bytes a host sent, waiting for the device's next OUT transfer.
     pub out_data: std::collections::VecDeque<u8>,
+    /// EP0: the bytes of the current control transfer's IN data stage,
+    /// whether its status stage has run, whether the guest stalled it.
+    ep0_in: Vec<u8>,
+    ep0_done: bool,
+    ep0_stalled: bool,
+    /// The PC side of enumeration (None: SL_USB_HOST=0).
+    host: Option<HostEnum>,
 }
 
 impl Xudc {
     pub fn new() -> Xudc {
-        Xudc { log: std::env::var_os("SL_XUDC_LOG").is_some(), ..Default::default() }
+        Xudc {
+            log: std::env::var_os("SL_XUDC_LOG").is_some(),
+            host: crate::log::flag("SL_USB_HOST", true).then(HostEnum::default),
+            ..Default::default()
+        }
+    }
+
+    /// Act as the PC the cable goes to: once the port is connected,
+    /// enumerate the device (descriptors, address, configuration) as a USB
+    /// host would and log what it offers. `now` in emulated microseconds.
+    pub fn poll(&mut self, ctx: &mut Ctx, now: u64) {
+        let Some(mut h) = self.host.take() else { return };
+        if !self.connected {
+            if h.step != 0 || h.since != 0 {
+                h = HostEnum::default();
+            }
+            self.host = Some(h);
+            return;
+        }
+        if h.since == 0 {
+            h.since = now;
+        }
+        if !h.finished {
+            if h.waiting {
+                if self.ep0_done || self.ep0_stalled {
+                    let data = std::mem::take(&mut self.ep0_in);
+                    h.answer(if self.ep0_stalled { None } else { Some(data) });
+                    h.waiting = false;
+                    h.since = now;
+                } else if now.saturating_sub(h.since) > 3_000_000 {
+                    crate::warn!("USB host: the console did not answer request {:02x?}; enumeration stopped", h.last);
+                    h.finished = true;
+                }
+            } else if now.saturating_sub(h.since) >= if h.step == 0 { 300_000 } else { 5_000 } {
+                match h.next_request() {
+                    Some(setup) => {
+                        self.ep0_in.clear();
+                        self.ep0_done = false;
+                        self.ep0_stalled = false;
+                        h.last = setup;
+                        h.waiting = true;
+                        h.since = now;
+                        self.host_setup(ctx, setup);
+                    }
+                    None => {
+                        h.finished = true;
+                        h.report();
+                    }
+                }
+            }
+        }
+        self.host = Some(h);
     }
 
     fn name(off: u32) -> &'static str {
@@ -233,6 +290,9 @@ impl Xudc {
                     // Device -> host: collect the bytes for a host bridge.
                     let mut buf = vec![0u8; len];
                     ctx.dma_read(ptr, &mut buf);
+                    if ep == 1 {
+                        self.ep0_in.extend_from_slice(&buf);
+                    }
                     self.in_data.extend_from_slice(&buf);
                 } else {
                     // Host -> device: fill the buffer from queued host data.
@@ -247,6 +307,9 @@ impl Xudc {
                     "XUDC: ep{} TRB {:#x} type {} len {} {} residual {}",
                     ep, deq, ty, len, if dir_in { "IN" } else { "OUT" }, residual
                 );
+            }
+            if ep == 1 && ty == TRB_STATUS_STAGE {
+                self.ep0_done = true;
             }
             if control & (1 << 5) != 0 {
                 // IOC: transfer event (TRB pointer, residual | code, ep).
@@ -298,6 +361,176 @@ impl Xudc {
     }
 }
 
+/// The enumeration a PC does when the console is plugged in, one control
+/// request at a time.
+#[derive(Default)]
+struct HostEnum {
+    step: usize,
+    /// When the current request went out (or the port connected).
+    since: u64,
+    waiting: bool,
+    finished: bool,
+    last: [u8; 8],
+    device: Vec<u8>,
+    config: Vec<u8>,
+    langid: u16,
+    /// String descriptor indices still to read, and the ones read.
+    string_queue: Vec<u8>,
+    strings: Vec<(u8, String)>,
+    configured: bool,
+}
+
+/// USB descriptor types.
+const DESC_DEVICE: u8 = 1;
+const DESC_CONFIG: u8 = 2;
+const DESC_STRING: u8 = 3;
+const DESC_INTERFACE: u8 = 4;
+const DESC_ENDPOINT: u8 = 5;
+
+fn get_descriptor(ty: u8, index: u8, langid: u16, len: u16) -> [u8; 8] {
+    let l = langid.to_le_bytes();
+    let n = len.to_le_bytes();
+    [0x80, 6, index, ty, l[0], l[1], n[0], n[1]]
+}
+
+impl HostEnum {
+    /// The next SETUP packet, or None when enumeration is complete.
+    fn next_request(&mut self) -> Option<[u8; 8]> {
+        loop {
+            let r = match self.step {
+                0 => Some(get_descriptor(DESC_DEVICE, 0, 0, 18)),
+                // SET_ADDRESS 1.
+                1 => Some([0, 5, 1, 0, 0, 0, 0, 0]),
+                2 => Some(get_descriptor(DESC_CONFIG, 0, 0, 9)),
+                3 => {
+                    let total = self.config.get(2..4).map_or(9, |b| u16::from_le_bytes([b[0], b[1]]));
+                    Some(get_descriptor(DESC_CONFIG, 0, 0, total))
+                }
+                4 => Some(get_descriptor(DESC_STRING, 0, 0, 255)),
+                5 => match self.string_queue.first() {
+                    Some(&i) => Some(get_descriptor(DESC_STRING, i, self.langid, 255)),
+                    None => {
+                        self.step += 1;
+                        continue;
+                    }
+                },
+                6 => {
+                    // SET_CONFIGURATION with the first configuration's value.
+                    let v = self.config.get(5).copied().unwrap_or(1);
+                    Some([0, 9, v, 0, 0, 0, 0, 0])
+                }
+                _ => None,
+            };
+            return r;
+        }
+    }
+
+    /// The console's answer to the last request (None: it stalled).
+    fn answer(&mut self, data: Option<Vec<u8>>) {
+        match self.step {
+            0 => match data {
+                Some(d) if d.len() >= 18 => {
+                    self.device = d[..18].to_vec();
+                    self.step += 1;
+                }
+                _ => {
+                    crate::warn!("USB host: no device descriptor ({:02x?})", data);
+                    self.step = 99;
+                }
+            },
+            2 | 3 => match data {
+                Some(d) if d.len() >= 9 => {
+                    self.config = d;
+                    self.step += 1;
+                    if self.step == 4 {
+                        // Strings of the device and of its interfaces.
+                        let mut q: Vec<u8> = self.device.get(14..17).map(|s| s.to_vec()).unwrap_or_default();
+                        for desc in descriptors(&self.config) {
+                            if desc.get(1) == Some(&DESC_INTERFACE) {
+                                q.extend(desc.get(8).copied());
+                            }
+                        }
+                        q.retain(|&i| i != 0);
+                        q.sort_unstable();
+                        q.dedup();
+                        self.string_queue = q;
+                    }
+                }
+                _ => {
+                    crate::warn!("USB host: no configuration descriptor ({:02x?})", data);
+                    self.step = 99;
+                }
+            },
+            4 => {
+                self.langid = data.as_ref().and_then(|d| d.get(2..4)).map_or(0x0409, |b| u16::from_le_bytes([b[0], b[1]]));
+                self.step += 1;
+            }
+            5 => {
+                let i = self.string_queue.remove(0);
+                if let Some(d) = data {
+                    let units: Vec<u16> = d.get(2..).unwrap_or(&[]).chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                    self.strings.push((i, String::from_utf16_lossy(&units)));
+                }
+            }
+            6 => {
+                self.configured = data.is_some();
+                self.step += 1;
+            }
+            _ => self.step += 1,
+        }
+    }
+
+    fn string(&self, i: u8) -> String {
+        self.strings.iter().find(|s| s.0 == i).map_or(String::new(), |s| format!(" \"{}\"", s.1))
+    }
+
+    /// Log what the console offers.
+    fn report(&self) {
+        let d = &self.device;
+        if d.len() < 18 {
+            return;
+        }
+        let w = |o: usize| u16::from_le_bytes([d[o], d[o + 1]]);
+        crate::info!(
+            "USB host: device {:04x}:{:04x} (USB {:x}.{:02x}, class {:02x}/{:02x}/{:02x}, version {:x}){}{}{}",
+            w(8), w(10), d[3], d[2], d[4], d[5], d[6], w(12), self.string(d[14]), self.string(d[15]), self.string(d[16])
+        );
+        for desc in descriptors(&self.config) {
+            match desc.get(1).copied() {
+                Some(DESC_CONFIG) if desc.len() >= 9 => crate::info!("USB host:   configuration {} with {} interface(s), attributes {:#x}, {} mA", desc[5], desc[4], desc[7], desc[8] as u32 * 2),
+                Some(DESC_INTERFACE) if desc.len() >= 9 => crate::info!(
+                    "USB host:   interface {} alt {}: class {:02x}/{:02x}/{:02x}, {} endpoint(s){}",
+                    desc[2], desc[3], desc[5], desc[6], desc[7], desc[4], self.string(desc[8])
+                ),
+                Some(DESC_ENDPOINT) if desc.len() >= 7 => crate::info!(
+                    "USB host:     endpoint {:#04x} {} {}, max packet {}",
+                    desc[2],
+                    if desc[2] & 0x80 != 0 { "IN" } else { "OUT" },
+                    ["control", "isochronous", "bulk", "interrupt"][(desc[3] & 3) as usize],
+                    u16::from_le_bytes([desc[4], desc[5]]) & 0x7ff
+                ),
+                _ => {}
+            }
+        }
+        crate::info!("USB host: {}", if self.configured { "configured" } else { "SET_CONFIGURATION was refused" });
+    }
+}
+
+/// The descriptors in a configuration descriptor set.
+fn descriptors(set: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 2 <= set.len() {
+        let n = set[i] as usize;
+        if n < 2 || i + n > set.len() {
+            break;
+        }
+        out.push(&set[i..i + n]);
+        i += n;
+    }
+    out
+}
+
 impl Mmio for Xudc {
     fn read(&mut self, off: u32, _ctx: &mut Ctx) -> u32 {
         let v = self.peek(off);
@@ -324,6 +557,11 @@ impl Mmio for Xudc {
             EP_RELOAD => {}
             EP_STCHG => self.regs.set(EP_STCHG, self.regs.get(EP_STCHG) & !val),
             EP_HALT | EP_PAUSE => {
+                // Halting EP0 (device context index 1) stalls the
+                // control transfer.
+                if off == EP_HALT && val & 2 != 0 {
+                    self.ep0_stalled = true;
+                }
                 // A halt or pause takes effect at once and reports the
                 // state change of every endpoint whose bit changed.
                 let changed = self.regs.get(off) ^ val;
@@ -441,6 +679,35 @@ mod tests {
         assert_eq!(u64::from_le_bytes([e2[0], e2[1], e2[2], e2[3], e2[4], e2[5], e2[6], e2[7]]), ring + 16);
         // The interrupt line is asserted (event pending).
         assert_ne!(x.regs.get(ST) & ST_IP, 0);
+    }
+
+    /// The host side walks device descriptor, address, configuration,
+    /// strings and SET_CONFIGURATION, and parses what it got.
+    #[test]
+    fn host_enumeration_sequence() {
+        let mut h = HostEnum::default();
+        let dev = [18u8, 1, 0, 2, 0, 0, 0, 64, 0x7e, 0x05, 0x00, 0x30, 0x00, 0x01, 1, 2, 0, 1];
+        assert_eq!(h.next_request(), Some(get_descriptor(DESC_DEVICE, 0, 0, 18)));
+        h.answer(Some(dev.to_vec()));
+        assert_eq!(h.next_request(), Some([0, 5, 1, 0, 0, 0, 0, 0]));
+        h.answer(Some(vec![]));
+        let config = [9u8, 2, 32, 0, 1, 1, 0, 0x80, 250, 9, 4, 0, 0, 2, 0xff, 0xff, 0xff, 3, 7, 5, 0x81, 2, 0, 2, 0, 7, 5, 0x01, 2, 0, 2, 0];
+        assert_eq!(h.next_request(), Some(get_descriptor(DESC_CONFIG, 0, 0, 9)));
+        h.answer(Some(config[..9].to_vec()));
+        assert_eq!(h.next_request(), Some(get_descriptor(DESC_CONFIG, 0, 0, 32)));
+        h.answer(Some(config.to_vec()));
+        assert_eq!(h.next_request(), Some(get_descriptor(DESC_STRING, 0, 0, 255)));
+        h.answer(Some(vec![4, 3, 0x09, 0x04]));
+        // Manufacturer, product and the interface's string.
+        for i in [1u8, 2, 3] {
+            assert_eq!(h.next_request(), Some(get_descriptor(DESC_STRING, i, 0x0409, 255)));
+            h.answer(Some(vec![4, 3, b'A' + i, 0]));
+        }
+        assert_eq!(h.next_request(), Some([0, 9, 1, 0, 0, 0, 0, 0]));
+        h.answer(Some(vec![]));
+        assert!(h.configured);
+        assert_eq!(h.next_request(), None);
+        assert_eq!(h.string(3), " \"D\"");
     }
 
     /// An OUT transfer: queued host data is written into the TRB buffer,

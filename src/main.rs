@@ -1067,6 +1067,7 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
             switch_lle::loader::plug_usb(m, plugged);
             usb_script.remove(0);
         }
+        m.bus.usb_poll();
         while let Some((at, file)) = gamecard_script.first().cloned() {
             if now_ms < at {
                 break;

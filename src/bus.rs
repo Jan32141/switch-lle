@@ -549,6 +549,19 @@ impl Bus {
         self.dev.gic.set_spi(xudc::XUDC_IRQ, self.dev.xudc.interrupt_line());
     }
 
+    /// Let the emulated PC at the other end of a plugged-in USB cable do
+    /// its part (enumeration).
+    pub fn usb_poll(&mut self) {
+        if !self.dev.xudc.cable {
+            return;
+        }
+        let iommu = self.dma_page_dir(xudc::XUDC_BASE);
+        let now = self.clock.us();
+        let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu: 5, iommu };
+        self.dev.xudc.poll(&mut ctx, now);
+        self.dev.gic.set_spi(xudc::XUDC_IRQ, self.dev.xudc.interrupt_line());
+    }
+
     fn dma_page_dir(&self, addr: u64) -> Option<[u64; 4]> {
         if let Some((i, _)) = sdmmc_index(addr) {
             self.dev.mc.smmu_client_pd(mc::MC_SMMU_SDMMC_ASID[i])
