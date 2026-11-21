@@ -18,7 +18,38 @@ static ERR_WATCH: Mutex<Option<HashMap<(u64, u64), String>>> = Mutex::new(None);
 /// SL_SVC_STATE=1 for process and service names).
 pub fn err_watch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::log::flag("SL_IPC_ERR", false) || quest_override().is_some())
+}
+
+/// Whether failed requests are logged (SL_IPC_ERR=1; the watch also runs
+/// for SL_QUEST_FLAG).
+pub fn err_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::log::flag("SL_IPC_ERR", false))
+}
+
+/// SL_QUEST_FLAG=0/1: what set:sys GetQuestFlag (the in-store demo mode
+/// switch) answers, whatever the settings say. A way back from a demo mode
+/// whose menu does not start: boot with 0, switch the mode off in DevMenu.
+pub fn quest_override() -> Option<bool> {
+    static V: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("SL_QUEST_FLAG").as_deref() {
+        Ok("0") => Some(false),
+        Ok("1") => Some(true),
+        _ => None,
+    })
+}
+
+/// The request the thread at `tls_addr` awaits the reply to, if watched.
+pub fn pending_label(asid: u64, tls_addr: u64) -> Option<String> {
+    ERR_WATCH.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&(asid, tls_addr)).cloned()
+}
+
+/// Where a successful CMIF reply's output data starts in TLS (byte offset).
+pub fn reply_data_offset(tls: &[u8]) -> Option<usize> {
+    let w = words(tls);
+    let i = w.iter().position(|&v| v == 0x4f43_4653)?;
+    (*w.get(i + 2)? == 0).then_some((i + 4) * 4)
 }
 
 /// A request on `handle` from the thread whose TLS is at `tls_addr`.
