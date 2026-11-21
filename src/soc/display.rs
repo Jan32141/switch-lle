@@ -342,7 +342,8 @@ impl Display {
         // A scanned line is a source column: the screen is (lines, pixels),
         // the panel's whole active area when known (a small window, such
         // as an error dialog, sits in its place on it).
-        let panel = wins.iter().find(|f| f.panel_w != 0 && f.panel_h != 0).map(|f| (f.panel_h, f.panel_w));
+        // Unknown: the Switch's 720x1280 panel when a window is smaller.
+        let panel = wins.iter().find(|f| f.panel_w != 0 && f.panel_h != 0).map(|f| (f.panel_h, f.panel_w)).or_else(|| wins.iter().any(|f| f.pos_x + f.pos_y != 0 && f.pos_x + f.width <= 720 && f.pos_y + f.height <= 1280).then_some((1280, 720)));
         let w = wins.iter().map(|f| f.pos_y + f.height).max().unwrap_or(0).max(panel.map_or(0, |p| p.0));
         let h = wins.iter().map(|f| f.pos_x + f.width).max().unwrap_or(0).max(panel.map_or(0, |p| p.1));
         wins.sort_by_key(|f| std::cmp::Reverse(f.layer_depth));
