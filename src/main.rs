@@ -1732,6 +1732,40 @@ fn real_main() -> ExitCode {
                     fb.src_h,
                     if fb.scan_column { ", by column" } else { "" }
                 );
+                if m.bus.dev.display[d].window_enabled(w) {
+                    // What the window shows: is anything in its buffer?
+                    let pds = m.bus.dev.mc.smmu_client_pd([0x240, 0x244][d]);
+                    let mut buf = vec![0u8; fb.source_size().min(64 << 20) as usize];
+                    let mut phys = None;
+                    for (k, chunk) in buf.chunks_mut(0x1000).enumerate() {
+                        let va = fb.addr + k as u64 * 0x1000;
+                        let pa = match pds {
+                            Some(pds) => switch_lle::soc::mc::smmu_translate(&m.bus.mem, pds[(va >> 32) as usize & 3], va & 0xffff_ffff),
+                            None => Some(va),
+                        };
+                        phys = phys.or(pa);
+                        if let Some(pa) = pa {
+                            m.bus.read_bytes(pa, chunk);
+                        }
+                    }
+                    let nonzero = buf.iter().filter(|&&b| b != 0).count();
+                    let mut counts: std::collections::HashMap<u16, usize> = Default::default();
+                    for c in buf.chunks_exact(2) {
+                        *counts.entry(u16::from_le_bytes([c[0], c[1]])).or_default() += 1;
+                    }
+                    let mut top: Vec<(u16, usize)> = counts.into_iter().collect();
+                    top.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+                    let top: Vec<String> = top.iter().take(6).map(|(v, n)| format!("{:04x}x{}", v, n)).collect();
+                    eprintln!(
+                        "       contents: {} of {} bytes non-zero, first page at PA {:x?}, position {}x{}, most common 16-bit words {}",
+                        nonzero,
+                        buf.len(),
+                        phys,
+                        fb.pos_x,
+                        fb.pos_y,
+                        top.join(" ")
+                    );
+                }
                 if std::env::var_os("SL_DC_DUMP").is_some() {
                     let r: Vec<String> = m.bus.dev.display[d].window_regs(w).iter().map(|(i, v)| format!("{:#x}={:#x}", i, v)).collect();
                     eprintln!("       registers: {}", r.join(" "));
