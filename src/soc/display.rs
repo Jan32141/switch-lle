@@ -98,6 +98,12 @@ pub struct FbInfo {
     /// Mirror the landscape picture left-right / top-bottom.
     pub flip_x: bool,
     pub flip_y: bool,
+    /// Window position on the panel (pixel in a line, line).
+    pub pos_x: u32,
+    pub pos_y: u32,
+    /// The panel's active area (pixels per line, lines); 0 when unknown.
+    pub panel_w: u32,
+    pub panel_h: u32,
 }
 
 impl FbInfo {
@@ -118,10 +124,10 @@ impl FbInfo {
         }
     }
 
-    /// Bytes per pixel of the colour depth: 16-bit formats (4..=7) or
-    /// 32-bit ones.
+    /// Bytes per pixel of the colour depth: 16-bit formats (4..=7,
+    /// 27..=34) or 32-bit ones.
     pub fn bytes_per_pixel(&self) -> u32 {
-        if (4..=7).contains(&self.depth) { 2 } else { 4 }
+        depth_bytes(self.depth)
     }
 
     /// Pixel `x` of a line as (r, g, b, a). Depths as the Linux Tegra DC
@@ -139,11 +145,36 @@ impl FbInfo {
             5 => [scale(w >> 10 & 31, 5), scale(w >> 5 & 31, 5), scale(w & 31, 5), if w >> 15 != 0 { 255 } else { 0 }],
             6 => [scale(w >> 11, 5), scale(w >> 5 & 63, 6), scale(w & 31, 5), 255],
             7 => [scale(w >> 11, 5), scale(w >> 6 & 31, 5), scale(w >> 1 & 31, 5), if w & 1 != 0 { 255 } else { 0 }],
+            // The Tegra 124+ formats, as packed little-endian words (DRM
+            // names): 27 ABGR4444, 28 ABGR1555, 29 BGRA5551, 30 XRGB1555,
+            // 31 RGBX5551, 32 XBGR1555, 33 BGRX5551, 34 BGR565.
+            27 => [scale(w & 15, 4), scale(w >> 4 & 15, 4), scale(w >> 8 & 15, 4), scale(w >> 12, 4)],
+            28 => [scale(w & 31, 5), scale(w >> 5 & 31, 5), scale(w >> 10 & 31, 5), if w >> 15 != 0 { 255 } else { 0 }],
+            29 => [scale(w >> 1 & 31, 5), scale(w >> 6 & 31, 5), scale(w >> 11, 5), if w & 1 != 0 { 255 } else { 0 }],
+            30 => [scale(w >> 10 & 31, 5), scale(w >> 5 & 31, 5), scale(w & 31, 5), 255],
+            31 => [scale(w >> 11, 5), scale(w >> 6 & 31, 5), scale(w >> 1 & 31, 5), 255],
+            32 => [scale(w & 31, 5), scale(w >> 5 & 31, 5), scale(w >> 10 & 31, 5), 255],
+            33 => [scale(w >> 1 & 31, 5), scale(w >> 6 & 31, 5), scale(w >> 11, 5), 255],
+            34 => [scale(w & 31, 5), scale(w >> 5 & 63, 6), scale(w >> 11, 5), 255],
+            // 35 BGRA8888 / 36 RGBA8888 (alpha in the low byte), 37
+            // XRGB8888, 38 XBGR8888.
+            35 => [p[1], p[2], p[3], p[0]],
+            36 => [p[3], p[2], p[1], p[0]],
+            37 => [p[2], p[1], p[0], 255],
             13 => [p[0], p[1], p[2], p[3]],
+            38 => [p[0], p[1], p[2], 255],
             _ => [p[2], p[1], p[0], p[3]],
         }
     }
 }
+
+/// Bytes per pixel of DC colour depth `d`.
+fn depth_bytes(d: u32) -> u32 {
+    if (4..=7).contains(&d) || (27..=34).contains(&d) { 2 } else { 4 }
+}
+
+/// DC_DISP_DISP_ACTIVE: [12:0] pixels per line, [28:16] lines.
+const DISP_ACTIVE: u32 = 0x40e * 4;
 
 impl Display {
     pub fn new() -> Display {
@@ -184,11 +215,11 @@ impl Display {
             return None;
         }
         let depth = r.get(WIN_COLOR_DEPTH) & 0x7f;
+        let bpp = depth_bytes(depth);
         let stride = match r.get(WIN_LINE_STRIDE) & 0xffff {
-            0 => width * if (4..=7).contains(&depth) { 2 } else { 4 },
+            0 => width * bpp,
             s => s,
         };
-        let bpp = if (4..=7).contains(&depth) { 2 } else { 4 };
         let kind = r.get(WINBUF_SURFACE_KIND);
         let block_height = (kind & 3 == 2).then(|| 1 << ((kind >> 4) & 7));
         let scan_column = r.get(WIN_OPTIONS) & WIN_OPTIONS_SCAN_COLUMN != 0;
@@ -216,6 +247,10 @@ impl Display {
             opaque: blend & (1 << 24) != 0,
             flip_x: mirror & WIN_OPTIONS_H_DIRECTION != 0,
             flip_y: mirror & WIN_OPTIONS_V_DIRECTION != 0,
+            pos_x: r.get(WIN_POSITION) & 0x1fff,
+            pos_y: (r.get(WIN_POSITION) >> 16) & 0x1fff,
+            panel_w: self.regs.get(DISP_ACTIVE) & 0x1fff,
+            panel_h: (self.regs.get(DISP_ACTIVE) >> 16) & 0x1fff,
         })
     }
 
@@ -299,13 +334,17 @@ impl Display {
 }
 
 impl Display {
-    /// Horizon's layout: full-screen windows scanned by column from
-    /// landscape buffers. Compose the buffers as the landscape picture the
-    /// user sees, bottom layer first, each scaled to the screen.
+    /// Horizon's layout: windows scanned by column from landscape buffers.
+    /// Compose the buffers as the landscape picture the user sees, bottom
+    /// layer first, each scaled into its window's place on the panel (a
+    /// panel line is a screen column).
     fn composite_landscape(mut wins: Vec<FbInfo>, read: impl Fn(u64, &mut [u8])) -> (u32, u32, Vec<u8>) {
-        // A scanned line is a source column: the screen is (lines, pixels).
-        let w = wins.iter().map(|f| f.height).max().unwrap_or(0);
-        let h = wins.iter().map(|f| f.width).max().unwrap_or(0);
+        // A scanned line is a source column: the screen is (lines, pixels),
+        // the panel's whole active area when known (a small window, such
+        // as an error dialog, sits in its place on it).
+        let panel = wins.iter().find(|f| f.panel_w != 0 && f.panel_h != 0).map(|f| (f.panel_h, f.panel_w));
+        let w = wins.iter().map(|f| f.pos_y + f.height).max().unwrap_or(0).max(panel.map_or(0, |p| p.0));
+        let h = wins.iter().map(|f| f.pos_x + f.width).max().unwrap_or(0).max(panel.map_or(0, |p| p.1));
         wins.sort_by_key(|f| std::cmp::Reverse(f.layer_depth));
         let mut img = vec![0u8; (w * h * 3) as usize];
         for (i, fb) in wins.iter().enumerate() {
@@ -315,17 +354,19 @@ impl Display {
             let opaque = i == 0 || fb.opaque;
             // The source offset is a column part plus a row part (in both
             // layouts): look both up instead of computing per pixel.
-            let cols: Vec<usize> = (0..w)
+            let (lw, lh) = (fb.height.min(w - fb.pos_y), fb.width.min(h - fb.pos_x));
+            let cols: Vec<usize> = (0..lw)
                 .map(|x| {
-                    let sx = (x as u64 * fb.src_w as u64 / w as u64) as u32;
+                    let sx = (x as u64 * fb.src_w as u64 / fb.height as u64) as u32;
                     fb.offset(if fb.flip_x { fb.src_w - 1 - sx } else { sx }, 0) as usize
                 })
                 .collect();
-            for y in 0..h {
-                let sy = (y as u64 * fb.src_h as u64 / h as u64) as u32;
+            for ly in 0..lh {
+                let sy = (ly as u64 * fb.src_h as u64 / fb.width as u64) as u32;
                 let sy = if fb.flip_y { fb.src_h - 1 - sy } else { sy };
                 let row = fb.offset(0, sy) as usize;
-                let line = &mut img[(y * w * 3) as usize..((y + 1) * w * 3) as usize];
+                let y = ly + fb.pos_x;
+                let line = &mut img[((y * w + fb.pos_y) * 3) as usize..((y + 1) * w * 3) as usize];
                 for (x, &c) in cols.iter().enumerate() {
                     let o = row + c;
                     let Some(p) = src.get(o..o + bpp) else { continue };
@@ -447,7 +488,7 @@ mod pixel_tests {
     #[test]
     fn mirrored_windows_compose_flipped() {
         // 2x2 landscape source, top row red, bottom row blue.
-        let fb = FbInfo { addr: 0x1000, width: 2, height: 2, stride: 8, depth: 13, block_height: None, scan_column: true, src_w: 2, src_h: 2, layer_depth: 0, opaque: true, flip_x: false, flip_y: false };
+        let fb = FbInfo { addr: 0x1000, width: 2, height: 2, stride: 8, depth: 13, block_height: None, scan_column: true, src_w: 2, src_h: 2, layer_depth: 0, opaque: true, flip_x: false, flip_y: false, pos_x: 0, pos_y: 0, panel_w: 0, panel_h: 0 };
         let src = [[255u8, 0, 0, 255]; 2].concat().into_iter().chain([[0u8, 0, 255, 255]; 2].concat()).collect::<Vec<u8>>();
         let (_, _, img) = Display::compose_layers(&[(fb, src.clone())]);
         assert_eq!(&img[..3], &[255, 0, 0]);
@@ -456,8 +497,24 @@ mod pixel_tests {
     }
 
     #[test]
+    fn a_small_rgba4444_window_sits_in_its_place() {
+        // A 4x2 landscape dialog (ABGR4444, opaque red) in a 2x4 window
+        // at panel pixel 1, line 2 of a 4x8 panel.
+        let fb = FbInfo { addr: 0, width: 2, height: 4, stride: 8, depth: 27, block_height: None, scan_column: true, src_w: 4, src_h: 2, layer_depth: 0, opaque: true, flip_x: false, flip_y: false, pos_x: 1, pos_y: 2, panel_w: 4, panel_h: 8 };
+        let src = [0x0fu8, 0xf0].repeat(8);
+        let (w, h, img) = Display::compose_layers(&[(fb, src)]);
+        assert_eq!((w, h), (8, 4));
+        let px = |x: u32, y: u32| &img[((y * w + x) * 3) as usize..][..3];
+        assert_eq!(px(0, 0), [0, 0, 0]);
+        assert_eq!(px(2, 1), [255, 0, 0]);
+        assert_eq!(px(5, 2), [255, 0, 0]);
+        assert_eq!(px(6, 2), [0, 0, 0]);
+        assert_eq!(px(2, 3), [0, 0, 0]);
+    }
+
+    #[test]
     fn block_linear_offsets_split_into_column_and_row() {
-        let fb = FbInfo { addr: 0, width: 720, height: 1280, stride: 5120, depth: 13, block_height: Some(16), scan_column: true, src_w: 1280, src_h: 720, layer_depth: 255, opaque: true, flip_x: false, flip_y: false };
+        let fb = FbInfo { addr: 0, width: 720, height: 1280, stride: 5120, depth: 13, block_height: Some(16), scan_column: true, src_w: 1280, src_h: 720, layer_depth: 255, opaque: true, flip_x: false, flip_y: false, pos_x: 0, pos_y: 0, panel_w: 0, panel_h: 0 };
         for (x, y) in [(0, 0), (17, 9), (1279, 719), (640, 130), (63, 127)] {
             assert_eq!(fb.offset(x, y), fb.offset(x, 0) + fb.offset(0, y), "({}, {})", x, y);
         }
@@ -465,7 +522,7 @@ mod pixel_tests {
 
     #[test]
     fn sixteen_bit_framebuffers_decode() {
-        let fb = FbInfo { addr: 0, width: 2, height: 1, stride: 4, depth: 6, block_height: None, scan_column: false, src_w: 2, src_h: 1, layer_depth: 0, opaque: true, flip_x: false, flip_y: false };
+        let fb = FbInfo { addr: 0, width: 2, height: 1, stride: 4, depth: 6, block_height: None, scan_column: false, src_w: 2, src_h: 1, layer_depth: 0, opaque: true, flip_x: false, flip_y: false, pos_x: 0, pos_y: 0, panel_w: 0, panel_h: 0 };
         // RGB565: pure red, then pure blue; a third pixel is past the line.
         let line = [0x00, 0xf8, 0x1f, 0x00];
         assert_eq!(fb.pixel(&line, 0), [255, 0, 0, 255]);
