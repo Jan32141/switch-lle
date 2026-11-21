@@ -667,10 +667,20 @@ impl Engines {
         self.clear_transparent.insert(rt.va, rgba[3] == 0.0);
         let pattern = pack_color(rt.format, rgba);
         if self.last_rt.map(|l| l.0) != Some(rt) {
-            crate::info!(
-                "GPU: render target {:#x} {}x{} format {:#x} tile {:#x}, clear to {:?}",
-                rt.va, rt.width, rt.height, rt.format, rt.tile_mode, rgba
-            );
+            // Menus alternate between targets every frame: only the first
+            // few switches are worth an info line, the rest go to debug.
+            static SWITCHES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SWITCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                crate::info!(
+                    "GPU: render target {:#x} {}x{} format {:#x} tile {:#x}, clear to {:?}",
+                    rt.va, rt.width, rt.height, rt.format, rt.tile_mode, rgba
+                );
+            } else {
+                crate::debug!(
+                    "GPU: render target {:#x} {}x{} format {:#x} tile {:#x}, clear to {:?}",
+                    rt.va, rt.width, rt.height, rt.format, rt.tile_mode, rgba
+                );
+            }
         }
         self.last_rt = Some((rt, inst));
         if self.filled.get(&rt.va) == Some(&pattern) {
