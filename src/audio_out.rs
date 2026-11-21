@@ -2,6 +2,7 @@
 //!
 //! - PulseAudio (and PipeWire's pulse server) through libpulse-simple,
 //!   loaded at run time, so machines without it still run (silently).
+//! - On Windows: WinMM (waveOut).
 //! - SL_AUDIO_WAV=<file>: also write everything to a WAV file.
 //! - SL_AUDIO=0: no host playback.
 //!
@@ -23,7 +24,13 @@ pub struct AudioOut {
 
 impl AudioOut {
     pub fn new() -> AudioOut {
-        let tx = if std::env::var("SL_AUDIO").as_deref() == Ok("0") { None } else { start_pulse() };
+        let tx = if std::env::var("SL_AUDIO").as_deref() == Ok("0") {
+            None
+        } else if cfg!(windows) {
+            start_winmm()
+        } else {
+            start_pulse()
+        };
         let wav = std::env::var("SL_AUDIO_WAV").ok().and_then(|p| match Wav::create(&p) {
             Ok(w) => {
                 crate::info!("audio: writing {}", p);
@@ -144,6 +151,119 @@ fn start_pulse() -> Option<SyncSender<Vec<i16>>> {
         })
         .ok()?;
     Some(tx)
+}
+
+// ---- WinMM (Windows) -----------------------------------------------------
+
+#[cfg(windows)]
+#[repr(C)]
+struct WaveFormatEx {
+    format_tag: u16,
+    channels: u16,
+    samples_per_sec: u32,
+    avg_bytes_per_sec: u32,
+    block_align: u16,
+    bits_per_sample: u16,
+    cb_size: u16,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WaveHdr {
+    data: *mut i16,
+    buffer_length: u32,
+    bytes_recorded: u32,
+    user: usize,
+    flags: u32,
+    loops: u32,
+    next: *mut WaveHdr,
+    reserved: usize,
+}
+
+#[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn waveOutOpen(out: *mut isize, device: u32, format: *const WaveFormatEx, callback: usize, instance: usize, flags: u32) -> u32;
+    fn waveOutPrepareHeader(out: isize, hdr: *mut WaveHdr, size: u32) -> u32;
+    fn waveOutUnprepareHeader(out: isize, hdr: *mut WaveHdr, size: u32) -> u32;
+    fn waveOutWrite(out: isize, hdr: *mut WaveHdr, size: u32) -> u32;
+}
+
+/// Play through the default device (WAVE_MAPPER): each chunk becomes a
+/// queued buffer; at most this many are in flight (about 60-80 ms).
+#[cfg(windows)]
+fn start_winmm() -> Option<SyncSender<Vec<i16>>> {
+    const IN_FLIGHT: usize = 8;
+    const WHDR_DONE: u32 = 1;
+    let format = WaveFormatEx {
+        format_tag: 1, // PCM
+        channels: CHANNELS,
+        samples_per_sec: RATE,
+        avg_bytes_per_sec: RATE * CHANNELS as u32 * 2,
+        block_align: CHANNELS * 2,
+        bits_per_sample: 16,
+        cb_size: 0,
+    };
+    let mut out: isize = 0;
+    // SAFETY: valid format and out pointer; no callback.
+    let r = unsafe { waveOutOpen(&mut out, u32::MAX, &format, 0, 0, 0) };
+    if r != 0 {
+        crate::info!("audio: no WinMM output device (error {}), no sound output", r);
+        return None;
+    }
+    crate::info!("audio: playing through WinMM");
+    let (tx, rx) = sync_channel::<Vec<i16>>(32);
+    std::thread::Builder::new()
+        .name("audio".into())
+        .spawn(move || {
+            let size = std::mem::size_of::<WaveHdr>() as u32;
+            // Queued buffers with their samples (the header points into them).
+            let mut queue: std::collections::VecDeque<(Box<WaveHdr>, Vec<i16>)> = Default::default();
+            for mut chunk in rx {
+                // Take back finished buffers; wait while too many are queued.
+                loop {
+                    let done = queue.front().is_some_and(|(h, _)| {
+                        // SAFETY: WinMM sets the flag from another thread.
+                        (unsafe { std::ptr::read_volatile(std::ptr::addr_of!(h.flags)) } & WHDR_DONE) != 0
+                    });
+                    if done {
+                        let (mut h, _) = queue.pop_front().unwrap();
+                        // SAFETY: a finished, prepared header.
+                        unsafe { waveOutUnprepareHeader(out, &mut *h, size) };
+                    } else if queue.len() >= IN_FLIGHT {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    } else {
+                        break;
+                    }
+                }
+                let mut h = Box::new(WaveHdr {
+                    data: chunk.as_mut_ptr(),
+                    buffer_length: (chunk.len() * 2) as u32,
+                    bytes_recorded: 0,
+                    user: 0,
+                    flags: 0,
+                    loops: 0,
+                    next: std::ptr::null_mut(),
+                    reserved: 0,
+                });
+                // SAFETY: header and samples stay alive in `queue` until WinMM
+                // is done with them.
+                unsafe {
+                    if waveOutPrepareHeader(out, &mut *h, size) != 0 || waveOutWrite(out, &mut *h, size) != 0 {
+                        crate::warn!("audio: WinMM write failed");
+                        return;
+                    }
+                }
+                queue.push_back((h, chunk));
+            }
+        })
+        .ok()?;
+    Some(tx)
+}
+
+#[cfg(not(windows))]
+fn start_winmm() -> Option<SyncSender<Vec<i16>>> {
+    None
 }
 
 // ---- WAV file ------------------------------------------------------------
