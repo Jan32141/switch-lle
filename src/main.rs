@@ -1582,6 +1582,28 @@ fn main() -> ExitCode {
                 c.tlb.gen,
                 c.tlb.misses
             );
+            // The generic timers that are on: when they fire (a core that
+            // sleeps past one that is due did not get its interrupt).
+            let now = m.bus.clock.cntpct();
+            let mut timers = Vec::new();
+            for (name, t, off) in [("phys", &c.cntp, 0), ("virt", &c.cntv, c.cntvoff_el2), ("hyp", &c.cnthp, 0), ("sec", &c.cntps, 0)] {
+                if t.ctl & 1 != 0 {
+                    let ms = (t.cval as i128 - now.wrapping_sub(off) as i128) / 19200;
+                    timers.push(format!(
+                        "{} {} {}{}",
+                        name,
+                        if ms >= 0 { "in" } else { "due" },
+                        if ms >= 0 { format!("{} ms", ms) } else { format!("{} ms ago", -ms) },
+                        if t.ctl & 2 != 0 { " (masked)" } else { "" }
+                    ));
+                }
+            }
+            eprintln!(
+                "       timers: {}; DAIF {:#x}, IRQ line {}",
+                if timers.is_empty() { "none on".to_string() } else { timers.join(", ") },
+                c.daif >> 6,
+                c.irq_line
+            );
             if matches!(reason, StopReason::Breakpoint(_)) {
                 for row in c.x.chunks(4).enumerate() {
                     let line: Vec<String> =
