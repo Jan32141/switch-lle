@@ -192,8 +192,9 @@ target\dist\switch-lle.exe rcm fusee.bin --sd sd.img ... --window
 The JITs run there too (generated code and its helpers use the System V
 calling convention on every host: `extern "sysv64"`). The window is a
 plain Win32 window (`src/window/win32.rs`) with the same keys as under X11.
-Sound plays through WinMM. Not yet on Windows: drawing on the host GPU
-(EGL only; the software renderer is used) and `SL_HOST_PROFILE`.
+Sound plays through WinMM, the host GPU is reached through WGL (an
+OpenGL 4.3 core context, as EGL gives on Linux). Not on Windows:
+`SL_HOST_PROFILE`.
 
 Run a payload the way RCM would (fusée, hekate, your own code):
 

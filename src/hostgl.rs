@@ -5,6 +5,10 @@
 //! drawing goes to framebuffer objects whose pixels are read back into
 //! guest memory. EGL displays are tried in order: an EGL device (NVIDIA's
 //! driver), Mesa's surfaceless platform, then the default display.
+//!
+//! On Windows (no EGL there) the context comes from WGL: a hidden window
+//! for the pixel format, a legacy context to reach
+//! wglCreateContextAttribsARB, then the 4.3 core context.
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 
@@ -244,6 +248,14 @@ impl Egl {
 impl HostGl {
     /// Create a context and make it current on this thread.
     pub fn new() -> Result<HostGl, String> {
+        #[cfg(windows)]
+        return wgl::new_context();
+        #[cfg(not(windows))]
+        Self::new_egl()
+    }
+
+    #[cfg_attr(windows, allow(dead_code))]
+    fn new_egl() -> Result<HostGl, String> {
         let egl = Egl::load()?;
         let mut errors = Vec::new();
         for (display, kind) in egl.displays() {
@@ -400,6 +412,206 @@ mod tests {
             let at = |x: usize, y: usize| &px[(y * 16 + x) * 4..][..4];
             assert_eq!(at(2, 8), &[255, 128, 0, 255], "drawn half");
             assert_eq!(at(13, 8), &[0, 0, 255, 255], "cleared half");
+        }
+    }
+}
+
+/// OpenGL 4.3 core through WGL (Windows).
+#[cfg(windows)]
+mod wgl {
+    use super::*;
+
+    #[repr(C)]
+    struct WndClassExW {
+        cb_size: u32,
+        style: u32,
+        wnd_proc: extern "system" fn(isize, u32, usize, isize) -> isize,
+        cls_extra: i32,
+        wnd_extra: i32,
+        instance: isize,
+        icon: isize,
+        cursor: isize,
+        background: isize,
+        menu_name: *const u16,
+        class_name: *const u16,
+        icon_sm: isize,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct PixelFormatDescriptor {
+        size: u16,
+        version: u16,
+        flags: u32,
+        pixel_type: u8,
+        color_bits: u8,
+        red_bits: u8,
+        red_shift: u8,
+        green_bits: u8,
+        green_shift: u8,
+        blue_bits: u8,
+        blue_shift: u8,
+        alpha_bits: u8,
+        alpha_shift: u8,
+        accum_bits: u8,
+        accum_red_bits: u8,
+        accum_green_bits: u8,
+        accum_blue_bits: u8,
+        accum_alpha_bits: u8,
+        depth_bits: u8,
+        stencil_bits: u8,
+        aux_buffers: u8,
+        layer_type: u8,
+        reserved: u8,
+        layer_mask: u32,
+        visible_mask: u32,
+        damage_mask: u32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassExW(c: *const WndClassExW) -> u16;
+        fn CreateWindowExW(
+            ex_style: u32,
+            class: *const u16,
+            title: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            parent: isize,
+            menu: isize,
+            instance: isize,
+            param: *mut c_void,
+        ) -> isize;
+        fn DefWindowProcW(h: isize, msg: u32, w: usize, l: isize) -> isize;
+        fn GetDC(h: isize) -> isize;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn ChoosePixelFormat(dc: isize, pfd: *const PixelFormatDescriptor) -> i32;
+        fn SetPixelFormat(dc: isize, format: i32, pfd: *const PixelFormatDescriptor) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> isize;
+    }
+
+    #[link(name = "opengl32")]
+    extern "system" {
+        fn wglCreateContext(dc: isize) -> isize;
+        fn wglDeleteContext(rc: isize) -> i32;
+        fn wglMakeCurrent(dc: isize, rc: isize) -> i32;
+        fn wglGetProcAddress(name: *const c_char) -> *mut c_void;
+    }
+
+    type CreateContextAttribs = unsafe extern "system" fn(isize, isize, *const i32) -> isize;
+    const WGL_CONTEXT_MAJOR_VERSION_ARB: i32 = 0x2091;
+    const WGL_CONTEXT_MINOR_VERSION_ARB: i32 = 0x2092;
+    const WGL_CONTEXT_PROFILE_MASK_ARB: i32 = 0x9126;
+    const WGL_CONTEXT_CORE_PROFILE_BIT_ARB: i32 = 1;
+
+    extern "system" fn wnd_proc(h: isize, msg: u32, w: usize, l: isize) -> isize {
+        // SAFETY: plain Win32 call with this message's arguments.
+        unsafe { DefWindowProcW(h, msg, w, l) }
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    /// Create the context and make it current on this thread.
+    pub fn new_context() -> Result<HostGl, String> {
+        // SAFETY: Win32 / WGL calls with valid structures; every handle is
+        // checked before use.
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            let class = wide("switch-lle-gl");
+            let wc = WndClassExW {
+                cb_size: std::mem::size_of::<WndClassExW>() as u32,
+                style: 0x20, // CS_OWNDC
+                wnd_proc,
+                cls_extra: 0,
+                wnd_extra: 0,
+                instance,
+                icon: 0,
+                cursor: 0,
+                background: 0,
+                menu_name: std::ptr::null(),
+                class_name: class.as_ptr(),
+                icon_sm: 0,
+            };
+            RegisterClassExW(&wc);
+            // A hidden window: only its pixel format matters (drawing goes
+            // to framebuffer objects).
+            let hwnd = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 16, 16, 0, 0, instance, std::ptr::null_mut());
+            if hwnd == 0 {
+                return Err("cannot create the GL window".into());
+            }
+            let dc = GetDC(hwnd);
+            let pfd = PixelFormatDescriptor {
+                size: std::mem::size_of::<PixelFormatDescriptor>() as u16,
+                version: 1,
+                flags: 0x4 | 0x20 | 0x1, // DRAW_TO_WINDOW | SUPPORT_OPENGL | DOUBLEBUFFER
+                color_bits: 32,
+                depth_bits: 24,
+                stencil_bits: 8,
+                ..Default::default()
+            };
+            let format = ChoosePixelFormat(dc, &pfd);
+            if format == 0 || SetPixelFormat(dc, format, &pfd) == 0 {
+                return Err("no OpenGL pixel format".into());
+            }
+            let legacy = wglCreateContext(dc);
+            if legacy == 0 || wglMakeCurrent(dc, legacy) == 0 {
+                return Err("no OpenGL context".into());
+            }
+            let create = wglGetProcAddress(c"wglCreateContextAttribsARB".as_ptr());
+            if create.is_null() {
+                return Err("no wglCreateContextAttribsARB".into());
+            }
+            let create: CreateContextAttribs = std::mem::transmute(create);
+            let attrs = [
+                WGL_CONTEXT_MAJOR_VERSION_ARB,
+                4,
+                WGL_CONTEXT_MINOR_VERSION_ARB,
+                3,
+                WGL_CONTEXT_PROFILE_MASK_ARB,
+                WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
+                0,
+            ];
+            let context = create(dc, 0, attrs.as_ptr());
+            wglMakeCurrent(0, 0);
+            wglDeleteContext(legacy);
+            if context == 0 {
+                return Err("no OpenGL 4.3 core context".into());
+            }
+            if wglMakeCurrent(dc, context) == 0 {
+                return Err("cannot make the OpenGL context current".into());
+            }
+            // OpenGL 1.1 functions come from opengl32.dll, the rest from
+            // the driver through wglGetProcAddress (which then returns
+            // null, or 1, 2, 3 or -1 on some drivers).
+            let opengl32 = crate::dl::open(c"opengl32.dll".as_ptr(), 0);
+            let gl = Gl::load(&|name| {
+                let c = CString::new(name).unwrap();
+                let p = wglGetProcAddress(c.as_ptr());
+                if matches!(p as isize, 0 | 1 | 2 | 3 | -1) {
+                    crate::dl::sym(opengl32, c.as_ptr())
+                } else {
+                    p
+                }
+            })?;
+            let text = |e| {
+                let p = (gl.get_string)(e);
+                if p.is_null() { String::new() } else { CStr::from_ptr(p as *const c_char).to_string_lossy().into_owned() }
+            };
+            let description = format!("{} ({})", text(GL_RENDERER), text(GL_VERSION));
+            crate::info!("host GPU: {} (WGL)", description);
+            Ok(HostGl { gl, description, _display: dc as *mut c_void, _context: context as *mut c_void })
         }
     }
 }
