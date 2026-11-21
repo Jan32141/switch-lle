@@ -44,6 +44,10 @@ const WLC_E_JOIN: u32 = 1;
 const WLC_E_AUTH: u32 = 3;
 const WLC_E_ASSOC: u32 = 7;
 const WLC_E_LINK: u32 = 16;
+/// The association request / response information elements, which a
+/// driver may wait for before it reports the connection.
+const WLC_E_ASSOC_REQ_IE: u32 = 87;
+const WLC_E_ASSOC_RESP_IE: u32 = 88;
 const WLC_E_IF: u32 = 54;
 const WLC_E_ESCAN_RESULT: u32 = 69;
 const WLC_E_STATUS_SUCCESS: u32 = 0;
@@ -488,7 +492,7 @@ impl Firmware {
             f.extend_from_slice(&0u32.to_be_bytes()); // reason
             f.extend_from_slice(&0u32.to_be_bytes()); // auth type
             f.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            let from_ap = matches!(ty, WLC_E_ESCAN_RESULT | WLC_E_SET_SSID | WLC_E_JOIN | WLC_E_AUTH | WLC_E_ASSOC | WLC_E_LINK);
+            let from_ap = matches!(ty, WLC_E_ESCAN_RESULT | WLC_E_SET_SSID | WLC_E_JOIN | WLC_E_AUTH | WLC_E_ASSOC | WLC_E_LINK | WLC_E_ASSOC_REQ_IE | WLC_E_ASSOC_RESP_IE);
             f.extend_from_slice(if from_ap { &FAKE_BSSID } else { &self.mac });
             let mut ifname = [0u8; 16];
             ifname[..4].copy_from_slice(b"wlan");
@@ -601,6 +605,15 @@ impl Firmware {
         self.pending_events.push_back((WLC_E_AUTH, e, 0, Vec::new()));
         self.pending_events.push_back((WLC_E_SET_SSID, e, 0, FAKE_SSID.to_vec()));
         self.pending_events.push_back((WLC_E_ASSOC, e, 0, Vec::new()));
+        if crate::log::flag("SL_WIFI_ASSOC_IES", true) {
+            // What we asked for (SSID, rates) and what the AP granted.
+            let rates: [u8; 16] = [1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24, 50, 4, 0x30, 0x48, 0x60, 0x6c];
+            let mut req = vec![0u8, FAKE_SSID.len() as u8];
+            req.extend_from_slice(FAKE_SSID);
+            req.extend_from_slice(&rates);
+            self.pending_events.push_back((WLC_E_ASSOC_REQ_IE, e, 0, req));
+            self.pending_events.push_back((WLC_E_ASSOC_RESP_IE, e, 0, rates.to_vec()));
+        }
         // The link-up event carries the LINK flag the driver waits for.
         self.pending_events.push_back((WLC_E_LINK, e, WLC_EVENT_MSG_LINK, Vec::new()));
     }
