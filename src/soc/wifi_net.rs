@@ -118,7 +118,37 @@ impl Tcp {
     }
 }
 
+/// SL_NET_TRACE=1: log each new flow the console starts (UDP, including
+/// broadcasts and multicast, and TCP connections), once.
+fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::log::flag("SL_NET_TRACE", false))
+}
+
+/// SL_NET_PORTSCAN=1: some seconds after the console got its address,
+/// probe every TCP port on it from the gateway and log the open ones
+/// (which services listen, e.g. a debug agent).
+fn portscan_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::log::flag("SL_NET_PORTSCAN", false))
+}
+
+/// The gateway port the scan's probes come from.
+const SCAN_SPORT: u16 = 47_123;
+
+#[derive(Default)]
+struct PortScan {
+    /// When the console's address was handed out.
+    leased: Option<Instant>,
+    next: u32,
+    open: Vec<u16>,
+    reported: bool,
+}
+
 pub struct Net {
+    scan: PortScan,
+    /// Flows already logged by SL_NET_TRACE.
+    traced: std::collections::HashSet<(u8, [u8; 4], u16, u16)>,
     client_mac: [u8; 6],
     udp: HashMap<u16, UdpFlow>,
     tcp: HashMap<TcpKey, Tcp>,
@@ -141,6 +171,8 @@ impl Net {
     pub fn new() -> Net {
         let (dns_tx, dns_rx) = channel();
         Net {
+            scan: PortScan::default(),
+            traced: Default::default(),
             client_mac: [0xff; 6],
             udp: HashMap::new(),
             tcp: HashMap::new(),
@@ -183,7 +215,52 @@ impl Net {
         }
         self.poll_udp();
         self.poll_tcp();
+        self.poll_scan();
         std::mem::take(&mut self.out)
+    }
+
+    /// SL_NET_PORTSCAN: send the next batch of probes.
+    fn poll_scan(&mut self) {
+        if !portscan_on() || self.scan.reported {
+            return;
+        }
+        let Some(t) = self.scan.leased else { return };
+        let el = t.elapsed();
+        if el < Duration::from_secs(20) {
+            return;
+        }
+        if self.scan.next == 0 {
+            crate::info!("wifi-net: port scan of the console started (TCP 1-65535)");
+            self.scan.next = 1;
+        }
+        for _ in 0..512 {
+            if self.scan.next > 65535 {
+                break;
+            }
+            let port = self.scan.next as u16;
+            self.scan.next += 1;
+            let seg = tcp_segment(GATEWAY_IP, CLIENT_IP, SCAN_SPORT, port, 0x5ca0_0000, 0, TCP_SYN, &[], &[]);
+            let f = self.ip_frame(GATEWAY_IP, PROTO_TCP, &seg);
+            self.out.push(f);
+        }
+        if self.scan.next > 65535 && el > Duration::from_secs(40) {
+            self.scan.reported = true;
+            crate::info!("wifi-net: port scan done; open TCP ports on the console: {:?}", self.scan.open);
+        }
+    }
+
+    /// SL_NET_TRACE: log a new flow once.
+    fn trace(&mut self, proto: u8, dst: [u8; 4], sport: u16, dport: u16, len: usize) {
+        if trace_on() && self.traced.insert((proto, dst, sport, dport)) {
+            crate::info!(
+                "wifi-net: console {} {} -> {}:{} ({} bytes)",
+                if proto == PROTO_TCP { "TCP" } else { "UDP" },
+                sport,
+                Ipv4Addr::from(dst),
+                dport,
+                len
+            );
+        }
     }
 
     fn ipv4(&mut self, ip: &[u8]) {
@@ -204,9 +281,13 @@ impl Net {
                 let sport = u16::from_be_bytes([payload[0], payload[1]]);
                 let dport = u16::from_be_bytes([payload[2], payload[3]]);
                 let data = &payload[8..];
+                if dport != 67 && dport != 53 {
+                    self.trace(PROTO_UDP, dst, sport, dport, data.len());
+                }
                 if dport == 67 {
                     if let Some(r) = dhcp_reply(data) {
                         self.out.push(r);
+                        self.scan.leased.get_or_insert_with(Instant::now);
                     }
                 } else if dst == GATEWAY_IP && dport == 53 {
                     self.dns(sport, data);
@@ -214,7 +295,29 @@ impl Net {
                     self.udp_out(sport, dst, dport, data);
                 }
             }
-            PROTO_TCP if payload.len() >= 20 && dst != GATEWAY_IP && src == CLIENT_IP => self.tcp_in(dst, payload),
+            // Answers to the port scan's probes.
+            PROTO_TCP if payload.len() >= 20 && dst == GATEWAY_IP && u16::from_be_bytes([payload[2], payload[3]]) == SCAN_SPORT => {
+                let port = u16::from_be_bytes([payload[0], payload[1]]);
+                let flags = payload[13];
+                if flags & (TCP_SYN | TCP_ACK) == TCP_SYN | TCP_ACK {
+                    if !self.scan.open.contains(&port) {
+                        self.scan.open.push(port);
+                        crate::info!("wifi-net: the console listens on TCP port {}", port);
+                    }
+                    // Close the half-open connection again.
+                    let ack = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]).wrapping_add(1);
+                    let seg = tcp_segment(GATEWAY_IP, CLIENT_IP, SCAN_SPORT, port, 0x5ca0_0001, ack, TCP_RST | TCP_ACK, &[], &[]);
+                    let f = self.ip_frame(GATEWAY_IP, PROTO_TCP, &seg);
+                    self.out.push(f);
+                }
+            }
+            PROTO_TCP if payload.len() >= 20 && dst != GATEWAY_IP && src == CLIENT_IP => {
+                if payload[13] & TCP_SYN != 0 {
+                    let (sport, dport) = (u16::from_be_bytes([payload[0], payload[1]]), u16::from_be_bytes([payload[2], payload[3]]));
+                    self.trace(PROTO_TCP, dst, sport, dport, 0);
+                }
+                self.tcp_in(dst, payload)
+            }
             PROTO_ICMP if dst == GATEWAY_IP && payload.len() >= 8 && payload[0] == 8 => {
                 // Echo request to the gateway: answer it.
                 let mut r = payload.to_vec();
