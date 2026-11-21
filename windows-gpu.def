@@ -1,0 +1,5 @@
+; Exports that make laptop drivers run switch-lle on the dedicated GPU
+; (NVIDIA Optimus, AMD PowerXpress / switchable graphics).
+EXPORTS
+    NvOptimusEnablement DATA
+    AmdPowerXpressRequestHighPerformance DATA

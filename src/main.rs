@@ -1347,6 +1347,17 @@ fn install_sigint_handler() {
     }
 }
 
+/// Laptop GPU drivers read these from the executable (exported through
+/// windows-gpu.def): 1 = run on the dedicated GPU.
+#[cfg(windows)]
+#[no_mangle]
+#[used]
+pub static NvOptimusEnablement: u32 = 1;
+#[cfg(windows)]
+#[no_mangle]
+#[used]
+pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
+
 fn main() -> ExitCode {
     // Windows gives the main thread 1 MiB of stack (Linux 8 MiB): run the
     // emulator on a thread with Linux's amount everywhere.
