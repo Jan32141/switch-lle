@@ -8,7 +8,11 @@
 //! * decrypting directly into a key slot (key derivation, "KEYTABLE" dst),
 //! * SHA-1/224/256 with multi-part continuation through HASH_RESULT,
 //! * RSA modular exponentiation (up to 2048-bit) from two RSA key slots,
-//! * the RNG (deterministic, seeded).
+//! * the RNG: seeded from the host on every start, as the hardware's is
+//!   unpredictable (SL_RNG_SEED=<number> fixes the seed, tests use a fixed
+//!   one). A fixed seed for every boot gave Horizon the same "random"
+//!   IDs each time: erpt's report IDs collided with reports of earlier
+//!   boots, and DevMenu's error report list hit a deleted report.
 //!
 //! Register layout (offsets from the SE base):
 //!   0x008 OPERATION (1 = START)       0x010 INT_STATUS (bit 4 OP_DONE, w1c)
@@ -141,7 +145,7 @@ impl SecurityEngine {
             hash_result: [0; 16],
             rsa_output: [0; 64],
             int_status: 0,
-            rng_state: 0x5eed_1234_abcd_ef01,
+            rng_state: rng_seed(),
             ops: 0,
         }
     }
@@ -162,6 +166,9 @@ impl SecurityEngine {
     }
 
     fn next_random(&mut self) -> u8 {
+        if self.rng_state == 0 {
+            self.rng_state = 0x5eed_1234_abcd_ef01;
+        }
         // xorshift64*
         let mut x = self.rng_state;
         x ^= x >> 12;
@@ -667,4 +674,20 @@ mod tests {
         se.write(OPERATION, 1, &mut c);
         assert_eq!(se.read(RSA_OUTPUT, &mut c), 2790);
     }
+}
+
+/// The RNG's seed: SL_RNG_SEED, a fixed one in tests, else from the host
+/// (std's per-process random hash keys and the time).
+fn rng_seed() -> u64 {
+    if let Some(v) = std::env::var("SL_RNG_SEED").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return v;
+    }
+    if cfg!(test) {
+        return 0x5eed_1234_abcd_ef01;
+    }
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    h.write_u32(std::process::id());
+    h.finish() | 1
 }
