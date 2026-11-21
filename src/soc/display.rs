@@ -363,6 +363,9 @@ impl Mmio for Display {
     fn write(&mut self, off: u32, val: u32, _ctx: &mut Ctx) {
         if (WIN_FIRST..=WIN_LAST).contains(&off) {
             let w = self.selected();
+            if off == WIN_OPTIONS && (self.win[w].get(WIN_OPTIONS) ^ val) & WIN_OPTIONS_ENABLE != 0 {
+                crate::info!("DC: window {} {}", (b'A' + w as u8) as char, if val & WIN_OPTIONS_ENABLE != 0 { "on" } else { "off" });
+            }
             self.win[w].set(off, val);
             if off == WINBUF_START_ADDR || off == WIN_OPTIONS {
                 let opts = self.win[w].get(WIN_OPTIONS);

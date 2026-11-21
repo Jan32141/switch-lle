@@ -867,6 +867,7 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
     let mut speed_text = String::new();
     // Display frames shown so far, and when a newer one appeared.
     let mut shown_flips = 0u64;
+    let mut shown_black = false;
     let mut new_frame_at: Option<std::time::Instant> = None;
     // A menu bar change to show at once.
     let mut menu_dirty = false;
@@ -1186,7 +1187,18 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                 // Here only the layers are copied out of guest memory; the
                 // presenter thread composes and draws them.
                 let pic = match capture_screen(m) {
-                    Some(layers) => Pic::Layers(layers),
+                    Some(layers) => {
+                        // Log when the picture turns black and back (a
+                        // black buffer, as opposed to windows switched off,
+                        // which the DC logs itself).
+                        let black = layers.iter().all(|(_, px)| px.chunks_exact(4).step_by(1021).all(|p| p[0] | p[1] | p[2] == 0));
+                        if black != shown_black {
+                            shown_black = black;
+                            let what: Vec<String> = layers.iter().map(|(f, _)| format!("{:#x} {}x{} depth {}", f.addr, f.width, f.height, f.layer_depth)).collect();
+                            eprintln!("[info ] screen: {} at {:.3} s (layers: {})", if black { "black" } else { "picture again" }, m.bus.clock.us() as f64 / 1e6, what.join(", "));
+                        }
+                        Pic::Layers(layers)
+                    }
                     None => Pic::Rgb(shown_frame(m)),
                 };
                 // Speed: emulated time and display frames per host second,
