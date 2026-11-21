@@ -238,6 +238,14 @@ impl Host1x {
 
     /// A method written to the channel's current class.
     fn method(&mut self, ch: usize, offset: u32, v: u32) {
+        // SL_HOST1X_LOG: every method with its engine class (0x21 NVENC,
+        // 0xf0 NVDEC, 0xc0 NVJPG, 0x5d VIC, 0xe0 TSEC, 0x01 host1x).
+        if std::env::var_os("SL_HOST1X_LOG").is_some() {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20000 {
+                crate::info!("host1x: channel {} class {:#x} method {:#05x} = {:#010x}", ch, self.channels[ch].class, offset, v);
+            }
+        }
         if offset == 0 {
             // INCR_SYNCPT, in every class's register space.
             self.incr_from((v & 0xff) as usize, "host1x channel");
