@@ -118,9 +118,50 @@ extern "system" {
     ) -> i32;
 }
 
+#[repr(C)]
+struct OpenFileNameW {
+    struct_size: u32,
+    owner: Hwnd,
+    instance: isize,
+    filter: *const u16,
+    custom_filter: *mut u16,
+    max_cust_filter: u32,
+    filter_index: u32,
+    file: *mut u16,
+    max_file: u32,
+    file_title: *mut u16,
+    max_file_title: u32,
+    initial_dir: *const u16,
+    title: *const u16,
+    flags: u32,
+    file_offset: u16,
+    file_extension: u16,
+    def_ext: *const u16,
+    cust_data: isize,
+    hook: usize,
+    template_name: *const u16,
+    reserved_ptr: *mut c_void,
+    reserved: u32,
+    flags_ex: u32,
+}
+
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(name: *const u16) -> isize;
+    fn GlobalLock(h: isize) -> *mut c_void;
+    fn GlobalUnlock(h: isize) -> i32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn OpenClipboard(h: Hwnd) -> i32;
+    fn CloseClipboard() -> i32;
+    fn GetClipboardData(format: u32) -> isize;
 }
 
 const WM_DESTROY: u32 = 0x0002;
@@ -128,6 +169,7 @@ const WM_PAINT: u32 = 0x000f;
 const WM_CLOSE: u32 = 0x0010;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_KEYUP: u32 = 0x0101;
+const WM_CHAR: u32 = 0x0102;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_SYSKEYUP: u32 = 0x0105;
 const WM_MOUSEMOVE: u32 = 0x0200;
@@ -203,6 +245,13 @@ extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresult 
             if msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP {
                 // SAFETY: plain Win32 call with this message's arguments.
                 return unsafe { DefWindowProcW(h, msg, w, l) };
+            }
+            return 0;
+        }
+        WM_CHAR => {
+            // Printable characters only (Backspace, Enter ... come as keys).
+            if let Some(c) = char::from_u32(w as u32).filter(|c| !c.is_control()) {
+                push(Event::Char(c));
             }
             return 0;
         }
@@ -356,6 +405,73 @@ impl Window {
             ReleaseDC(self.hwnd, dc);
         }
         Ok(())
+    }
+
+    /// Ask for an existing file with Windows' open dialog (blocks until it
+    /// closes). None: cancelled.
+    pub fn pick_file(&self, title: &str, start_dir: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+        let mut buf = vec![0u16; 32768];
+        let title = wide(title);
+        let filter: Vec<u16> = "All files\0*.*\0\0".encode_utf16().collect();
+        let dir = start_dir.map(|d| wide(&d.to_string_lossy()));
+        let mut ofn = OpenFileNameW {
+            struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            owner: self.hwnd,
+            instance: 0,
+            filter: filter.as_ptr(),
+            custom_filter: std::ptr::null_mut(),
+            max_cust_filter: 0,
+            filter_index: 1,
+            file: buf.as_mut_ptr(),
+            max_file: buf.len() as u32,
+            file_title: std::ptr::null_mut(),
+            max_file_title: 0,
+            initial_dir: dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
+            title: title.as_ptr(),
+            // OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+            flags: 0x0008_0000 | 0x1000 | 0x0800 | 0x0008,
+            file_offset: 0,
+            file_extension: 0,
+            def_ext: std::ptr::null(),
+            cust_data: 0,
+            hook: 0,
+            template_name: std::ptr::null(),
+            reserved_ptr: std::ptr::null_mut(),
+            reserved: 0,
+            flags_ex: 0,
+        };
+        // SAFETY: every pointer in the structure outlives the modal call.
+        if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+            return None;
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n])))
+    }
+
+    /// The clipboard's text, if it holds any.
+    pub fn clipboard_text(&self) -> Option<String> {
+        // SAFETY: the clipboard is opened and closed around the reads; the
+        // locked memory is a NUL-terminated UTF-16 string (CF_UNICODETEXT).
+        unsafe {
+            if OpenClipboard(self.hwnd) == 0 {
+                return None;
+            }
+            let h = GetClipboardData(13);
+            let mut text = None;
+            if h != 0 {
+                let p = GlobalLock(h) as *const u16;
+                if !p.is_null() {
+                    let mut n = 0;
+                    while *p.add(n) != 0 {
+                        n += 1;
+                    }
+                    text = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)));
+                    GlobalUnlock(h);
+                }
+            }
+            CloseClipboard();
+            text
+        }
     }
 
     /// The events since the last call.

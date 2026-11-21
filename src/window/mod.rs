@@ -23,6 +23,8 @@ pub enum Event {
         keycode: u8,
         pressed: bool,
     },
+    /// A typed character (Windows only; on X11 text comes from `Key`).
+    Char(char),
 }
 
 #[cfg(unix)]

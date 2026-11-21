@@ -47,14 +47,21 @@ const SETTINGS: &str = "Settings";
 
 /// The system's sans-serif font (SL_UI_FONT=<file> picks another), loaded
 /// once; None: the built-in pixel font is used.
-fn font() -> Option<&'static fontdue::Font> {
+pub(crate) fn font() -> Option<&'static fontdue::Font> {
     static FONT: std::sync::OnceLock<Option<fontdue::Font>> = std::sync::OnceLock::new();
     FONT.get_or_init(|| {
         let mut paths: Vec<String> = Vec::new();
         if let Ok(p) = std::env::var("SL_UI_FONT") {
             paths.push(p);
         }
+        if cfg!(windows) {
+            let fonts = std::env::var("WINDIR").map_or("C:\\Windows".into(), |w| w) + "\\Fonts\\";
+            paths.extend(["segoeui.ttf", "seguisb.ttf", "arial.ttf"].map(|f| fonts.clone() + f));
+        }
         for pattern in ["sans-serif:style=Medium", "sans-serif"] {
+            if cfg!(windows) {
+                break;
+            }
             if let Ok(out) = std::process::Command::new("fc-match").args(["-f", "%{file}", pattern]).output() {
                 paths.push(String::from_utf8_lossy(&out.stdout).trim().to_string());
             }
@@ -126,7 +133,7 @@ fn glyph(c: char) -> [u8; 7] {
 }
 
 /// Width of `s` in pixels at size `px`.
-fn text_width(s: &str, px: f32) -> usize {
+pub(crate) fn text_width(s: &str, px: f32) -> usize {
     match font() {
         Some(f) => s.chars().map(|c| f.metrics(c, px).advance_width).sum::<f32>().ceil() as usize,
         None => s.chars().count() * 12,
@@ -144,18 +151,18 @@ fn menu_rect(n: usize) -> (usize, usize, usize, usize) {
     (x0, x0 + MENU_W, HEIGHT + 6, HEIGHT + 6 + 2 * MENU_PAD + n * ROW)
 }
 
-struct Canvas<'a> {
-    rgb: &'a mut [u8],
-    width: usize,
+pub(crate) struct Canvas<'a> {
+    pub rgb: &'a mut [u8],
+    pub width: usize,
 }
 
 impl Canvas<'_> {
-    fn height(&self) -> usize {
+    pub(crate) fn height(&self) -> usize {
         self.rgb.len() / 3 / self.width
     }
 
     /// Blend colour `c` into pixel (x, y) with coverage `a` (0..1).
-    fn blend(&mut self, x: usize, y: usize, c: [u8; 3], a: f32) {
+    pub(crate) fn blend(&mut self, x: usize, y: usize, c: [u8; 3], a: f32) {
         if x >= self.width || y >= self.height() || a <= 0.0 {
             return;
         }
@@ -166,7 +173,7 @@ impl Canvas<'_> {
         }
     }
 
-    fn fill(&mut self, x0: usize, x1: usize, y0: usize, y1: usize, c: [u8; 3]) {
+    pub(crate) fn fill(&mut self, x0: usize, x1: usize, y0: usize, y1: usize, c: [u8; 3]) {
         for y in y0..y1.min(self.height()) {
             for x in x0..x1.min(self.width) {
                 self.rgb[(y * self.width + x) * 3..][..3].copy_from_slice(&c);
@@ -176,7 +183,7 @@ impl Canvas<'_> {
 
     /// A rectangle with corners of radius `r`, edges smoothed; `alpha`
     /// scales its opacity.
-    fn round_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, c: [u8; 3], alpha: f32) {
+    pub(crate) fn round_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, c: [u8; 3], alpha: f32) {
         for y in y0.floor().max(0.0) as usize..(y1.ceil() as usize).min(self.height()) {
             for x in x0.floor().max(0.0) as usize..(x1.ceil() as usize).min(self.width) {
                 let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -192,12 +199,12 @@ impl Canvas<'_> {
         }
     }
 
-    fn circle(&mut self, cx: f32, cy: f32, r: f32, c: [u8; 3]) {
+    pub(crate) fn circle(&mut self, cx: f32, cy: f32, r: f32, c: [u8; 3]) {
         self.round_rect(cx - r, cy - r, cx + r, cy + r, r, c, 1.0);
     }
 
     /// A gear of outer radius `r` centred at (cx, cy), 4x4 supersampled.
-    fn gear(&mut self, cx: f32, cy: f32, r: f32, c: [u8; 3]) {
+    pub(crate) fn gear(&mut self, cx: f32, cy: f32, r: f32, c: [u8; 3]) {
         let inside = |x: f32, y: f32| {
             let (dx, dy) = (x - cx, y - cy);
             let d = (dx * dx + dy * dy).sqrt();
@@ -223,7 +230,7 @@ impl Canvas<'_> {
     }
 
     /// Text with its vertical centre at `cy`, starting at `x`.
-    fn text(&mut self, x: usize, cy: f32, s: &str, px: f32, c: [u8; 3]) {
+    pub(crate) fn text(&mut self, x: usize, cy: f32, s: &str, px: f32, c: [u8; 3]) {
         let Some(f) = font() else {
             // Built-in pixel font, 2x.
             let top = (cy - 7.0).max(0.0) as usize;

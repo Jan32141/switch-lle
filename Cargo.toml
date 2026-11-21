@@ -12,6 +12,11 @@ path = "src/lib.rs"
 name = "switch-lle"
 path = "src/main.rs"
 
+# The machine manager: add, configure and start several consoles.
+[[bin]]
+name = "switch-lle-launcher"
+path = "src/bin/launcher.rs"
+
 # Runs the Cortex-A9 core on a flat RAM image (differential testing).
 [[bin]]
 name = "a9run"

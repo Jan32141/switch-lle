@@ -196,6 +196,18 @@ Sound plays through WinMM, the host GPU is reached through WGL (an
 OpenGL 4.3 core context, as EGL gives on Linux). Not on Windows:
 `SL_HOST_PROFILE`.
 
+### Machine manager
+
+`switch-lle-launcher` (built next to `switch-lle`) manages several consoles
+like a virtual machine manager: add machines with a name, console type
+(retail or development unit), boot payload, eMMC dumps, keys and SD card,
+change their settings, and start or stop each one in its own window (the
+output goes to the machine's `log.txt`). An existing command line can be
+pasted under Settings → Advanced → Import command. Machines are kept in
+`%APPDATA%\switch-lle\machines` on Windows and
+`~/.config/switch-lle/machines` elsewhere (`SL_LAUNCHER_DIR` picks
+another folder); removing a machine never touches the files it points to.
+
 Run a payload the way RCM would (fusée, hekate, your own code):
 
 ```
