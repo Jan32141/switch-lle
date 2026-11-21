@@ -38,7 +38,7 @@ pub struct Config {
     pub writable_storage: bool,
     /// Write the guest's changes into the SD card image (only it).
     pub writable_sd: bool,
-    /// Generated NAND: ignore and do not write `saved_writes.bin`.
+    /// Generated NAND or raw dump: ignore and do not write the saved writes.
     pub fresh_nand: bool,
     /// Extra blobs: (path, physical address)
     pub loads: Vec<(PathBuf, u64)>,
@@ -173,12 +173,23 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
             m.bus.dev.fuse.set_device_id(id);
             crate::info!("device id {:#018x} (from PRODINFO)", id);
         }
-        // A generated NAND keeps the console's writes in <dir>/saved_writes.bin.
-        let journal = cfg
-            .nand
-            .as_ref()
+        // A generated NAND keeps the console's writes in <dir>/saved_writes.bin,
+        // a raw dump (left untouched) in <dump>.saved_writes.bin next to it
+        // (in the folder of a split dump). With --writable the guest writes
+        // to the dump itself.
+        let journal_path = match (&cfg.nand, &cfg.rawnand) {
+            (Some(dir), _) => Some(dir.join("saved_writes.bin")),
+            (None, Some(raw)) if !cfg.writable_storage => {
+                let name = raw.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "rawnand".into());
+                let name = if raw.is_dir() { "rawnand".to_string() } else { name };
+                let dir = if raw.is_dir() { raw.clone() } else { raw.parent().map(|p| p.to_path_buf()).unwrap_or_default() };
+                Some(dir.join(format!("{}.saved_writes.bin", name)))
+            }
+            _ => None,
+        };
+        let journal = journal_path
             .filter(|_| !cfg.fresh_nand)
-            .map(|dir| crate::soc::sdmmc::Journal::open(dir.join("saved_writes.bin"), &mut user));
+            .map(|path| crate::soc::sdmmc::Journal::open(path, &mut user));
         // An SDEV development unit has a PCIe host bridge (an FPGA) to the
         // developer's PC; its tma waits for it. SL_HOSTBRIDGE=0/1 overrides.
         let board = crate::nand::configuration_id(&mut user, keys.as_ref());

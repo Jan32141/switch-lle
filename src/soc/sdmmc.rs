@@ -279,7 +279,14 @@ impl Storage {
                 keys.sort();
                 keys.into_iter().fold(*len, |h, k| words(mix(h, *k), &chunks[k][..]))
             }
-            Storage::File { len, .. } => *len,
+            // A dump file: its size and first MiB (the GPT with the disk's
+            // GUID), not the whole (up to 64 GiB) image.
+            Storage::File { len, .. } => {
+                let len = *len;
+                let mut head = vec![0u8; (1 << 20).min(len as usize)];
+                self.read_at(0, &mut head);
+                words(len, &head)
+            }
         }
     }
 
@@ -1657,6 +1664,37 @@ mod storage_tests {
         assert!(j.sectors.is_empty());
         other.read_at(512 * 3 + 10, &mut b);
         assert_eq!(b, [0; 4]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A raw dump file (read-only, writes in memory) with a journal: the
+    /// writes come back on the next run and the dump itself is untouched.
+    #[test]
+    fn journal_over_a_read_only_dump_file() {
+        let dir = std::env::temp_dir().join(format!("sl_rawjournal_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("rawnand.bin");
+        let mut data = vec![0u8; 4 << 20];
+        data[..8].copy_from_slice(b"EFI PART");
+        std::fs::write(&img, &data).unwrap();
+        let path = dir.join("rawnand.bin.saved_writes.bin");
+        let mut card = Card::new(CardKind::Emmc, vec![Storage::open(&img, false).unwrap()]);
+        card.journal = Some(Journal::open(path.clone(), &mut card.parts[0]));
+        card.write(0, 512 * 2000, &[0xcd; 1024]);
+        card.save_journal();
+        assert_eq!(std::fs::read(&img).unwrap(), data, "the dump stays as it was");
+        let mut part = Storage::open(&img, false).unwrap();
+        let j = Journal::open(path.clone(), &mut part);
+        assert_eq!(j.sectors.len(), 2);
+        let mut b = [0u8; 4];
+        part.read_at(512 * 2001 + 100, &mut b);
+        assert_eq!(b, [0xcd; 4]);
+        // Another dump of the same size (other GPT): not applied.
+        data[100] = 1;
+        let other_img = dir.join("other.bin");
+        std::fs::write(&other_img, &data).unwrap();
+        let mut other = Storage::open(&other_img, false).unwrap();
+        assert!(Journal::open(path, &mut other).sectors.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

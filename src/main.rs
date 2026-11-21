@@ -34,8 +34,9 @@ STORAGE / CONSOLE DATA (all are your own dumps):
     --writable                     let the guest write to the images
     --sd-writable                  let the guest write to the SD card image only (the
                                    eMMC images stay untouched)
-    --fresh                        with --nand <dir>: start without the console's saved
-                                   writes (<dir>/saved_writes.bin) and do not save them
+    --fresh                        start without the console's saved writes and do not
+                                   save them (--nand <dir>: <dir>/saved_writes.bin;
+                                   --rawnand <file>: <file>.saved_writes.bin next to it)
     --fuses <file>                 fuse cache dump (0x7000F900.., 0x300 bytes)
     --dev                          a development unit (dev kit): fuses read as
                                    development, for dev keys and a dev NAND
