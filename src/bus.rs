@@ -987,7 +987,7 @@ const ADSP_LOG_RING: u32 = 0x8030_2004;
 /// The ADSP core's memory, implementing `cpu::a9::A9Mem` over the bus.
 pub struct AdspMem<'a>(pub &'a mut Bus);
 
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(target_arch = "x86_64")]
 impl crate::jit::a9::AdspSys for AdspMem<'_> {
     fn code_pages(&self) -> &crate::jit::code_pages::CodePages {
         &self.0.mem.code_pages_a9

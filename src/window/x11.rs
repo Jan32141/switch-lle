@@ -10,28 +10,7 @@
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 
-/// Input events reported by the window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Event {
-    Close,
-    /// Mouse button pressed/released at window coordinates.
-    Button {
-        x: i32,
-        y: i32,
-        button: u8,
-        pressed: bool,
-    },
-    /// Pointer moved (with any button state).
-    Motion {
-        x: i32,
-        y: i32,
-        buttons: u16,
-    },
-    Key {
-        keycode: u8,
-        pressed: bool,
-    },
-}
+use super::Event;
 
 enum Conn {
     Unix(UnixStream),

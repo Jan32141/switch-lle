@@ -64,12 +64,12 @@ pub struct Machine {
     /// Emulated time (µs) of the next display vertical blank (60 Hz).
     next_vblank_us: u64,
     /// BPMP block translator (None = interpreter only).
-    #[cfg(all(target_arch = "x86_64", unix))]
+    #[cfg(target_arch = "x86_64")]
     pub jit: Option<crate::jit::Jit>,
-    #[cfg(all(target_arch = "x86_64", unix))]
+    #[cfg(target_arch = "x86_64")]
     pub a64_jit: Option<crate::jit::A64Jit>,
     /// ADSP translator (SL_ADSP_JIT=1 while being verified).
-    #[cfg(all(target_arch = "x86_64", unix))]
+    #[cfg(target_arch = "x86_64")]
     pub a9_jit: Option<crate::jit::A9Jit>,
     /// The DSP's own host thread (SL_ADSP_THREAD=1), made on first use.
     adsp_worker: Option<crate::adsp_worker::AdspWorker>,
@@ -121,11 +121,11 @@ impl Machine {
             slice: 256,
             bpmp_started: false,
             next_vblank_us: VBLANK_PERIOD_US,
-            #[cfg(all(target_arch = "x86_64", unix))]
+            #[cfg(target_arch = "x86_64")]
             jit: None,
-            #[cfg(all(target_arch = "x86_64", unix))]
+            #[cfg(target_arch = "x86_64")]
             a64_jit: None,
-            #[cfg(all(target_arch = "x86_64", unix))]
+            #[cfg(target_arch = "x86_64")]
             a9_jit: None,
             adsp_worker: None,
             gpio_script: gpio_script(),
@@ -135,7 +135,7 @@ impl Machine {
 
     /// Translate BPMP code to host code instead of interpreting it.
     pub fn enable_jit(&mut self) {
-        #[cfg(all(target_arch = "x86_64", unix))]
+        #[cfg(target_arch = "x86_64")]
         {
             self.jit = crate::jit::Jit::new();
             self.a64_jit = crate::jit::A64Jit::new();
@@ -326,9 +326,9 @@ impl Machine {
             w.view.clock = self.bus.clock.clone();
             w.view.pd = self.bus.dev.mc.smmu_client_pd(crate::soc::mc::MC_SMMU_APE_ASID).map(|p| p[0]);
             w.view.gen = self.bus.dev.mc.smmu_gen;
-            #[cfg(all(target_arch = "x86_64", unix))]
+            #[cfg(target_arch = "x86_64")]
             w.start(&mut self.adsp, &mut self.a9_jit, budget, adsp_chunk());
-            #[cfg(not(all(target_arch = "x86_64", unix)))]
+            #[cfg(not(target_arch = "x86_64"))]
             w.start(&mut self.adsp, budget, adsp_chunk());
             self.adsp_left = quantum;
         }
@@ -367,12 +367,12 @@ impl Machine {
             let t_adsp = std::time::Instant::now();
             let n = {
                 self.adsp.irq_line = self.bus.dev.ape.lock().adsp_irq_line();
-                #[cfg(all(target_arch = "x86_64", unix))]
+                #[cfg(target_arch = "x86_64")]
                 let n = match &mut self.a9_jit {
                     Some(jit) => jit.run(&mut self.adsp, &mut AdspMem(&mut self.bus), self.slice),
                     None => self.adsp.run(&mut AdspMem(&mut self.bus), self.slice),
                 };
-                #[cfg(not(all(target_arch = "x86_64", unix)))]
+                #[cfg(not(target_arch = "x86_64"))]
                 let n = self.adsp.run(&mut AdspMem(&mut self.bus), self.slice);
                 n
             };
@@ -401,14 +401,14 @@ impl Machine {
     }
 
     fn run_bpmp_master(&mut self) -> u64 {
-        #[cfg(all(target_arch = "x86_64", unix))]
+        #[cfg(target_arch = "x86_64")]
         let n = match &mut self.jit {
             Some(jit) if !self.bpmp.trace && self.bpmp.breakpoints.is_empty() => {
                 jit.run(&mut self.bpmp, &mut self.bus, self.slice)
             }
             _ => self.bpmp.run_ticking(&mut self.bus, self.slice, true),
         };
-        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        #[cfg(not(target_arch = "x86_64"))]
         let n = self.bpmp.run_ticking(&mut self.bus, self.slice, true);
         if self.bus.sig.bpmp_halted || self.bus.sig.bpmp_in_reset {
             self.bpmp.halted = true;
@@ -418,12 +418,12 @@ impl Machine {
 
     /// Run core `i` for about `n` instructions (translated when possible).
     fn run_core(&mut self, i: usize, n: u64) -> u64 {
-        #[cfg(all(target_arch = "x86_64", unix))]
+        #[cfg(target_arch = "x86_64")]
         let k = match &mut self.a64_jit {
             Some(jit) => jit.run(&mut self.cores[i], &mut self.bus, n),
             None => self.cores[i].run(&mut self.bus, n),
         };
-        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        #[cfg(not(target_arch = "x86_64"))]
         let k = self.cores[i].run(&mut self.bus, n);
         if !self.bus.dev.gic.sgi_log.is_empty() {
             self.log_sgis();

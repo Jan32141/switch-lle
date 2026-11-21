@@ -156,7 +156,7 @@ fn htlb_tag(va: u64, el: u8) -> u64 {
 /// Slow path of a translated load/store: if the page is plain DRAM (and,
 /// for writes, holds no translated code), enter it in the host TLB. Never
 /// raises an exception; the interpreter then performs the access.
-extern "C" fn h_fill(ctx: *mut A64Ctx, va: u64, write: u32) {
+extern "sysv64" fn h_fill(ctx: *mut A64Ctx, va: u64, write: u32) {
     // SAFETY: the dispatcher passes valid, exclusively owned pointers.
     let (core, bus, t) = unsafe { (&mut *(*ctx).core, &mut *(*ctx).bus, &mut *(*ctx).htlb) };
     // Bit 1: an unprivileged access (LDTR / STTR at EL1), checked and
@@ -218,7 +218,7 @@ pub fn fill_report() -> String {
 }
 
 /// MRS CNTPCT_EL0 (`virt` = 0) / CNTVCT_EL0.
-extern "C" fn h_counter(ctx: *mut A64Ctx, virt: u32) -> u64 {
+extern "sysv64" fn h_counter(ctx: *mut A64Ctx, virt: u32) -> u64 {
     // SAFETY: the dispatcher passes valid, exclusively owned pointers.
     let (core, bus) = unsafe { (&*(*ctx).core, &*(*ctx).bus) };
     let count = bus.clock.cntpct();
@@ -226,7 +226,7 @@ extern "C" fn h_counter(ctx: *mut A64Ctx, virt: u32) -> u64 {
 }
 
 /// LDXR's reservation: core `ctx.core` now holds `granule`.
-extern "C" fn h_reserve(ctx: *mut A64Ctx, granule: u64) {
+extern "sysv64" fn h_reserve(ctx: *mut A64Ctx, granule: u64) {
     // SAFETY: the dispatcher passes valid, exclusively owned pointers.
     let (core, bus) = unsafe { (&*(*ctx).core, &mut *(*ctx).bus) };
     bus.set_exclusive(core.id, granule);
@@ -236,7 +236,7 @@ extern "C" fn h_reserve(ctx: *mut A64Ctx, granule: u64) {
 /// a store clears the other cores' reservations on the granule, as the
 /// bus does; the core's own reservation is cleared either way. Returns
 /// `stored`.
-extern "C" fn h_excl_done(ctx: *mut A64Ctx, granule: u64, stored: u32) -> u32 {
+extern "sysv64" fn h_excl_done(ctx: *mut A64Ctx, granule: u64, stored: u32) -> u32 {
     // SAFETY: as above.
     let (core, bus) = unsafe { (&*(*ctx).core, &mut *(*ctx).bus) };
     if stored != 0 {
@@ -248,10 +248,10 @@ extern "C" fn h_excl_done(ctx: *mut A64Ctx, granule: u64, stored: u32) -> u32 {
 
 /// Generated block: ctx -> guest instructions executed. The block leaves
 /// `core.pc` pointing at the next instruction to run.
-pub type A64BlockFn = unsafe extern "C" fn(*mut A64Ctx) -> u32;
+pub type A64BlockFn = unsafe extern "sysv64" fn(*mut A64Ctx) -> u32;
 
 /// Run one instruction in the interpreter; non-zero ends the block.
-extern "C" fn h_interp(ctx: *mut A64Ctx, instr: u32, pc: u64) -> u32 {
+extern "sysv64" fn h_interp(ctx: *mut A64Ctx, instr: u32, pc: u64) -> u32 {
     // SAFETY: the dispatcher passes valid, exclusively owned pointers.
     let (core, bus) = unsafe { (&mut *(*ctx).core, &mut *(*ctx).bus) };
     if hist_enabled() {
@@ -299,7 +299,7 @@ pub fn hist_report() -> String {
 
 /// SHA1/SHA256 (FP access checked by the caller): 3-register forms when
 /// `three` is non-zero.
-extern "C" fn h_sha(ctx: *mut A64Ctx, instr: u32, three: u32) {
+extern "sysv64" fn h_sha(ctx: *mut A64Ctx, instr: u32, three: u32) {
     // SAFETY: the dispatcher passes valid, exclusively owned pointers.
     let core = unsafe { &mut *(*ctx).core };
     core.jit_sha(instr, three != 0);

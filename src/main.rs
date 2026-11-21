@@ -1348,6 +1348,18 @@ fn install_sigint_handler() {
 }
 
 fn main() -> ExitCode {
+    // Windows gives the main thread 1 MiB of stack (Linux 8 MiB): run the
+    // emulator on a thread with Linux's amount everywhere.
+    std::thread::Builder::new()
+        .name("main".into())
+        .stack_size(8 << 20)
+        .spawn(real_main)
+        .expect("main thread")
+        .join()
+        .unwrap_or(ExitCode::FAILURE)
+}
+
+fn real_main() -> ExitCode {
     install_sigint_handler();
     switch_lle::hostprof::start();
     let default_hook = std::panic::take_hook();
@@ -1668,7 +1680,7 @@ fn main() -> ExitCode {
         }
     }
     eprintln!("     SE operations: {}, MMIO accesses: {}", m.bus.dev.se.ops, m.bus.mmio_accesses);
-    #[cfg(all(target_arch = "x86_64", unix))]
+    #[cfg(target_arch = "x86_64")]
     if let Some(j) = &m.a9_jit {
         eprintln!(
             "     ADSP JIT: {} blocks, {} instructions translated, {} interpreted",
@@ -1745,7 +1757,7 @@ fn main() -> ExitCode {
             None => eprintln!("     no framebuffer configured by the guest"),
         }
     }
-    #[cfg(all(target_arch = "x86_64", unix))]
+    #[cfg(target_arch = "x86_64")]
     eprint!("{}", switch_lle::jit::a64::hist_report());
     if m.adsp.hist.is_some() {
         eprint!("{}", m.adsp.hist_report());

@@ -85,10 +85,7 @@ const PA_STREAM_PLAYBACK: c_int = 1;
 const PA_SAMPLE_S16LE: c_int = 3;
 const RTLD_NOW: c_int = 2;
 
-extern "C" {
-    fn dlopen(file: *const c_char, mode: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
-}
+use crate::dl::{open as dlopen, sym as dlsym};
 
 type PaNew = unsafe extern "C" fn(
     *const c_char,

@@ -6,24 +6,24 @@
 
 pub mod code_pages;
 
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(target_arch = "x86_64")]
 pub mod a64;
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(target_arch = "x86_64")]
 pub mod a9;
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(target_arch = "x86_64")]
 pub mod arm7;
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(target_arch = "x86_64")]
 pub mod exec_mem;
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(target_arch = "x86_64")]
 pub mod x86;
 
-#[cfg(all(target_arch = "x86_64", unix, test))]
+#[cfg(all(target_arch = "x86_64", test))]
 mod tests;
 
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(target_arch = "x86_64")]
 pub use imp::{fast_miss_report, A64Jit, A9Jit, Jit};
 
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(target_arch = "x86_64")]
 mod imp {
     use super::a64::{self, A64BlockFn, A64Ctx, HEntry, HostTlb, LinkCell, LinkCells, HTLB_ENTRIES, HTLB_SETS};
     use super::arm7::{cache_index, compile, BlockFn, CacheEntry, JitCtx, CACHE_BITS, CACHE_EMPTY};

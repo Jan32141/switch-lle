@@ -179,6 +179,22 @@ qlaunch is reached after ~5.5 billion instructions (about 2–4 minutes at
 cargo build --release
 ```
 
+### Windows
+
+The emulator also builds natively on 64-bit Windows (install Rust from
+rustup.rs; the default MSVC toolchain or `x86_64-pc-windows-gnu`):
+
+```
+cargo build --profile dist
+target\dist\switch-lle.exe rcm fusee.bin --sd sd.img ... --window
+```
+
+The JITs run there too (generated code and its helpers use the System V
+calling convention on every host: `extern "sysv64"`). The window is a
+plain Win32 window (`src/window/win32.rs`) with the same keys as under X11.
+Not yet on Windows: sound (PulseAudio only), drawing on the host GPU (EGL
+only; the software renderer is used) and `SL_HOST_PROFILE`.
+
 Run a payload the way RCM would (fusée, hekate, your own code):
 
 ```
@@ -206,7 +222,7 @@ Useful debugging options: `--log debug`, `--trace-bpmp`, `--trace-a64`,
 ### Speed
 
 BPMP code is translated to x86-64 by a block JIT (`src/jit/`) on x86-64
-Linux/Unix hosts, at roughly 100 million guest instructions per second.
+hosts (Linux, other Unix, Windows), at roughly 100 million guest instructions per second.
 Translated code produces exactly the same state and device timing as the
 interpreter (`--jit-verify` runs both side by side and stops at the first
 difference). `--no-jit` uses the interpreter only. Each BPMP register access

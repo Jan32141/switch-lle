@@ -8,10 +8,7 @@
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 
-extern "C" {
-    fn dlopen(file: *const c_char, mode: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
-}
+use crate::dl::{open as dlopen, sym as dlsym};
 const RTLD_NOW: c_int = 2;
 
 type EglDisplay = *mut c_void;

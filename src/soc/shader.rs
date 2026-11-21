@@ -280,11 +280,11 @@ pub struct Program {
     guards: Vec<u8>,
     tex_handles: std::sync::OnceLock<Vec<u32>>,
     /// Native code for it, compiled on first use (None: not compilable).
-    #[cfg(all(target_arch = "x86_64", unix))]
+    #[cfg(target_arch = "x86_64")]
     jit: std::sync::OnceLock<Option<jit::Code>>,
 }
 
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(target_arch = "x86_64")]
 mod jit;
 pub mod glsl;
 
@@ -310,7 +310,7 @@ pub fn hist_report() -> Vec<(&'static str, u64)> {
 
 /// Run `prog` as native code where possible, else interpret it.
 pub fn run_fast<I: Io>(t: &mut Thread, prog: &Program, io: &mut I) -> bool {
-    #[cfg(all(target_arch = "x86_64", unix))]
+    #[cfg(target_arch = "x86_64")]
     if !t.trace {
         if let Some(r) = jit::run(t, prog, io) {
             return r;
@@ -341,7 +341,7 @@ impl Program {
             kinds,
             guards,
             tex_handles: std::sync::OnceLock::new(),
-            #[cfg(all(target_arch = "x86_64", unix))]
+            #[cfg(target_arch = "x86_64")]
             jit: std::sync::OnceLock::new(),
         }
     }
@@ -1363,7 +1363,7 @@ mod tests {
                 assert_eq!(a.r[1], x, "the program ran");
                 assert_ne!(a.r[5], 0, "LDC loaded");
                 assert_eq!(a.r[..8], b.r[..8], "x {:#x} k {}", x, k);
-                #[cfg(all(target_arch = "x86_64", unix))]
+                #[cfg(target_arch = "x86_64")]
                 assert!(prog.jit.get().is_some_and(|c| c.is_some()), "compiled");
             }
         }

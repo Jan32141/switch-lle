@@ -37,9 +37,9 @@ pub struct A9Ctx {
     pub wcache: *const [usize; 2],
     /// `AdspSys::exclusive_free`.
     pub excl_free: *const bool,
-    interp: unsafe extern "C" fn(*mut A9Ctx, u32, u32, u32) -> u32,
-    load: unsafe extern "C" fn(*mut A9Ctx, u32, u32, u32) -> u64,
-    store: unsafe extern "C" fn(*mut A9Ctx, u32, u32, u32, u32) -> u32,
+    interp: unsafe extern "sysv64" fn(*mut A9Ctx, u32, u32, u32) -> u32,
+    load: unsafe extern "sysv64" fn(*mut A9Ctx, u32, u32, u32) -> u64,
+    store: unsafe extern "sysv64" fn(*mut A9Ctx, u32, u32, u32, u32) -> u32,
 }
 
 impl A9Ctx {
@@ -62,17 +62,17 @@ impl A9Ctx {
 
 /// Generated block: ctx -> guest instructions executed. The block leaves
 /// `r[15]` at the next instruction to run.
-pub type A9BlockFn = unsafe extern "C" fn(*mut A9Ctx) -> u32;
+pub type A9BlockFn = unsafe extern "sysv64" fn(*mut A9Ctx) -> u32;
 
 /// Run one instruction in the interpreter; non-zero ends the block.
-unsafe extern "C" fn h_interp<M: AdspSys>(ctx: *mut A9Ctx, op: u32, pc: u32, kind: u32) -> u32 {
+unsafe extern "sysv64" fn h_interp<M: AdspSys>(ctx: *mut A9Ctx, op: u32, pc: u32, kind: u32) -> u32 {
     // SAFETY: the dispatcher passes valid, exclusively owned pointers.
     let (cpu, mem) = unsafe { (&mut *(*ctx).cpu, &mut *((*ctx).mem as *mut M)) };
     cpu.jit_exec(mem, op, pc, kind) as u32
 }
 
 /// Load slow path: value, or bit 32 set if the access aborted.
-unsafe extern "C" fn h_load<M: AdspSys>(ctx: *mut A9Ctx, addr: u32, kind: u32, pc: u32) -> u64 {
+unsafe extern "sysv64" fn h_load<M: AdspSys>(ctx: *mut A9Ctx, addr: u32, kind: u32, pc: u32) -> u64 {
     // SAFETY: the dispatcher passes valid, exclusively owned pointers.
     let (cpu, mem) = unsafe { (&mut *(*ctx).cpu, &mut *((*ctx).mem as *mut M)) };
     match cpu.jit_load(mem, addr, kind & 0xff, kind & 0x100 != 0, pc, 2) {
@@ -83,7 +83,7 @@ unsafe extern "C" fn h_load<M: AdspSys>(ctx: *mut A9Ctx, addr: u32, kind: u32, p
 
 /// Store: 0 = done, non-zero = leave the block (aborted, or code was
 /// written).
-unsafe extern "C" fn h_store<M: AdspSys>(ctx: *mut A9Ctx, addr: u32, size: u32, val: u32, pc: u32) -> u32 {
+unsafe extern "sysv64" fn h_store<M: AdspSys>(ctx: *mut A9Ctx, addr: u32, size: u32, val: u32, pc: u32) -> u32 {
     // SAFETY: the dispatcher passes valid, exclusively owned pointers.
     let (cpu, mem) = unsafe { (&mut *(*ctx).cpu, &mut *((*ctx).mem as *mut M)) };
     let ok = cpu.jit_store(mem, addr, size, val, pc, 2);

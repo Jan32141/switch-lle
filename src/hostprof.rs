@@ -10,6 +10,7 @@ const MAX_SAMPLES: usize = 1 << 20;
 static SAMPLES: [AtomicUsize; MAX_SAMPLES] = [const { AtomicUsize::new(0) }; MAX_SAMPLES];
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(unix)]
 #[repr(C)]
 struct SigAction {
     handler: usize,
@@ -18,25 +19,33 @@ struct SigAction {
     restorer: usize,
 }
 
+#[cfg(unix)]
 #[repr(C)]
 struct ItimerVal {
     interval: [i64; 2],
     value: [i64; 2],
 }
 
+#[cfg(unix)]
 extern "C" {
     fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
     fn setitimer(which: i32, new: *const ItimerVal, old: *mut ItimerVal) -> i32;
 }
 
+#[cfg(unix)]
 const SIGPROF: i32 = 27;
+#[cfg(unix)]
 const ITIMER_PROF: i32 = 2;
+#[cfg(unix)]
 const SA_SIGINFO: i32 = 4;
+#[cfg(unix)]
 const SA_RESTART: i32 = 0x1000_0000;
+#[cfg(unix)]
 /// Offset of the saved RIP in ucontext_t (x86-64 Linux): after uc_flags,
 /// uc_link and uc_stack (40 bytes), gregs[REG_RIP = 16].
 const UC_RIP: usize = 40 + 16 * 8;
 
+#[cfg(unix)]
 extern "C" fn on_sample(_sig: i32, _info: *mut u8, ctx: *mut u8) {
     // SAFETY: the kernel passes a valid ucontext_t.
     let rip = unsafe { *(ctx.add(UC_RIP) as *const usize) };
@@ -81,6 +90,9 @@ pub fn start() {
     if !cfg!(all(target_arch = "x86_64", target_os = "linux")) || std::env::var("SL_HOST_PROFILE").map_or(true, |v| v != "1") {
         return;
     }
+    // (Only on Linux: CPU-time signals.)
+    #[cfg(unix)]
+    {
     let act = SigAction { handler: on_sample as *const () as usize, mask: [0; 16], flags: SA_SIGINFO | SA_RESTART, restorer: 0 };
     let t = ItimerVal { interval: [0, 1000], value: [0, 1000] };
     // SAFETY: valid structures; the handler only touches atomics.
@@ -90,6 +102,7 @@ pub fn start() {
     }
     ON.store(true, Ordering::Relaxed);
     crate::info!("host profile: sampling (written to hostprof.txt at exit)");
+    }
 }
 
 /// Stop sampling and write hostprof.txt: "<offset in executable> <count>"
@@ -99,9 +112,12 @@ pub fn finish() {
     if n == 0 {
         return;
     }
-    let off = ItimerVal { interval: [0, 0], value: [0, 0] };
-    // SAFETY: disarms the timer.
-    unsafe { setitimer(ITIMER_PROF, &off, std::ptr::null_mut()) };
+    #[cfg(unix)]
+    {
+        let off = ItimerVal { interval: [0, 0], value: [0, 0] };
+        // SAFETY: disarms the timer.
+        unsafe { setitimer(ITIMER_PROF, &off, std::ptr::null_mut()) };
+    }
     // The executable's mappings: (start, end, file offset).
     let exe = std::fs::read_link("/proc/self/exe").ok();
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();

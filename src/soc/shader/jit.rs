@@ -20,9 +20,9 @@ const BUDGET: u32 = 100_000;
 struct Ctx {
     io: *mut c_void,
     prog: *const Program,
-    exec: unsafe extern "C" fn(*mut Thread, *mut Ctx, u32),
-    ipa: unsafe extern "C" fn(*mut Ctx, u32) -> f32,
-    cbuf: unsafe extern "C" fn(*mut Ctx, u32, u32) -> u32,
+    exec: unsafe extern "sysv64" fn(*mut Thread, *mut Ctx, u32),
+    ipa: unsafe extern "sysv64" fn(*mut Ctx, u32) -> f32,
+    cbuf: unsafe extern "sysv64" fn(*mut Ctx, u32, u32) -> u32,
     /// SSY targets in 0..16, PBK targets in 16..32.
     stack: [u32; 32],
     ssy_n: u32,
@@ -30,7 +30,7 @@ struct Ctx {
     budget: u32,
 }
 
-unsafe extern "C" fn exec_helper<I: Io>(t: *mut Thread, c: *mut Ctx, here: u32) {
+unsafe extern "sysv64" fn exec_helper<I: Io>(t: *mut Thread, c: *mut Ctx, here: u32) {
     // SAFETY: `run` set these from live references for this call.
     let (t, c) = unsafe { (&mut *t, &mut *c) };
     let prog = unsafe { &*c.prog };
@@ -42,21 +42,21 @@ unsafe extern "C" fn exec_helper<I: Io>(t: *mut Thread, c: *mut Ctx, here: u32) 
     super::exec(t, prog, io, here, prog.code[here], prog.kinds[here]);
 }
 
-unsafe extern "C" fn ipa_helper<I: Io>(c: *mut Ctx, attr: u32) -> f32 {
+unsafe extern "sysv64" fn ipa_helper<I: Io>(c: *mut Ctx, attr: u32) -> f32 {
     // SAFETY: as in `exec_helper`.
     unsafe { (*((*c).io as *mut I)).ipa(attr) }
 }
 
-unsafe extern "C" fn cbuf_helper<I: Io>(c: *mut Ctx, slot: u32, offset: u32) -> u32 {
+unsafe extern "sysv64" fn cbuf_helper<I: Io>(c: *mut Ctx, slot: u32, offset: u32) -> u32 {
     // SAFETY: as in `exec_helper`.
     unsafe { (*((*c).io as *mut I)).cbuf(slot, offset) }
 }
 
-extern "C" fn fma_helper(a: f32, b: f32, c: f32) -> f32 {
+extern "sysv64" fn fma_helper(a: f32, b: f32, c: f32) -> f32 {
     a.mul_add(b, c)
 }
 
-extern "C" fn mufu_helper(func: u32, a: f32) -> f32 {
+extern "sysv64" fn mufu_helper(func: u32, a: f32) -> f32 {
     match func {
         0 => a.cos(),
         1 => a.sin(),
@@ -79,24 +79,24 @@ fn setp(t: &mut Thread, r: bool, packed: u32) {
     t.set_pred(packed as u64 >> 13 & 7, bop(op, !r, p));
 }
 
-unsafe extern "C" fn fsetp_helper(t: *mut Thread, packed: u32, a: f32, b: f32) {
+unsafe extern "sysv64" fn fsetp_helper(t: *mut Thread, packed: u32, a: f32, b: f32) {
     // SAFETY: the thread generated code runs on.
     setp(unsafe { &mut *t }, fcmp(packed as u64 & 15, a, b), packed);
 }
 
-unsafe extern "C" fn isetp_helper(t: *mut Thread, a: u32, b: u32, packed: u32) {
+unsafe extern "sysv64" fn isetp_helper(t: *mut Thread, a: u32, b: u32, packed: u32) {
     // SAFETY: as above.
     setp(unsafe { &mut *t }, icmp(packed as u64 & 7, a, b, packed >> 16 & 1 != 0), packed);
 }
 
-extern "C" fn minmax_helper(a: f32, b: f32, min: u32) -> f32 {
+extern "sysv64" fn minmax_helper(a: f32, b: f32, min: u32) -> f32 {
     if min != 0 { a.min(b) } else { a.max(b) }
 }
 
 /// A compiled program: its own executable mapping and entry point.
 pub struct Code {
     _mem: ExecMem,
-    entry: unsafe extern "C" fn(*mut Thread, *mut Ctx) -> u32,
+    entry: unsafe extern "sysv64" fn(*mut Thread, *mut Ctx) -> u32,
 }
 
 // SAFETY: the mapping is written once before `entry` is published and only
@@ -383,7 +383,7 @@ pub fn compile(prog: &Program) -> Option<Code> {
     let mut mem = ExecMem::named(a.e.code.len().next_multiple_of(4096), "shader JIT")?;
     let ptr = mem.push(&a.e.code)?;
     // SAFETY: freshly generated code with this signature.
-    let entry = unsafe { std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut Thread, *mut Ctx) -> u32>(ptr) };
+    let entry = unsafe { std::mem::transmute::<*const u8, unsafe extern "sysv64" fn(*mut Thread, *mut Ctx) -> u32>(ptr) };
     Some(Code { _mem: mem, entry })
 }
 

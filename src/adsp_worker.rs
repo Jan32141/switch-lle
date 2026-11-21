@@ -110,7 +110,7 @@ impl WorkerMem {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(target_arch = "x86_64")]
 impl crate::jit::a9::AdspSys for WorkerMem {
     fn code_pages(&self) -> &crate::jit::code_pages::CodePages {
         &self.mem().code_pages_a9
@@ -228,7 +228,7 @@ impl A9Mem for WorkerMem {
 
 struct Job {
     cpu: *mut A9,
-    #[cfg(all(target_arch = "x86_64", unix))]
+    #[cfg(target_arch = "x86_64")]
     jit: *mut Option<crate::jit::A9Jit>,
     view: *mut WorkerMem,
     slice: u64,
@@ -282,12 +282,12 @@ fn worker(h: Arc<Handoff>) {
                 let mut n = 0;
                 while n < job.slice && !h.stop.load(Ordering::Relaxed) {
                     let chunk = job.chunk.min(job.slice - n);
-                    #[cfg(all(target_arch = "x86_64", unix))]
+                    #[cfg(target_arch = "x86_64")]
                     let k = match unsafe { &mut *job.jit } {
                         Some(jit) => jit.run(cpu, view, chunk),
                         None => cpu.run(view, chunk),
                     };
-                    #[cfg(not(all(target_arch = "x86_64", unix)))]
+                    #[cfg(not(target_arch = "x86_64"))]
                     let k = cpu.run(view, chunk);
                     n += k;
                     if k == 0 || cpu.halted || (cpu.waiting && !cpu.irq_line) {
@@ -354,11 +354,11 @@ impl AdspWorker {
 
     /// Start the DSP on `slice` ticks. The caller must not touch `cpu` or
     /// `jit` until `join`.
-    pub fn start(&mut self, cpu: &mut A9, #[cfg(all(target_arch = "x86_64", unix))] jit: &mut Option<crate::jit::A9Jit>, slice: u64, chunk: u64) {
+    pub fn start(&mut self, cpu: &mut A9, #[cfg(target_arch = "x86_64")] jit: &mut Option<crate::jit::A9Jit>, slice: u64, chunk: u64) {
         debug_assert!(!self.pending);
         let job = Job {
             cpu,
-            #[cfg(all(target_arch = "x86_64", unix))]
+            #[cfg(target_arch = "x86_64")]
             jit,
             view: &mut *self.view,
             slice,

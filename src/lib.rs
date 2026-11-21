@@ -6,6 +6,7 @@
 //! package1/Exosphère/Horizon.
 
 #[macro_use]
+pub mod dl;
 pub mod log;
 pub mod adsp_worker;
 pub mod audio_out;

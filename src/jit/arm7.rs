@@ -33,7 +33,7 @@ pub struct JitCtx {
 }
 
 /// Generated block: (ctx, instruction budget) -> instructions executed.
-pub type BlockFn = unsafe extern "C" fn(*mut JitCtx, u32) -> u32;
+pub type BlockFn = unsafe extern "sysv64" fn(*mut JitCtx, u32) -> u32;
 
 // --- runtime helpers (called from generated code) -------------------------
 
@@ -57,7 +57,7 @@ pub const ST_WORD: u32 = 0;
 pub const ST_BYTE: u32 = 1;
 pub const ST_HALF: u32 = 2;
 
-extern "C" fn h_load(ctx: *mut JitCtx, addr: u32, kind: u32) -> u32 {
+extern "sysv64" fn h_load(ctx: *mut JitCtx, addr: u32, kind: u32) -> u32 {
     // SAFETY: the dispatcher passes valid, exclusively owned pointers.
     let bus = unsafe { &mut *(*ctx).bus };
     match kind {
@@ -82,7 +82,7 @@ extern "C" fn h_load(ctx: *mut JitCtx, addr: u32, kind: u32) -> u32 {
     }
 }
 
-extern "C" fn h_store(ctx: *mut JitCtx, addr: u32, val: u32, kind: u32) -> u32 {
+extern "sysv64" fn h_store(ctx: *mut JitCtx, addr: u32, val: u32, kind: u32) -> u32 {
     // SAFETY: see h_load.
     let (cpu, bus) = unsafe { (&*(*ctx).cpu, &mut *(*ctx).bus) };
     match kind {
@@ -94,7 +94,7 @@ extern "C" fn h_store(ctx: *mut JitCtx, addr: u32, val: u32, kind: u32) -> u32 {
 }
 
 /// Run one instruction in the interpreter. `pc` has bit 0 set for Thumb.
-extern "C" fn h_interp(ctx: *mut JitCtx, op: u32, pc: u32) -> u32 {
+extern "sysv64" fn h_interp(ctx: *mut JitCtx, op: u32, pc: u32) -> u32 {
     // SAFETY: see h_load.
     let (cpu, bus) = unsafe { (&mut *(*ctx).cpu, &mut *(*ctx).bus) };
     let thumb = pc & 1 != 0;
