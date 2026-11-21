@@ -22,14 +22,29 @@ pub fn err_watch() -> bool {
 }
 
 /// A request on `handle` from the thread whose TLS is at `tls_addr`.
-pub fn err_watch_request(asid: u64, tls_addr: u64, handle: u32, tls: &[u8]) {
+/// Returns the first in buffer of a file system request (its path, to
+/// read and pass to `err_watch_annotate`).
+pub fn err_watch_request(asid: u64, tls_addr: u64, handle: u32, tls: &[u8]) -> Option<(u64, u64)> {
     let w = words(tls);
     let session = name_of(asid, handle).unwrap_or_else(|| format!("handle {:x}", handle));
+    let fs = session.starts_with("fsp-");
     let label = match cmif_command(&w) {
         Some(c) => format!("{}#{}", session, c),
         None => session,
     };
     ERR_WATCH.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert((asid, tls_addr), label);
+    if !fs {
+        return None;
+    }
+    buffers(&w).0.into_iter().find(|b| b.1 != 0)
+}
+
+/// Add `note` (e.g. the path a file system request names) to the request
+/// pending on the thread at `tls_addr`.
+pub fn err_watch_annotate(asid: u64, tls_addr: u64, note: &str) {
+    if let Some(l) = ERR_WATCH.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.get_mut(&(asid, tls_addr))) {
+        l.push_str(&format!(" \"{}\"", note));
+    }
 }
 
 /// Whether the thread at `tls_addr` awaits a watched reply.

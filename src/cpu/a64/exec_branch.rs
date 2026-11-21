@@ -193,7 +193,16 @@ impl Core {
                 }
                 if imm == 0x21 && self.el == 0 && super::ipcnames::err_watch() {
                     let full = self.read_el0_bytes(bus, self.tpidrro_el0, 0x80);
-                    super::ipcnames::err_watch_request(self.ttbr0[1] >> 48, self.tpidrro_el0, self.x[0] as u32, &full);
+                    let asid = self.ttbr0[1] >> 48;
+                    if let Some((a, n)) = super::ipcnames::err_watch_request(asid, self.tpidrro_el0, self.x[0] as u32, &full) {
+                        // A file system request's path, when its first in
+                        // buffer holds text.
+                        let b = self.read_el0_bytes(bus, a, n.min(0x301) as usize);
+                        let text: Vec<u8> = b.iter().take_while(|&&c| c != 0).copied().collect();
+                        if !text.is_empty() && text.iter().all(|&c| (0x20..0x7f).contains(&c)) {
+                            super::ipcnames::err_watch_annotate(asid, self.tpidrro_el0, &String::from_utf8_lossy(&text));
+                        }
+                    }
                 }
                 // SL_TRACE_SVC=<process name or asid>:<svc>[:<count>[:calls]]: from
                 // that call on, trace this core's next instructions (the
