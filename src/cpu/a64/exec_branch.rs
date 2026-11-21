@@ -205,7 +205,15 @@ impl Core {
                             && (who == super::svcstate::name_of(asid) || u64::from_str_radix(who.trim_start_matches("0x"), 16).is_ok_and(|a| a == asid));
                         static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                         if hit && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                            crate::info!("core{}: SL_TRACE_SVC: asid {:#x} svc {:#x} at {:#x}: tracing {} instructions", self.id, asid, imm, self.cur_pc, count);
+                            crate::info!(
+                                "core{}: SL_TRACE_SVC: asid {:#x} svc {:#x} at {:#x} at {} ms: tracing {} instructions",
+                                self.id,
+                                asid,
+                                imm,
+                                self.cur_pc,
+                                bus.clock.us() / 1000,
+                                count
+                            );
                             self.trace = true;
                             self.trace_left = count;
                             self.trace_calls = calls;

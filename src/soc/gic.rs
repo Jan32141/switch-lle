@@ -47,6 +47,9 @@ pub struct Gic {
     active_stack: [Vec<(u32, u8)>; NUM_CPUS],
     /// Whether each CPU's current accesses are non-secure.
     pub ns: [bool; NUM_CPUS],
+    /// SL_SGI_LOG=1: SGIs sent since the machine last looked, as (sending
+    /// cpu, SGI number, target cpus mask).
+    pub sgi_log: Vec<(usize, u32, u32)>,
     /// Cached `highest_pending` per CPU (None = recompute); every state
     /// change clears it.
     hp_cache: [std::cell::Cell<Option<Option<(u32, u8, bool)>>>; NUM_CPUS],
@@ -73,6 +76,7 @@ impl Gic {
             bpr: [0; NUM_CPUS],
             active_stack: Default::default(),
             ns: [false; NUM_CPUS],
+            sgi_log: Vec::new(),
             hp_cache: Default::default(),
             changes: Default::default(),
         }
@@ -235,6 +239,17 @@ impl Gic {
         let group1 = self.ns[src] || val & (1 << 15) != 0;
         let filter = (val >> 24) & 3;
         let list = (val >> 16) & 0xff;
+        if sgi_log_enabled() {
+            let mask = match filter {
+                0 => list,
+                1 => 0xf & !(1 << src),
+                2 => 1 << src,
+                _ => 0,
+            };
+            if self.sgi_log.len() < 64 {
+                self.sgi_log.push((src, id as u32, mask));
+            }
+        }
         for cpu in 0..NUM_CPUS {
             let hit = match filter {
                 0 => list & (1 << cpu) != 0,
@@ -496,4 +511,10 @@ mod tests {
         g.dist_write_sized(0, 0x085, 1, 0x00); // group of ids 40..47 only
         assert_eq!(g.dist_read(0, 0x084), 0xffff_00ff);
     }
+}
+
+/// SL_SGI_LOG=1: log inter-processor interrupts with who sent them.
+pub fn sgi_log_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::log::flag("SL_SGI_LOG", false))
 }

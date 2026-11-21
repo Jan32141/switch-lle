@@ -419,10 +419,45 @@ impl Machine {
     /// Run core `i` for about `n` instructions (translated when possible).
     fn run_core(&mut self, i: usize, n: u64) -> u64 {
         #[cfg(all(target_arch = "x86_64", unix))]
-        if let Some(jit) = &mut self.a64_jit {
-            return jit.run(&mut self.cores[i], &mut self.bus, n);
+        let k = match &mut self.a64_jit {
+            Some(jit) => jit.run(&mut self.cores[i], &mut self.bus, n),
+            None => self.cores[i].run(&mut self.bus, n),
+        };
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        let k = self.cores[i].run(&mut self.bus, n);
+        if !self.bus.dev.gic.sgi_log.is_empty() {
+            self.log_sgis();
         }
-        self.cores[i].run(&mut self.bus, n)
+        k
+    }
+
+    /// SL_SGI_LOG: the SGIs a core sent, with what it was doing (its last
+    /// exception: for a system call, ESR_EL1 holds the SVC number).
+    fn log_sgis(&mut self) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        for (src, id, mask) in std::mem::take(&mut self.bus.dev.gic.sgi_log) {
+            // Only those to the cores applications run on (0-2).
+            if mask & 7 == 0 || N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 20000 {
+                continue;
+            }
+            let c = &self.cores[src];
+            let asid = c.ttbr0[1] >> 48;
+            let esr = c.esr[1];
+            let what = if esr >> 26 == 0x15 { format!("svc {:#x}", esr & 0xffff) } else { format!("esr {:#x}", esr) };
+            crate::info!(
+                "SGI {} core{} -> {:#06b} at {} ms: from {} (asid {:#x}) {}, elr {:#x}, pc {:#x} EL{}",
+                id,
+                src,
+                mask,
+                self.bus.clock.us() / 1000,
+                crate::cpu::a64::svcstate::name_of(asid),
+                asid,
+                what,
+                c.elr[1],
+                c.pc,
+                c.el
+            );
+        }
     }
 
     /// Run the master core for a slice, in chunks of SL_CHUNK instructions
