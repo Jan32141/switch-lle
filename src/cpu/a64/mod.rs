@@ -631,11 +631,12 @@ impl Core {
         }
         if new_el == 0 && ipcnames::err_watch() && ipcnames::err_watch_pending(self.ttbr0[1] >> 48, self.tpidrro_el0) {
             let asid = self.ttbr0[1] >> 48;
-            let mut b = self.read_el0_bytes(bus, self.tpidrro_el0, 0x40);
+            let msg = ipcnames::err_watch_message(asid, self.tpidrro_el0);
+            let mut b = self.read_el0_bytes(bus, msg, 0x40);
             if let Some(v) = ipcnames::quest_override() {
                 let quest = ipcnames::pending_label(asid, self.tpidrro_el0).is_some_and(|l| l.starts_with("set:sys") && l.ends_with("#47"));
                 if let (true, 0, Some(o)) = (quest, self.x[0], ipcnames::reply_data_offset(&b)) {
-                    if let Ok(pa) = self.translate_raw(bus, self.tpidrro_el0 + o as u64, mmu::Access::Write, 0) {
+                    if let Ok(pa) = self.translate_raw(bus, msg + o as u64, mmu::Access::Write, 0) {
                         bus.mem.write_bytes(pa, &[v as u8]);
                         b[o] = v as u8;
                         crate::info!("SL_QUEST_FLAG: {}'s GetQuestFlag answered {}", svcstate::name_of(asid).trim(), v);

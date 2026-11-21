@@ -70,6 +70,19 @@ pub fn err_watch_request(asid: u64, tls_addr: u64, handle: u32, tls: &[u8]) -> O
     buffers(&w).0.into_iter().find(|b| b.1 != 0)
 }
 
+/// (address space, thread TLS) -> where the pending request's message is
+/// (TLS, or the user buffer of SendSyncRequestWithUserBuffer).
+static MSG_AT: Mutex<Option<HashMap<(u64, u64), u64>>> = Mutex::new(None);
+
+pub fn err_watch_message_at(asid: u64, tls_addr: u64, msg: u64) {
+    MSG_AT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert((asid, tls_addr), msg);
+}
+
+/// Where the reply to the thread's pending request will be.
+pub fn err_watch_message(asid: u64, tls_addr: u64) -> u64 {
+    MSG_AT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&(asid, tls_addr)).copied()).unwrap_or(tls_addr)
+}
+
 /// Add `note` (e.g. the path a file system request names) to the request
 /// pending on the thread at `tls_addr`.
 pub fn err_watch_annotate(asid: u64, tls_addr: u64, note: &str) {

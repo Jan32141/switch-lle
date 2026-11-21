@@ -191,10 +191,14 @@ impl Core {
                         crate::warn!("  its last debug output: {}", m);
                     }
                 }
-                if imm == 0x21 && self.el == 0 && super::ipcnames::err_watch() {
-                    let full = self.read_el0_bytes(bus, self.tpidrro_el0, 0x80);
+                // SendSyncRequest (message in TLS) and
+                // SendSyncRequestWithUserBuffer (message in x0, handle x2).
+                if (imm == 0x21 || imm == 0x22) && self.el == 0 && super::ipcnames::err_watch() {
+                    let (msg, handle) = if imm == 0x22 { (self.x[0], self.x[2]) } else { (self.tpidrro_el0, self.x[0]) };
+                    let full = self.read_el0_bytes(bus, msg, 0x80);
                     let asid = self.ttbr0[1] >> 48;
-                    if let Some((a, n)) = super::ipcnames::err_watch_request(asid, self.tpidrro_el0, self.x[0] as u32, &full) {
+                    super::ipcnames::err_watch_message_at(asid, self.tpidrro_el0, msg);
+                    if let Some((a, n)) = super::ipcnames::err_watch_request(asid, self.tpidrro_el0, handle as u32, &full) {
                         // A file system request's path, when its first in
                         // buffer holds text.
                         let b = self.read_el0_bytes(bus, a, n.min(0x301) as usize);
