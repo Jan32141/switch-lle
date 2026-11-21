@@ -128,7 +128,11 @@ fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> 
         0x5700_0000..=0x58ff_ffff => at!(&mut dev.gpu, gpu::Gpu::BASE),
         0x5430_0000..=0x5433_ffff => at!(&mut dev.dsi[0], 0x5430_0000),
         0x5440_0000..=0x5443_ffff => at!(&mut dev.dsi[1], 0x5440_0000),
-        0x5000_0000..=0x5003_ffff => at!(&mut dev.host1x, host1x::Host1x::BASE),
+        0x5000_0000..=0x5003_ffff => {
+            // The engines host1x feeds reach memory through their own SMMU clients.
+            dev.host1x.nvenc_pd = dev.mc.smmu_client_pd(mc::MC_SMMU_NVENC_ASID);
+            at!(&mut dev.host1x, host1x::Host1x::BASE)
+        }
         0x5420_0000..=0x5423_ffff => at!(&mut dev.display[0], DISPLAY_A_BASE),
         0x5424_0000..=0x5427_ffff => at!(&mut dev.display[1], DISPLAY_B_BASE),
         0x6000_4000..=0x6000_4fff => at!(&mut dev.ictlr, ICTLR_BASE),

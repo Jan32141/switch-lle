@@ -52,7 +52,19 @@ const DMACTRL_GETRST: u32 = 2;
 struct Channel {
     get: u32,
     class: u32,
+    /// Falcon engines' method interface: the method address (in words)
+    /// set by method 0x10, its data written through method 0x11.
+    falcon_addr: u32,
 }
+
+/// NVENC (class 0x21) falcon methods, in words (byte offset / 4): those of
+/// NVIDIA's published NVENC classes (SET_APPLICATION_ID 0x200, EXECUTE
+/// 0x300, SET_OUT_ENC_STATUS 0x718, SET_OUT_BITSTREAM 0x71c).
+const NVENC_CLASS: u32 = 0x21;
+const NVENC_EXECUTE: u32 = 0x300 / 4;
+const NVENC_OUT_ENC_STATUS: u32 = 0x718 / 4;
+/// Bytes of the encoder's status written per frame.
+const NVENC_STATUS_BYTES: usize = 0x100;
 
 pub struct Host1x {
     regs: RegFile,
@@ -64,6 +76,13 @@ pub struct Host1x {
     /// The last syncpoint read (offset, value) and how many times in a row
     /// it returned the same: a processor spinning on a syncpoint.
     poll: (u32, u32, u32),
+    /// NVENC's falcon method values (word address -> value).
+    nvenc: std::collections::HashMap<u32, u32>,
+    /// The page directories of the video encoder's DMA (its SMMU client),
+    /// kept current by the bus.
+    pub nvenc_pd: Option<[u64; 4]>,
+    /// Frames "encoded" (see `nvenc_execute`).
+    pub nvenc_frames: u64,
 }
 
 /// Same-value syncpoint reads in a row that count as a processor waiting.
@@ -93,6 +112,9 @@ impl Host1x {
             status: [0; WORDS],
             enable: [0; WORDS],
             poll: (0, 0, 0),
+            nvenc: Default::default(),
+            nvenc_pd: None,
+            nvenc_frames: 0,
         }
     }
 
@@ -182,7 +204,7 @@ impl Host1x {
                         if op & (1 << b) != 0 {
                             let v = w.get(i).copied().unwrap_or(0);
                             i += 1;
-                            self.method(ch, offset + b, v);
+                            self.method(ch, offset + b, v, ctx);
                         }
                     }
                 }
@@ -191,7 +213,7 @@ impl Host1x {
                     let n = (op & 0xffff) as usize;
                     for k in 0..n {
                         let v = w.get(i + k).copied().unwrap_or(0);
-                        self.method(ch, if op >> 28 == 1 { offset + k as u32 } else { offset }, v);
+                        self.method(ch, if op >> 28 == 1 { offset + k as u32 } else { offset }, v, ctx);
                     }
                     i += n;
                 }
@@ -201,11 +223,11 @@ impl Host1x {
                         if op & (1 << b) != 0 {
                             let v = w.get(i).copied().unwrap_or(0);
                             i += 1;
-                            self.method(ch, offset + b, v);
+                            self.method(ch, offset + b, v, ctx);
                         }
                     }
                 }
-                4 => self.method(ch, offset, op & 0xffff),
+                4 => self.method(ch, offset, op & 0xffff, ctx),
                 5 => return Some((op & 0x0fff_ffff) << 4),
                 6 => {
                     // GATHER: count [13:0] words at the next word's address;
@@ -221,7 +243,7 @@ impl Host1x {
                     let g: Vec<u32> = buf.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
                     if op & (1 << 15) != 0 {
                         for (k, &v) in g.iter().enumerate() {
-                            self.method(ch, if op & (1 << 14) != 0 { offset + k as u32 } else { offset }, v);
+                            self.method(ch, if op & (1 << 14) != 0 { offset + k as u32 } else { offset }, v, ctx);
                         }
                     } else {
                         if std::env::var_os("SL_HOST1X_LOG").is_some() {
@@ -237,7 +259,7 @@ impl Host1x {
     }
 
     /// A method written to the channel's current class.
-    fn method(&mut self, ch: usize, offset: u32, v: u32) {
+    fn method(&mut self, ch: usize, offset: u32, v: u32, ctx: &mut Ctx) {
         // SL_HOST1X_LOG: every method with its engine class (0x21 NVENC,
         // 0xf0 NVDEC, 0xc0 NVJPG, 0x5d VIC, 0xe0 TSEC, 0x01 host1x).
         if std::env::var_os("SL_HOST1X_LOG").is_some() {
@@ -246,11 +268,40 @@ impl Host1x {
                 crate::info!("host1x: channel {} class {:#x} method {:#05x} = {:#010x}", ch, self.channels[ch].class, offset, v);
             }
         }
+        // Falcon method interface of the multimedia engines.
+        match offset {
+            0x10 => self.channels[ch].falcon_addr = v,
+            0x11 if self.channels[ch].class == NVENC_CLASS => {
+                let addr = self.channels[ch].falcon_addr;
+                self.nvenc.insert(addr, v);
+                if addr == NVENC_EXECUTE {
+                    self.nvenc_execute(ctx);
+                }
+            }
+            _ => {}
+        }
         if offset == 0 {
             // INCR_SYNCPT, in every class's register space.
             self.incr_from((v & 0xff) as usize, "host1x channel");
         }
-        let _ = ch;
+    }
+
+    /// NVENC EXECUTE. The encoder itself is not emulated: it reports an
+    /// encoded frame of 0 bytes without errors (a zeroed status), so a
+    /// recorder (grc) gets a valid result instead of whatever the status
+    /// buffer held (Horizon fills fresh memory with 0x5a: a bitstream size
+    /// of hundreds of MB, and grc crashes copying it).
+    fn nvenc_execute(&mut self, ctx: &mut Ctx) {
+        let status = (self.nvenc.get(&NVENC_OUT_ENC_STATUS).copied().unwrap_or(0) as u64) << 8;
+        self.nvenc_frames += 1;
+        if self.nvenc_frames == 1 {
+            crate::info!("NVENC: frames are not encoded (status at {:#x} reports 0 bytes)", status);
+        }
+        if status == 0 {
+            return;
+        }
+        let mut e = Ctx { mem: &mut *ctx.mem, clock: ctx.clock, sig: &mut *ctx.sig, cpu: ctx.cpu, iommu: self.nvenc_pd.or(ctx.iommu) };
+        e.dma_write(status, &[0u8; NVENC_STATUS_BYTES]);
     }
 
     /// Level of the syncpoint interrupt (CPU0 = the CCPLEX).
@@ -376,6 +427,31 @@ mod tests {
         assert_eq!(h.peek(INT_STATUS), 1 << 9);
         // 0x500030a4 is how nvservices reads syncpoint 9.
         assert_eq!(SYNCPT + 9 * 4, 0x30a4);
+    }
+
+    #[test]
+    fn nvenc_execute_writes_a_clean_status() {
+        // The submission grc makes (from a log): SETCLASS 0x21, then falcon
+        // methods through 0x10 / 0x11, EXECUTE last.
+        let mut bus = crate::bus::Bus::new(false, 256 << 20);
+        let (ring, status) = (0x8100_0000u64, 0x8200_0000u64);
+        bus.mem.write_bytes(status, &[0x5a; 0x100]);
+        let mut cmds = vec![0x0000_0840u32]; // SETCLASS 0x21
+        for (m, v) in [(0x1c0, 0x1200_1103), (0x080, 1), (0x1c6, (status >> 8) as u32), (0x0c0, 0x100)] {
+            cmds.extend([0x1010_0002, m, v]); // INCR 0x10, 2 words: method, data
+        }
+        let bytes: Vec<u8> = cmds.iter().flat_map(|w| w.to_le_bytes()).collect();
+        bus.mem.write_bytes(ring, &bytes);
+        let base = Host1x::BASE;
+        bus.write(base + CH_DMACTRL as u64, 4, 1, 4); // stop
+        bus.write(base + CH_DMAPUT as u64, 4, ring, 4);
+        bus.write(base + CH_DMACTRL as u64, 4, 7, 4); // reset GET to PUT
+        bus.write(base + CH_DMACTRL as u64, 4, 0, 4);
+        bus.write(base + CH_DMAPUT as u64, 4, ring + bytes.len() as u64, 4);
+        let mut out = [0xffu8; 0x100];
+        bus.mem.read_bytes(status, &mut out);
+        assert_eq!(out, [0u8; 0x100]);
+        assert_eq!(bus.dev.host1x.nvenc_frames, 1);
     }
 
     #[test]
