@@ -68,9 +68,47 @@ fn host_ip(dst: [u8; 4]) -> Ipv4Addr {
     }
 }
 
+/// Where the connection test's name points offline (outside the console's
+/// subnet, so it goes through the gateway).
+const CONNTEST_IP: [u8; 4] = [198, 18, 0, 2];
+
+/// The connection test's host names (Horizon's nifm asks one of them).
+fn is_conntest(name: &str) -> bool {
+    let n = name.trim_end_matches('.').to_ascii_lowercase();
+    n == "ctest.cdn.nintendo.net" || n == "ctest.cdn.n.nintendoswitch.cn"
+}
+
+/// A local HTTP server answering the connection test as Nintendo's does
+/// (as 90DNS's conntest server): its address, started once.
+fn conntest_server() -> Option<SocketAddr> {
+    static ADDR: std::sync::OnceLock<Option<SocketAddr>> = std::sync::OnceLock::new();
+    *ADDR.get_or_init(|| {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+        let addr = l.local_addr().ok()?;
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nX-Organization: Nintendo\r\nConnection: close\r\n\r\nok");
+                let _ = c.shutdown(Shutdown::Both);
+            }
+        });
+        crate::info!("wifi-net: offline; the connection test is answered locally (ctest.cdn.nintendo.net)");
+        Some(addr)
+    })
+}
+
 /// SL_NO_INTERNET=1: the console gets on the network (address, gateway)
 /// but nothing beyond it: names do not resolve, connections are refused,
-/// UDP goes nowhere.
+/// UDP goes nowhere. Only the connection test passes (answered here, as
+/// 90DNS does), so the console stays connected.
 fn offline() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SL_NO_INTERNET").is_ok_and(|v| v != "0"))
@@ -353,7 +391,9 @@ impl Net {
             crate::info!("wifi-net: DNS {} (type {})", name, qtype);
         }
         std::thread::spawn(move || {
-            let addrs: Vec<[u8; 4]> = if offline() {
+            let addrs: Vec<[u8; 4]> = if offline() && qtype == 1 && is_conntest(&name) && conntest_server().is_some() {
+                vec![CONNTEST_IP]
+            } else if offline() {
                 Vec::new()
             } else if qtype == 1 && local_host() == Some(name.as_str()) {
                 vec![LOCAL_ALIAS]
@@ -447,14 +487,15 @@ impl Net {
             if log_on() {
                 crate::info!("wifi-net: TCP connect {}:{}", Ipv4Addr::from(dst), dport);
             }
-            if offline() {
+            let conntest = (offline() && dst == CONNTEST_IP).then(conntest_server).flatten();
+            if offline() && conntest.is_none() {
                 // Refused, as by a host that is not listening.
                 let f = self.tcp_frame(key, 0, seq.wrapping_add(1), TCP_RST | TCP_ACK, &[], &[]);
                 self.out.push(f);
                 return;
             }
             let (tx, rx) = channel();
-            let addr = SocketAddr::V4(SocketAddrV4::new(host_ip(dst), dport));
+            let addr = conntest.unwrap_or(SocketAddr::V4(SocketAddrV4::new(host_ip(dst), dport)));
             std::thread::spawn(move || {
                 let _ = tx.send(TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT));
             });
@@ -842,6 +883,18 @@ fn dhcp_reply(dhcp: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_connection_test_is_answered_like_nintendos() {
+        use std::io::{Read, Write};
+        assert!(super::is_conntest("CTEST.cdn.nintendo.net."));
+        let addr = super::conntest_server().unwrap();
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nHost: ctest.cdn.nintendo.net\r\n\r\n").unwrap();
+        let mut r = String::new();
+        c.read_to_string(&mut r).unwrap();
+        assert!(r.starts_with("HTTP/1.1 200 OK") && r.contains("X-Organization: Nintendo") && r.ends_with("\r\n\r\nok"));
+    }
+
     use super::*;
 
     const CLIENT_MAC: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
