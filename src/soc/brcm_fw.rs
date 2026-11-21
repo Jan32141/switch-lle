@@ -601,21 +601,32 @@ impl Firmware {
         let e = WLC_E_STATUS_SUCCESS;
         // The order the console's driver acts on (it ignored the link
         // coming up with JOIN missing or SET_SSID after ASSOC).
-        self.pending_events.push_back((WLC_E_JOIN, e, 0, Vec::new()));
-        self.pending_events.push_back((WLC_E_AUTH, e, 0, Vec::new()));
-        self.pending_events.push_back((WLC_E_SET_SSID, e, 0, FAKE_SSID.to_vec()));
-        self.pending_events.push_back((WLC_E_ASSOC, e, 0, Vec::new()));
-        if crate::log::flag("SL_WIFI_ASSOC_IES", true) {
-            // What we asked for (SSID, rates) and what the AP granted.
-            let rates: [u8; 16] = [1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24, 50, 4, 0x30, 0x48, 0x60, 0x6c];
-            let mut req = vec![0u8, FAKE_SSID.len() as u8];
-            req.extend_from_slice(FAKE_SSID);
-            req.extend_from_slice(&rates);
-            self.pending_events.push_back((WLC_E_ASSOC_REQ_IE, e, 0, req));
-            self.pending_events.push_back((WLC_E_ASSOC_RESP_IE, e, 0, rates.to_vec()));
+        // SL_WIFI_JOIN_EVENTS="1,3,0,7,87,88,16" picks another order or
+        // set (to try what a driver waits for): numbers are WLC_E_*
+        // events, 16 is sent with the link-up flag, 46 as the supplicant
+        // reporting the port keyed.
+        let default = if crate::log::flag("SL_WIFI_ASSOC_IES", true) { "1,3,0,7,87,88,16" } else { "1,3,0,7,16" };
+        let order = std::env::var("SL_WIFI_JOIN_EVENTS").unwrap_or_else(|_| default.into());
+        let rates: [u8; 16] = [1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24, 50, 4, 0x30, 0x48, 0x60, 0x6c];
+        for ev in order.split(',').filter_map(|v| v.trim().parse::<u32>().ok()) {
+            let event = match ev {
+                WLC_E_SET_SSID => (ev, e, 0, FAKE_SSID.to_vec()),
+                WLC_E_LINK => (ev, e, WLC_EVENT_MSG_LINK, Vec::new()),
+                WLC_E_ASSOC_REQ_IE => {
+                    // What we asked for (SSID, rates).
+                    let mut req = vec![0u8, FAKE_SSID.len() as u8];
+                    req.extend_from_slice(FAKE_SSID);
+                    req.extend_from_slice(&rates);
+                    (ev, e, 0, req)
+                }
+                // What the AP granted.
+                WLC_E_ASSOC_RESP_IE => (ev, e, 0, rates.to_vec()),
+                // WLC_E_PSK_SUP: supplicant state 6 (keyed), reason 0.
+                46 => (ev, 6, 0, Vec::new()),
+                _ => (ev, e, 0, Vec::new()),
+            };
+            self.pending_events.push_back(event);
         }
-        // The link-up event carries the LINK flag the driver waits for.
-        self.pending_events.push_back((WLC_E_LINK, e, WLC_EVENT_MSG_LINK, Vec::new()));
     }
 
     /// While joined: what the driver reads back about the link.
