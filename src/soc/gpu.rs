@@ -787,7 +787,16 @@ impl Worker {
                         let mut sig = super::Signals::default();
                         let mut ctx = Ctx { mem, clock: &job.clock, sig: &mut sig, cpu: super::REQ_DMA, iommu: job.iommu };
                         b.kick(job.ch, job.put, job.regs, &mut ctx);
-                        std::mem::take(&mut b.syncpt_incrs)
+                        let incrs = std::mem::take(&mut b.syncpt_incrs);
+                        // A syncpoint tells the guest the kick's drawing is
+                        // done (vi then scans the buffer out): its pixels
+                        // must be in memory first, not just on their way
+                        // back from the host GPU (else a frame shows the
+                        // buffer as it was cleared: black flicker).
+                        if !incrs.is_empty() && crate::log::flag("SL_GPU_SYNC_WB", true) {
+                            b.renderer.finish_pending_all(&mut ctx);
+                        }
+                        incrs
                     };
                     sh.incrs.lock().unwrap().extend(incrs);
                     sh.done.fetch_add(1, std::sync::atomic::Ordering::Release);
