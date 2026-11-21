@@ -666,8 +666,20 @@ impl Presenter {
                         Pic::Rgb(r) => r,
                     };
                     // No picture yet (or not landscape) leaves the screen black.
-                    if let Some((1280, 720, rgb)) = rgb {
-                        frame[1280 * menubar::HEIGHT * 3..].copy_from_slice(&rgb);
+                    match rgb {
+                        Some((1280, 720, rgb)) => frame[1280 * menubar::HEIGHT * 3..].copy_from_slice(&rgb),
+                        // Another size (landscape): scaled to the window.
+                        Some((w, h, rgb)) if w >= h && w > 0 && h > 0 => {
+                            let out = &mut frame[1280 * menubar::HEIGHT * 3..];
+                            for y in 0..720usize {
+                                let sy = y * h as usize / 720;
+                                for x in 0..1280usize {
+                                    let s = (sy * w as usize + x * w as usize / 1280) * 3;
+                                    out[(y * 1280 + x) * 3..][..3].copy_from_slice(&rgb[s..s + 3]);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                     let items: Vec<Item> = shot.items.iter().map(|&(label, switch, hint)| Item { label, switch, hint }).collect();
                     menubar::draw(&mut frame, 1280, shot.menu_open, &items, &shot.status);
