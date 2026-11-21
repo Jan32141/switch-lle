@@ -54,7 +54,14 @@ pub fn err_watch_pending(asid: u64, tls_addr: u64) -> bool {
 
 /// The reply has arrived (back in user mode): the failure line if the
 /// kernel (`svc_result`) or the CMIF result in `tls` reports an error.
-pub fn err_watch_reply(asid: u64, tls_addr: u64, svc_result: u64, tls: &[u8]) -> Option<String> {
+/// SL_IPC_ALL=<process name>: that process's successful requests are
+/// reported as well (with SL_IPC_ERR=1).
+pub fn show_all_of(process: &str) -> bool {
+    static ALL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| std::env::var("SL_IPC_ALL").ok()).as_deref().is_some_and(|p| p.eq_ignore_ascii_case(process))
+}
+
+pub fn err_watch_reply(asid: u64, tls_addr: u64, svc_result: u64, tls: &[u8], show_ok: bool) -> Option<String> {
     let label = ERR_WATCH.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&(asid, tls_addr))?;
     let code = |r: u32| format!("{:#x} = {}-{:04}", r, 2000 + (r & 0x1ff), (r >> 9) & 0x1fff);
     if svc_result != 0 {
@@ -64,7 +71,10 @@ pub fn err_watch_reply(asid: u64, tls_addr: u64, svc_result: u64, tls: &[u8]) ->
     // CMIF reply: "SFCO", version, result.
     let i = w.iter().position(|&v| v == 0x4f43_4653)?;
     let r = *w.get(i + 2)?;
-    (r != 0).then(|| format!("{} -> {}", label, code(r)))
+    if r == 0 {
+        return show_ok.then(|| format!("{} -> ok", label));
+    }
+    Some(format!("{} -> {}", label, code(r)))
 }
 
 fn words(tls: &[u8]) -> Vec<u32> {
