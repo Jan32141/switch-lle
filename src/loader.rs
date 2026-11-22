@@ -216,10 +216,19 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
                 Err(e) => crate::info!("PRODINFO: no late keys ({})", e),
             }
         }
-        let boot0 = mk(&cfg.boot0, 4 << 20)?;
-        let boot1 = mk(&cfg.boot1, 4 << 20)?;
+        let mut boot0 = mk(&cfg.boot0, 4 << 20)?;
+        let mut boot1 = mk(&cfg.boot1, 4 << 20)?;
+        // The boot partitions keep their writes (a system update's BCTs
+        // and package1) in <dump>.saved_writes.bin next to the dump too.
+        let boot_journal = |dump: &Option<std::path::PathBuf>, part: &mut crate::soc::sdmmc::Storage| {
+            let d = dump.as_ref().filter(|_| !cfg.writable_storage && !cfg.fresh_nand && cfg.nand.is_none())?;
+            let name = format!("{}.saved_writes.bin", d.file_name()?.to_string_lossy());
+            Some(crate::soc::sdmmc::Journal::open(d.with_file_name(name), part))
+        };
+        let boot_journals = [boot_journal(&cfg.boot0, &mut boot0), boot_journal(&cfg.boot1, &mut boot1)];
         let mut card = Card::new(CardKind::Emmc, vec![user, boot0, boot1]);
         card.journal = journal;
+        card.boot_journals = boot_journals;
         m.bus.dev.sdmmc[3].attach(card);
     } else {
         // A blank eMMC so drivers can still initialise the controller.

@@ -398,6 +398,9 @@ pub struct Card {
     block_count_preset: Option<u32>,
     /// Kept guest writes to the user partition (see `Journal`).
     pub journal: Option<Journal>,
+    /// Saved writes of the boot partitions (BOOT0, BOOT1): a system update
+    /// writes the BCTs and package1 there.
+    pub boot_journals: [Option<Journal>; 2],
     /// The ASIC state of a `CardKind::GcAsic` card.
     pub gc: Option<Box<super::gcasic::GcAsic>>,
 }
@@ -507,6 +510,7 @@ impl Card {
             ext_csd: [0; 512],
             block_count_preset: None,
             journal: None,
+            boot_journals: [None, None],
             gc: None,
         };
         c.init_ext_csd();
@@ -530,6 +534,7 @@ impl Card {
         }
         let mut c = Card::new(self.kind, self.parts);
         c.journal = self.journal;
+        c.boot_journals = self.boot_journals;
         c
     }
 
@@ -550,12 +555,15 @@ impl Card {
         if let Some(p) = self.parts.get_mut(part) {
             p.write_at(addr, buf);
         }
-        if part == 0 {
-            if let Some(j) = self.journal.as_mut() {
-                let (first, last) = (addr / 512, (addr + buf.len().max(1) as u64 - 1) / 512);
-                j.sectors.extend(first..=last);
-                j.dirty = true;
-            }
+        let j = match part {
+            0 => self.journal.as_mut(),
+            1 | 2 if self.kind == CardKind::Emmc => self.boot_journals[part - 1].as_mut(),
+            _ => None,
+        };
+        if let Some(j) = j {
+            let (first, last) = (addr / 512, (addr + buf.len().max(1) as u64 - 1) / 512);
+            j.sectors.extend(first..=last);
+            j.dirty = true;
         }
     }
 
@@ -563,6 +571,11 @@ impl Card {
     pub fn save_journal(&mut self) {
         if let (Some(j), Some(p)) = (self.journal.as_mut(), self.parts.get_mut(0)) {
             j.save(p);
+        }
+        for (i, j) in self.boot_journals.iter_mut().enumerate() {
+            if let (Some(j), Some(p)) = (j.as_mut(), self.parts.get_mut(i + 1)) {
+                j.save(p);
+            }
         }
     }
 
@@ -1669,6 +1682,24 @@ mod storage_tests {
 
     /// A raw dump file (read-only, writes in memory) with a journal: the
     /// writes come back on the next run and the dump itself is untouched.
+    #[test]
+    fn boot_partition_writes_are_saved_too() {
+        let dir = std::env::temp_dir().join(format!("sl_bootjournal_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("BOOT0.saved_writes.bin");
+        let mk = || Card::new(CardKind::Emmc, vec![Storage::Memory(vec![0; 1 << 20]), Storage::Memory(vec![0; 64 << 10]), Storage::Memory(vec![0; 64 << 10])]);
+        let mut card = mk();
+        card.boot_journals[0] = Some(Journal::open(path.clone(), &mut card.parts[1]));
+        card.write(1, 0x1200, &[0xab; 16]);
+        card.save_journal();
+        let mut again = mk();
+        again.boot_journals[0] = Some(Journal::open(path.clone(), &mut again.parts[1]));
+        let mut b = [0u8; 16];
+        again.parts[1].read_at(0x1200, &mut b);
+        assert_eq!(b, [0xab; 16]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn journal_over_a_read_only_dump_file() {
         let dir = std::env::temp_dir().join(format!("sl_rawjournal_{}", std::process::id()));
