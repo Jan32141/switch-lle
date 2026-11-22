@@ -46,6 +46,9 @@ pub struct Devices {
     pub hda: hda::Hda,
     pub xusb_padctl: xusb_padctl::XusbPadctl,
     pub xudc: xudc::Xudc,
+    /// The XUSB host controller, modelled with SL_USB_LAN=1 (a USB network
+    /// adapter on it); else unmodelled as before.
+    pub xhci: Option<Box<xhci::Xhci>>,
     pub cl_dvfs: cl_dvfs::ClDvfs,
     /// Catch-all for MMIO that has no model yet.
     pub unknown: stub::Stub,
@@ -100,6 +103,13 @@ impl Devices {
             hda: Default::default(),
             xusb_padctl: xusb_padctl::XusbPadctl::new(),
             xudc: xudc::Xudc::new(),
+            xhci: crate::log::flag("SL_USB_LAN", false).then(|| {
+                let mut x = Box::new(xhci::Xhci::new());
+                let port = std::env::var("SL_USB_LAN_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+                x.attach(port, Box::new(xhci::Ax88179::new()));
+                crate::info!("USB LAN: ASIX AX88179 adapter on xHCI port {} (network behind it as for Wi-Fi)", port);
+                x
+            }),
             cl_dvfs: cl_dvfs::ClDvfs::new(mariko),
             unknown: stub::Stub::new("unmodelled", 0),
         }
@@ -183,6 +193,7 @@ fn route<R>(dev: &mut Devices, addr: u64, f: impl FnOnce(&mut dyn Mmio, u32) -> 
         0x700f_0000..=0x700f_0fff => at!(&mut dev.sysctr, SYSCTR0_BASE),
         0x7009_f000..=0x7009_ffff => at!(&mut dev.xusb_padctl, XUSB_PADCTL_BASE),
         0x700d_0000..=0x700d_9fff => at!(&mut dev.xudc, xudc::XUDC_BASE),
+        xhci::XHCI_BASE..xhci::XHCI_END if dev.xhci.is_some() => at!(dev.xhci.as_deref_mut().unwrap(), xhci::XHCI_BASE),
         0x7011_0000..=0x7011_03ff => at!(&mut dev.cl_dvfs, CL_DVFS_BASE),
         _ => {}
     }
@@ -552,6 +563,15 @@ impl Bus {
     /// Let the emulated PC at the other end of a plugged-in USB cable do
     /// its part (enumeration).
     pub fn usb_poll(&mut self) {
+        if self.dev.xhci.is_some() {
+            let iommu = self.dma_page_dir(xhci::XHCI_BASE);
+            let mut ctx = Ctx { mem: &mut self.mem, clock: &self.clock, sig: &mut self.sig, cpu: 5, iommu };
+            let x = self.dev.xhci.as_mut().unwrap();
+            x.poll(&mut ctx);
+            let (l, mb) = (x.interrupt_line(), x.mbox_interrupt_line());
+            self.dev.gic.set_spi(xhci::XHCI_IRQ, l);
+            self.dev.gic.set_spi(xhci::XHCI_MBOX_IRQ, mb);
+        }
         if !self.dev.xudc.cable {
             return;
         }
@@ -575,6 +595,8 @@ impl Bus {
             self.dev.mc.smmu_client_pd(mc::MC_SMMU_APE_ASID)
         } else if (xudc::XUDC_BASE..xudc::XUDC_END).contains(&addr) {
             self.dev.mc.smmu_client_pd(xudc::MC_SMMU_XUSB_DEV_ASID)
+        } else if (xhci::XHCI_BASE..xhci::XHCI_END).contains(&addr) {
+            self.dev.mc.smmu_client_pd(xhci::MC_SMMU_XUSB_HOST_ASID)
         } else if (hda::BASE..hda::END).contains(&addr) {
             self.dev.mc.smmu_client_pd(mc::MC_SMMU_HDA_ASID)
         } else if (host1x::Host1x::BASE..host1x::Host1x::BASE + 0x4_0000).contains(&addr) {
@@ -762,6 +784,11 @@ impl Bus {
             self.dev.update_i2c_irq(addr);
             if (xudc::XUDC_BASE..xudc::XUDC_END).contains(&addr) {
                 self.dev.gic.set_spi(xudc::XUDC_IRQ, self.dev.xudc.interrupt_line());
+            }
+            if let (true, Some(x)) = ((xhci::XHCI_BASE..xhci::XHCI_END).contains(&addr), self.dev.xhci.as_ref()) {
+                let (l, mb) = (x.interrupt_line(), x.mbox_interrupt_line());
+                self.dev.gic.set_spi(xhci::XHCI_IRQ, l);
+                self.dev.gic.set_spi(xhci::XHCI_MBOX_IRQ, mb);
             }
             if (0x6000_d000..0x6000_e000).contains(&addr) {
                 self.dev.update_gpio_irqs();
