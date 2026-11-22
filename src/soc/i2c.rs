@@ -219,6 +219,10 @@ const BM92T_STATUS1: usize = 0x03;
 /// STATUS1: cable inserted, data role (bits 9:8; 1 = UFP / device).
 const STATUS1_INSERT: u16 = 1 << 7;
 const STATUS1_DR_UFP: u16 = 1 << 8;
+/// STATUS1: data role 2 = DFP (the console is the USB host), and source
+/// mode (the console powers VBUS), as with a USB-C adapter (OTG).
+const STATUS1_DR_SHIFT: u16 = 8;
+const STATUS1_SRC_MODE: u16 = 1 << 12;
 /// ALERT_STATUS: plug inserted or pulled.
 const ALERT_PLUGPULL: u16 = 1 << 3;
 /// ALERT_STATUS: a command written to COMMAND finished.
@@ -234,6 +238,14 @@ impl Bm92t {
         chip.regs[0x4b] = 0x0603;
         chip.regs[0x4d] = 0x04b5;
         chip.regs[0x4e] = 0x03b0;
+        // SL_USB_LAN=1: a USB-C adapter with the LAN chip is plugged in from
+        // the start, the console being the host (SL_USB_LAN_DR picks the
+        // data role value, 2 = DFP by default).
+        if crate::log::flag("SL_USB_LAN", false) {
+            let dr = std::env::var("SL_USB_LAN_DR").ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(2) & 3;
+            chip.regs[BM92T_STATUS1] = STATUS1_INSERT | dr << STATUS1_DR_SHIFT | STATUS1_SRC_MODE;
+            crate::info!("USB-C: a USB device (adapter) is plugged in, the console is the host (STATUS1 {:#06x})", chip.regs[BM92T_STATUS1]);
+        }
         Bm92t { chip, held: false, alert: false }
     }
 }
