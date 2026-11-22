@@ -609,6 +609,20 @@ impl DrawIo<'_, '_> {
         let block_linear = version == 3 || version == 4;
         let bh = 1 << ((w[3] >> 3) & 7);
         let pitch = (w[3] & 0xffff) << 5;
+        if format == 0 {
+            // An empty texture header: the handle names a pool entry the
+            // driver never filled. Say which (the first few times).
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                let words = self.cbuf_words(slot);
+                let (lo, hi) = ((handle_offset as usize / 4).saturating_sub(2), (handle_offset as usize / 4 + 3).min(words.len()));
+                let around: Vec<String> = (lo..hi).map(|i| format!("{:#x}", words[i])).collect();
+                crate::warn!(
+                    "GPU: empty texture header: handle {:#x} (header {}, sampler {}) from cbuf {} offset {:#x} [{}], header pool {:#x}, sampler pool {:#x}, words {:x?}",
+                    raw_handle, tic_id, tsc_id, slot, handle_offset, around.join(" "), tic_base, tsc_base, w
+                );
+            }
+        }
         let fmt = TexFormat::of(format)?;
         let (bw, bhp) = fmt.block;
         let (blocks_w, blocks_h) = (width.div_ceil(bw), height.div_ceil(bhp));
