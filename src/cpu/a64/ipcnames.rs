@@ -18,7 +18,63 @@ static ERR_WATCH: Mutex<Option<HashMap<(u64, u64), String>>> = Mutex::new(None);
 /// SL_SVC_STATE=1 for process and service names).
 pub fn err_watch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::log::flag("SL_IPC_ERR", false) || quest_override().is_some())
+    *ON.get_or_init(|| crate::log::flag("SL_IPC_ERR", false) || quest_override().is_some() || lm_log())
+}
+
+/// SL_LM_LOG=1: print what programs send to the log service (lm), as a
+/// dev kit's Target Manager would show it.
+pub fn lm_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::log::flag("SL_LM_LOG", false))
+}
+
+/// Text of log packets per (address space, thread id) until a packet
+/// with the tail flag.
+static LM_TEXT: Mutex<Option<HashMap<(u64, u64), String>>> = Mutex::new(None);
+
+/// A log packet sent to lm (ILogger::Log): its text, once complete.
+pub fn lm_packet(asid: u64, p: &[u8]) -> Option<String> {
+    if p.len() < 24 {
+        return None;
+    }
+    let tid = u64::from_le_bytes(p[8..16].try_into().unwrap());
+    let flags = p[16];
+    let size = (u32::from_le_bytes(p[20..24].try_into().unwrap()) as usize).min(p.len() - 24);
+    let mut text = String::new();
+    let mut i = 24;
+    let end = 24 + size;
+    while i < end {
+        let key = p[i];
+        i += 1;
+        let mut len = 0usize;
+        let mut shift = 0;
+        while i < end {
+            let b = p[i];
+            i += 1;
+            len |= ((b & 0x7f) as usize) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        let data = &p[i.min(end)..(i + len).min(end)];
+        // 2 = text.
+        if key == 2 {
+            text.push_str(&String::from_utf8_lossy(data));
+        }
+        i += len;
+    }
+    let mut g = LM_TEXT.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    let acc = m.entry((asid, tid)).or_default();
+    acc.push_str(&text);
+    // Flags: [0] head, [1] tail.
+    if flags & 2 != 0 {
+        let t = std::mem::take(acc);
+        let t = t.trim_end_matches(['\n', '\r', '\0']).to_string();
+        return (!t.is_empty()).then_some(t);
+    }
+    None
 }
 
 /// Whether failed requests are logged (SL_IPC_ERR=1; the watch also runs
@@ -59,11 +115,17 @@ pub fn err_watch_request(asid: u64, tls_addr: u64, handle: u32, tls: &[u8]) -> O
     let w = words(tls);
     let session = name_of(asid, handle).unwrap_or_else(|| format!("handle {:x}", handle));
     let fs = session.starts_with("fsp-");
-    let label = match cmif_command(&w) {
+    let cmd = cmif_command(&w);
+    // ILogger (the session lm's OpenLogger returns) command 0: Log.
+    let lm = lm_log() && session == "lm#0" && cmd == Some(0);
+    let label = match cmd {
         Some(c) => format!("{}#{}", session, c),
         None => session,
     };
     ERR_WATCH.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert((asid, tls_addr), label);
+    if lm {
+        return buffers(&w).0.into_iter().find(|b| b.1 != 0).map(|(a, n)| (a | 1 << 63, n));
+    }
     if !fs {
         return None;
     }
@@ -275,4 +337,25 @@ pub fn fatal_context(asid: u64, handle: u32, tls: &[u8]) -> Vec<(u64, u64)> {
         return Vec::new();
     }
     buffers(&words(tls)).0.into_iter().filter(|b| b.1 != 0).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_log_packet_gives_its_text_at_the_tail() {
+        // Header: process, thread, flags (head), pad, severity, verbosity,
+        // payload size; then key 2 (text), length, bytes.
+        let packet = |flags: u8, text: &str| {
+            let mut p = vec![0u8; 24];
+            p[8] = 7;
+            p[16] = flags;
+            let mut body = vec![2u8, text.len() as u8];
+            body.extend_from_slice(text.as_bytes());
+            p[20..24].copy_from_slice(&(body.len() as u32).to_le_bytes());
+            p.extend_from_slice(&body);
+            p
+        };
+        assert_eq!(super::lm_packet(1, &packet(1, "Hello, ")), None);
+        assert_eq!(super::lm_packet(1, &packet(2, "world\n")).as_deref(), Some("Hello, world"));
+    }
 }

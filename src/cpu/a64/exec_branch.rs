@@ -198,7 +198,17 @@ impl Core {
                     let full = self.read_el0_bytes(bus, msg, 0x80);
                     let asid = self.ttbr0[1] >> 48;
                     super::ipcnames::err_watch_message_at(asid, self.tpidrro_el0, msg);
-                    if let Some((a, n)) = super::ipcnames::err_watch_request(asid, self.tpidrro_el0, handle as u32, &full) {
+                    if let Some((a, n)) = super::ipcnames::err_watch_request(asid, self.tpidrro_el0, handle as u32, &full).filter(|&(a, n)| {
+                        if a >> 63 == 0 {
+                            return true;
+                        }
+                        // A log packet for lm: print it.
+                        let p = self.read_el0_bytes(bus, a & !(1 << 63), n.min(0x1000) as usize);
+                        if let Some(t) = super::ipcnames::lm_packet(asid, &p) {
+                            crate::info!("[lm] {}: {}", super::svcstate::name_of(asid).trim(), t);
+                        }
+                        false
+                    }) {
                         // A file system request's path, when its first in
                         // buffer holds text.
                         let b = self.read_el0_bytes(bus, a, n.min(0x301) as usize);
