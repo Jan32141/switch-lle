@@ -118,9 +118,19 @@ pub fn err_watch_request(asid: u64, tls_addr: u64, handle: u32, tls: &[u8]) -> O
     let cmd = cmif_command(&w);
     // ILogger (the session lm's OpenLogger returns) command 0: Log.
     let lm = lm_log() && session == "lm#0" && cmd == Some(0);
-    let label = match cmd {
-        Some(c) => format!("{}#{}", session, c),
-        None => session,
+    // sm's GetService: name the service asked for (TIPC from 12.0.0, CMIF before).
+    let wanted = if w.first() == Some(&0x11) && tls.len() >= 16 {
+        let n: Vec<u8> = tls[8..16].iter().take_while(|&&c| c != 0).copied().collect();
+        Some(String::from_utf8_lossy(&n).into_owned())
+    } else if session.starts_with("handle ") && cmd == Some(1) {
+        cmif_service_name(&w)
+    } else {
+        None
+    };
+    let label = match (wanted, cmd) {
+        (Some(n), _) => format!("sm:GetService \"{}\"", n),
+        (None, Some(c)) => format!("{}#{}", session, c),
+        (None, None) => session,
     };
     ERR_WATCH.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert((asid, tls_addr), label);
     if lm {
@@ -201,6 +211,16 @@ fn cmif_command(w: &[u32]) -> Option<u32> {
     w.get(i + 2).copied()
 }
 
+/// The service name a CMIF GetService request carries (8 bytes, NUL padded,
+/// after the command and token words), if it looks like one.
+fn cmif_service_name(w: &[u32]) -> Option<String> {
+    let i = w.iter().position(|&v| v == 0x4943_4653)?;
+    let b: Vec<u8> = [*w.get(i + 4)?, *w.get(i + 5)?].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let n = b.iter().position(|&c| c == 0).unwrap_or(8);
+    let ok = n >= 2 && b[n..].iter().all(|&c| c == 0) && b[..n].iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || b":-_".contains(&c));
+    ok.then(|| String::from_utf8_lossy(&b[..n]).into_owned())
+}
+
 /// An IPC request on `handle`: returns the annotation for the trace and
 /// remembers what the reply's handles should be called.
 pub fn request(asid: u64, core: usize, handle: u32, tls: &[u8]) -> String {
@@ -218,6 +238,13 @@ pub fn request(asid: u64, core: usize, handle: u32, tls: &[u8]) -> String {
     }
     let session = names.get(&(asid, handle)).cloned();
     let cmd = cmif_command(&w);
+    // The same in CMIF (sm before 12.0.0, and programs built for it): command
+    // 1 on an unnamed session (sm's comes from ConnectToNamedPort) with a
+    // service name as its argument.
+    if let (None, Some(1), Some(name)) = (&session, cmd, cmif_service_name(&w)) {
+        pending.insert((asid, core), name.clone());
+        return format!(" [sm:GetService {}]", name);
+    }
     if let Some(s) = &session {
         pending.insert((asid, core), format!("{}#{}", s, cmd.map_or("?".into(), |c| c.to_string())));
     }
@@ -349,6 +376,20 @@ pub fn fatal_context(asid: u64, handle: u32, tls: &[u8]) -> Vec<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cmif_get_service_names_the_session() {
+        // HIPC header (type 4, 8 raw words), padding to 16 bytes, SFCI, cmd 1.
+        let mut w = vec![4u32, 8, 0, 0, 0x4943_4653, 0, 1, 0];
+        w.extend([u32::from_le_bytes(*b"ns:a"), u32::from_le_bytes(*b"m2\0\0"), 0, 0]);
+        let tls: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert!(super::request(0x77, 0, 0x1234, &tls).contains("ns:am2"));
+        let mut reply = vec![0u32, 0x8000_0000, 2 << 5, 0x5678];
+        reply.extend([0, 0x4f43_4653, 0, 0]);
+        super::reply(0x77, 0, &reply.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        assert_eq!(super::name_of(0x77, 0x5678).as_deref(), Some("ns:am2"));
+        assert_eq!(super::cmif_service_name(&[0x4943_4653, 0, 1, 0, 0xffff_ffff, 0]), None);
+    }
+
     #[test]
     fn ipc_all_takes_names_and_asids() {
         use super::ipc_all_matches as m;

@@ -303,18 +303,21 @@ impl Core {
                                 extra += &format!(" {:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
                             }
                         }
-                    } else if imm == 0x21 {
-                        // IPC: the message header and CMIF magic/command in TLS.
-                        let b = self.read_el0_bytes(bus, self.tpidrro_el0, 0x40);
+                    } else if imm == 0x21 || imm == 0x22 {
+                        // IPC: the message header and CMIF magic/command in TLS
+                        // (SendSyncRequestWithUserBuffer: in the buffer at x0,
+                        // handle in x2).
+                        let (msg, handle) = if imm == 0x22 { (self.x[0], self.x[2]) } else { (self.tpidrro_el0, self.x[0]) };
+                        let b = self.read_el0_bytes(bus, msg, 0x40);
                         // Domain requests carry the command further in.
-                        let full = self.read_el0_bytes(bus, self.tpidrro_el0, 0x80);
-                        extra = super::ipcnames::request(asid, self.id, self.x[0] as u32, &full);
-                        for (a, n) in super::ipcnames::fatal_context(asid, self.x[0] as u32, &full) {
+                        let full = self.read_el0_bytes(bus, msg, 0x80);
+                        extra = super::ipcnames::request(asid, self.id, handle as u32, &full);
+                        for (a, n) in super::ipcnames::fatal_context(asid, handle as u32, &full) {
                             // x0..x28, fp, lr, sp, pc
                             let d = self.read_el0_bytes(bus, a, n.min(0x400) as usize);
                             extra += &format!(" context[{}] {}", n, super::ipcnames::hex_words(&d));
                         }
-                        for (a, n) in super::ipcnames::nvdrv_ioctl(asid, self.id, self.x[0] as u32, &full) {
+                        for (a, n) in super::ipcnames::nvdrv_ioctl(asid, self.id, handle as u32, &full) {
                             let d = self.read_el0_bytes(bus, a, n.min(0x200) as usize);
                             extra += &format!(" in[{}] {}", n, super::ipcnames::hex_words(&d));
                             if n > 0x200 {
