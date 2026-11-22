@@ -160,11 +160,19 @@ pub fn err_watch_pending(asid: u64, tls_addr: u64) -> bool {
 
 /// The reply has arrived (back in user mode): the failure line if the
 /// kernel (`svc_result`) or the CMIF result in `tls` reports an error.
-/// SL_IPC_ALL=<process name>: that process's successful requests are
-/// reported as well (with SL_IPC_ERR=1).
-pub fn show_all_of(process: &str) -> bool {
+/// SL_IPC_ALL=<process name or asid>[,...]: those processes' successful
+/// requests are reported as well (with SL_IPC_ERR=1). An asid is written
+/// in hex with 0x (e.g. 0x37); names need SL_SVC_STATE=1.
+pub fn show_all_of(process: &str, asid: u64) -> bool {
     static ALL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    ALL.get_or_init(|| std::env::var("SL_IPC_ALL").ok()).as_deref().is_some_and(|p| p.eq_ignore_ascii_case(process))
+    ALL.get_or_init(|| std::env::var("SL_IPC_ALL").ok()).as_deref().is_some_and(|l| ipc_all_matches(l, process, asid))
+}
+
+fn ipc_all_matches(list: &str, process: &str, asid: u64) -> bool {
+    list.split(',').map(str::trim).filter(|p| !p.is_empty()).any(|p| match p.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16).is_ok_and(|a| a == asid),
+        None => !process.is_empty() && p.eq_ignore_ascii_case(process),
+    })
 }
 
 pub fn err_watch_reply(asid: u64, tls_addr: u64, svc_result: u64, tls: &[u8], show_ok: bool) -> Option<String> {
@@ -341,6 +349,15 @@ pub fn fatal_context(asid: u64, handle: u32, tls: &[u8]) -> Vec<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ipc_all_takes_names_and_asids() {
+        use super::ipc_all_matches as m;
+        assert!(m("DevMenu", "devmenu", 5));
+        assert!(m("qlaunch, 0x37", "", 0x37));
+        assert!(!m("0x37", "DevMenu", 0x38));
+        assert!(!m("", "", 0));
+    }
+
     #[test]
     fn a_log_packet_gives_its_text_at_the_tail() {
         // Header: process, thread, flags (head), pad, severity, verbosity,

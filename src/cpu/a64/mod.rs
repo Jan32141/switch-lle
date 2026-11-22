@@ -644,7 +644,7 @@ impl Core {
                 }
             }
             let name = svcstate::name_of(asid);
-            let line = ipcnames::err_watch_reply(asid, self.tpidrro_el0, self.x[0], &b, ipcnames::show_all_of(name.trim()));
+            let line = ipcnames::err_watch_reply(asid, self.tpidrro_el0, self.x[0], &b, ipcnames::show_all_of(name.trim(), asid));
             if let Some(line) = line.filter(|_| ipcnames::err_log()) {
                 let kind = if line.ends_with("-> ok") { "IPC" } else { "IPC error" };
                 crate::warn!("{}: {} (asid {:#x}): {}", kind, name, asid, line);
