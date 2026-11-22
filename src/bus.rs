@@ -826,6 +826,10 @@ impl Bus {
             }
             if (GPIO_BASE..GPIO_BASE + 0x1000).contains(&addr) || (I2C_BASES[0]..I2C_BASES[0] + 0x100).contains(&addr) {
                 self.dev.update_pd();
+                // The PD alert (a finished command, a plug event) is a GPIO
+                // interrupt: it has to reach the GIC now, not at the next
+                // GPIO register write.
+                self.dev.update_gpio_irqs();
             }
             if (0x5000_0000..0x5004_0000).contains(&addr)
                 || (DISPLAY_A_BASE..DISPLAY_B_BASE + 0x40000).contains(&addr)
