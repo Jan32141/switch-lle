@@ -47,6 +47,9 @@ const WIN_PRESCALED_SIZE: u32 = 0x706 * 4;
 /// DC_WIN_BLEND_LAYER_CONTROL: [7:0] layer depth (255 = bottom), [24]
 /// blend bypass (opaque).
 const WIN_BLEND_LAYER_CONTROL: u32 = 0x716 * 4;
+/// DC_WIN_BLEND_MATCH_SELECT: the blend factors, [2:0] source colour, [6:4]
+/// destination colour (as Linux' tegra DRM driver names them).
+const WIN_BLEND_MATCH_SELECT: u32 = 0x717 * 4;
 /// DC_WINBUF_SURFACE_KIND: [1:0] 0 pitch, 2 block linear; [6:4] log2 GOBs
 /// per block.
 const WINBUF_SURFACE_KIND: u32 = 0x80b * 4;
@@ -98,6 +101,11 @@ pub struct FbInfo {
     /// Mirror the landscape picture left-right / top-bottom.
     pub flip_x: bool,
     pub flip_y: bool,
+    /// The blender: constant alphas K1, K2 (0..255) and the factors
+    /// (DC_WIN_BLEND_MATCH_SELECT; 0 = never programmed: blend by alpha).
+    pub k1: u32,
+    pub k2: u32,
+    pub blend_select: u32,
     /// Window position on the panel (pixel in a line, line).
     pub pos_x: u32,
     pub pos_y: u32,
@@ -245,6 +253,9 @@ impl Display {
             src_h,
             layer_depth: blend & 0xff,
             opaque: blend & (1 << 24) != 0,
+            k1: (blend >> 8) & 0xff,
+            k2: (blend >> 16) & 0xff,
+            blend_select: r.get(WIN_BLEND_MATCH_SELECT),
             flip_x: mirror & WIN_OPTIONS_H_DIRECTION != 0,
             flip_y: mirror & WIN_OPTIONS_V_DIRECTION != 0,
             pos_x: r.get(WIN_POSITION) & 0x1fff,
@@ -276,6 +287,16 @@ impl Display {
         let wins: Vec<FbInfo> = (0..NUM_WINDOWS).filter(|&w| self.window_enabled(w)).filter_map(|w| self.framebuffer(w)).collect();
         if wins.is_empty() || !wins.iter().any(|f| f.scan_column) {
             return None;
+        }
+        // Each new combination of layers and their blend settings, once.
+        static SEEN: std::sync::Mutex<Option<std::collections::HashSet<Vec<(u32, u32, u32, u32, bool)>>>> = std::sync::Mutex::new(None);
+        let key: Vec<(u32, u32, u32, u32, bool)> = wins.iter().map(|f| (f.layer_depth, f.k1, f.k2, f.blend_select, f.opaque)).collect();
+        if SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key) {
+            let d: Vec<String> = wins
+                .iter()
+                .map(|f| format!("[{:#x} depth {} K1 {} K2 {} select {:#x}{}]", f.addr, f.layer_depth, f.k1, f.k2, f.blend_select, if f.opaque { " bypass" } else { "" }))
+                .collect();
+            crate::info!("DC: layers {}", d.join(" "));
         }
         Some(
             wins.into_iter()
@@ -352,7 +373,14 @@ impl Display {
             let mut src = vec![0u8; fb.source_size() as usize];
             read(fb.addr, &mut src);
             let bpp = fb.bytes_per_pixel() as usize;
-            let opaque = i == 0 || fb.opaque;
+            // Programmed factors: the constant alpha K1 can hide a whole
+            // layer (an applet behind the running application).
+            let factors = (!fb.opaque && fb.blend_select != 0).then(|| (fb.blend_select & 7, (fb.blend_select >> 4) & 7));
+            let opaque = fb.opaque || (i == 0 && factors.is_none());
+            if factors.is_some_and(|(s, _)| s == 0 || matches!(s, 2..=6) && fb.k1 == 0) {
+                // Contributes nothing (src factor zero).
+                continue;
+            }
             // The source offset is a column part plus a row part (in both
             // layouts): look both up instead of computing per pixel.
             let (lw, lh) = (fb.height.min(w - fb.pos_y), fb.width.min(h - fb.pos_x));
@@ -377,6 +405,31 @@ impl Display {
                         continue;
                     }
                     let [r, g, b, a] = fb.pixel(p, 0);
+                    if let Some((sf, df)) = factors {
+                        // Factors in 1/255: K1 x source alpha and the like
+                        // (destination alpha taken as one).
+                        let (k1, k2, a) = (fb.k1, fb.k2, a as u32);
+                        let s = match sf {
+                            1 => 255,
+                            2 | 3 => k1,
+                            5 => k1 * a / 255,
+                            4 | 6 => 255 - k1 * a / 255,
+                            _ => 0,
+                        };
+                        let dd = match df {
+                            0 => 0,
+                            1 => 255,
+                            2 | 4 => k1,
+                            3 => k2,
+                            5 | 7 => 255 - k1,
+                            6 => 255 - k1 * a / 255,
+                            _ => 255 - s,
+                        };
+                        for (k, v) in [r, g, b].into_iter().enumerate() {
+                            d[k] = ((v as u32 * s + d[k] as u32 * dd) / 255).min(255) as u8;
+                        }
+                        continue;
+                    }
                     let a = if opaque { 255 } else { a as u32 };
                     if a == 0 {
                         continue;
@@ -489,7 +542,7 @@ mod pixel_tests {
     #[test]
     fn mirrored_windows_compose_flipped() {
         // 2x2 landscape source, top row red, bottom row blue.
-        let fb = FbInfo { addr: 0x1000, width: 2, height: 2, stride: 8, depth: 13, block_height: None, scan_column: true, src_w: 2, src_h: 2, layer_depth: 0, opaque: true, flip_x: false, flip_y: false, pos_x: 0, pos_y: 0, panel_w: 0, panel_h: 0 };
+        let fb = FbInfo { addr: 0x1000, width: 2, height: 2, stride: 8, depth: 13, block_height: None, scan_column: true, src_w: 2, src_h: 2, layer_depth: 0, opaque: true, flip_x: false, flip_y: false, k1: 255, k2: 0, blend_select: 0, pos_x: 0, pos_y: 0, panel_w: 0, panel_h: 0 };
         let src = [[255u8, 0, 0, 255]; 2].concat().into_iter().chain([[0u8, 0, 255, 255]; 2].concat()).collect::<Vec<u8>>();
         let (_, _, img) = Display::compose_layers(&[(fb, src.clone())]);
         assert_eq!(&img[..3], &[255, 0, 0]);
@@ -498,10 +551,25 @@ mod pixel_tests {
     }
 
     #[test]
+    fn a_layer_with_k1_zero_is_hidden() {
+        // Bottom: red, opaque. Top: black, K1 = 0 with K1 x source alpha /
+        // 1 - K1 x source alpha (an applet hidden behind an application).
+        let base = FbInfo { addr: 0x1000, width: 2, height: 2, stride: 8, depth: 13, block_height: None, scan_column: true, src_w: 2, src_h: 2, layer_depth: 255, opaque: true, flip_x: false, flip_y: false, k1: 255, k2: 0, blend_select: 0, pos_x: 0, pos_y: 0, panel_w: 0, panel_h: 0 };
+        let top = FbInfo { addr: 0x2000, layer_depth: 1, opaque: false, k1: 0, blend_select: 6 << 4 | 5, ..base };
+        let red = [[255u8, 0, 0, 255]; 4].concat();
+        let black = [[0u8, 0, 0, 255]; 4].concat();
+        let (_, _, img) = Display::compose_layers(&[(base, red.clone()), (top, black.clone())]);
+        assert_eq!(&img[..3], &[255, 0, 0]);
+        // With K1 = 255 the top layer covers it.
+        let (_, _, img) = Display::compose_layers(&[(base, red), (FbInfo { k1: 255, ..top }, black)]);
+        assert_eq!(&img[..3], &[0, 0, 0]);
+    }
+
+    #[test]
     fn a_small_rgba4444_window_sits_in_its_place() {
         // A 4x2 landscape dialog (ABGR4444, opaque red) in a 2x4 window
         // at panel pixel 1, line 2 of a 4x8 panel.
-        let fb = FbInfo { addr: 0, width: 2, height: 4, stride: 8, depth: 27, block_height: None, scan_column: true, src_w: 4, src_h: 2, layer_depth: 0, opaque: true, flip_x: false, flip_y: false, pos_x: 1, pos_y: 2, panel_w: 4, panel_h: 8 };
+        let fb = FbInfo { addr: 0, width: 2, height: 4, stride: 8, depth: 27, block_height: None, scan_column: true, src_w: 4, src_h: 2, layer_depth: 0, opaque: true, flip_x: false, flip_y: false, k1: 255, k2: 0, blend_select: 0, pos_x: 1, pos_y: 2, panel_w: 4, panel_h: 8 };
         let src = [0x0fu8, 0xf0].repeat(8);
         let (w, h, img) = Display::compose_layers(&[(fb, src)]);
         assert_eq!((w, h), (8, 4));
@@ -515,7 +583,7 @@ mod pixel_tests {
 
     #[test]
     fn block_linear_offsets_split_into_column_and_row() {
-        let fb = FbInfo { addr: 0, width: 720, height: 1280, stride: 5120, depth: 13, block_height: Some(16), scan_column: true, src_w: 1280, src_h: 720, layer_depth: 255, opaque: true, flip_x: false, flip_y: false, pos_x: 0, pos_y: 0, panel_w: 0, panel_h: 0 };
+        let fb = FbInfo { addr: 0, width: 720, height: 1280, stride: 5120, depth: 13, block_height: Some(16), scan_column: true, src_w: 1280, src_h: 720, layer_depth: 255, opaque: true, flip_x: false, flip_y: false, k1: 255, k2: 0, blend_select: 0, pos_x: 0, pos_y: 0, panel_w: 0, panel_h: 0 };
         for (x, y) in [(0, 0), (17, 9), (1279, 719), (640, 130), (63, 127)] {
             assert_eq!(fb.offset(x, y), fb.offset(x, 0) + fb.offset(0, y), "({}, {})", x, y);
         }
@@ -523,7 +591,7 @@ mod pixel_tests {
 
     #[test]
     fn sixteen_bit_framebuffers_decode() {
-        let fb = FbInfo { addr: 0, width: 2, height: 1, stride: 4, depth: 6, block_height: None, scan_column: false, src_w: 2, src_h: 1, layer_depth: 0, opaque: true, flip_x: false, flip_y: false, pos_x: 0, pos_y: 0, panel_w: 0, panel_h: 0 };
+        let fb = FbInfo { addr: 0, width: 2, height: 1, stride: 4, depth: 6, block_height: None, scan_column: false, src_w: 2, src_h: 1, layer_depth: 0, opaque: true, flip_x: false, flip_y: false, k1: 255, k2: 0, blend_select: 0, pos_x: 0, pos_y: 0, panel_w: 0, panel_h: 0 };
         // RGB565: pure red, then pure blue; a third pixel is past the line.
         let line = [0x00, 0xf8, 0x1f, 0x00];
         assert_eq!(fb.pixel(&line, 0), [255, 0, 0, 255]);
