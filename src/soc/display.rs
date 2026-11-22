@@ -219,7 +219,9 @@ impl Display {
         let addr = r.get(WINBUF_START_ADDR) as u64;
         let size = r.get(WIN_SIZE);
         let (width, height) = (size & 0x1fff, (size >> 16) & 0x1fff);
-        if addr == 0 || width == 0 || height == 0 {
+        // Address 0 is a buffer like any other (an application's first
+        // buffer can sit at IOVA 0); only a window without a size has none.
+        if width == 0 || height == 0 || addr == 0 && !self.window_enabled(w) {
             return None;
         }
         let depth = r.get(WIN_COLOR_DEPTH) & 0x7f;
