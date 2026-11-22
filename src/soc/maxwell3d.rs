@@ -212,6 +212,58 @@ pub enum Action {
     /// Clear the depth and/or stencil of a zeta buffer (stencil: value and
     /// write mask).
     ClearZeta { rt: RenderTarget, depth: Option<f32>, stencil: Option<(u8, u8)> },
+    /// A 2D engine blit.
+    Blit(Blit),
+}
+
+/// The 2D engine (Fermi 2D, class 902D): surface to surface copies with
+/// scaling (NVIDIA's cl_902d).
+pub const TWOD: u32 = 0x902d;
+const TWOD_DST: usize = 0x200 / 4;
+const TWOD_SRC: usize = 0x230 / 4;
+/// PIXELS_FROM_MEMORY: destination rectangle, then du/dx, dv/dy and the
+/// source origin as 32.32 fixed point (fraction word first); writing the
+/// source y origin's integer part starts the blit.
+const TWOD_DST_X0: usize = 0x8b0 / 4;
+const TWOD_SRC_Y0_INT: usize = 0x8dc / 4;
+
+/// A 2D engine blit: the destination rectangle `dst_rect` (x, y, width,
+/// height) of `dst` takes `src` sampled from `src_origin` in steps of
+/// `step` (32.32 fixed point), nearest texel.
+#[derive(Clone, Copy, Debug)]
+pub struct Blit {
+    pub src: RenderTarget,
+    pub dst: RenderTarget,
+    pub dst_rect: (u32, u32, u32, u32),
+    pub src_origin: (i64, i64),
+    pub step: (i64, i64),
+}
+
+impl Blit {
+    fn surface(regs: &[u32], base: usize) -> RenderTarget {
+        let r = |i: usize| regs[base + i];
+        let linear = r(1) & 1 != 0;
+        RenderTarget {
+            va: (r(8) as u64 & 0xff) << 32 | r(9) as u64,
+            // Pitch surfaces: width in bytes (the pitch), as RT does.
+            width: if linear { r(5) } else { r(6) },
+            height: r(7),
+            format: r(0),
+            tile_mode: if linear { 1 << 12 } else { r(2) & 0xff },
+        }
+    }
+
+    fn from_regs(regs: &[u32]) -> Blit {
+        let fixed = |i: usize| ((regs[i + 1] as i32 as i64) << 32) | regs[i] as i64;
+        let d = TWOD_DST_X0;
+        Blit {
+            src: Self::surface(regs, TWOD_SRC),
+            dst: Self::surface(regs, TWOD_DST),
+            dst_rect: (regs[d], regs[d + 1], regs[d + 2], regs[d + 3]),
+            step: (fixed(d + 4), fixed(d + 6)),
+            src_origin: (fixed(d + 8), fixed(d + 10)),
+        }
+    }
 }
 
 /// The inline-to-memory engine (class A140); the 3D and compute classes
@@ -498,7 +550,7 @@ impl Engines {
             self.inline_to_memory(ch, sub, m, v);
             return;
         }
-        if class != MAXWELL_3D && class != DMA_COPY && class != COMPUTE {
+        if class != MAXWELL_3D && class != DMA_COPY && class != COMPUTE && class != TWOD {
             // Methods of engines not emulated yet, once each.
             static SEEN: std::sync::Mutex<Option<HashSet<(u32, usize)>>> = std::sync::Mutex::new(None);
             if SEEN.lock().unwrap().get_or_insert_with(HashSet::default).insert((class, m)) || std::env::var_os("SL_GPU_CLASS_LOG").is_some() {
@@ -525,6 +577,11 @@ impl Engines {
         if !is_3d {
             if class == COMPUTE && m == super::compute::LAUNCH {
                 self.actions.push(Action::Compute { regs: regs.clone() });
+            }
+            if class == TWOD && m == TWOD_SRC_Y0_INT {
+                let b = Blit::from_regs(regs);
+                crate::debug!("GPU: 2D blit {:x?}", b);
+                self.actions.push(Action::Blit(b));
             }
             if class == DMA_COPY && m == COPY_LAUNCH_DMA {
                 let c = Copy::from_regs(regs, v);
@@ -844,6 +901,31 @@ impl Engines {
 
 #[cfg(test)]
 mod tests {
+    /// The blit the DevKitUpdater issues: 1280x100 from one 1280x728
+    /// block-linear RGBA8 target to another, sampled at pixel centres.
+    #[test]
+    fn a_2d_blit_is_read_from_its_methods() {
+        let mut e = super::Engines::default();
+        let w = |e: &mut super::Engines, byte: u32, v: u32| e.method(1, 0, 3, byte / 4, v);
+        w(&mut e, 0, super::TWOD);
+        for (b, v) in [(0x200, 0xd5), (0x204, 0), (0x208, 0x40), (0x218, 0x500), (0x21c, 0x2d8), (0x220, 5), (0x224, 0x1170000)] {
+            w(&mut e, b, v);
+        }
+        for (b, v) in [(0x230, 0xd5), (0x234, 0), (0x238, 0x40), (0x248, 0x500), (0x24c, 0x2d8), (0x250, 5), (0x254, 0x1530000)] {
+            w(&mut e, b, v);
+        }
+        for (b, v) in [(0x8b0, 0), (0x8b4, 0), (0x8b8, 0x500), (0x8bc, 0x64), (0x8c0, 0), (0x8c4, 1), (0x8c8, 0), (0x8cc, 1), (0x8d0, 0x8000_0000), (0x8d4, 0), (0x8d8, 0x8000_0000)] {
+            w(&mut e, b, v);
+        }
+        assert!(e.actions.is_empty());
+        w(&mut e, 0x8dc, 0);
+        let Some(super::Action::Blit(b)) = e.actions.pop() else { panic!("no blit") };
+        assert_eq!((b.src.va, b.dst.va), (0x5_0153_0000, 0x5_0117_0000));
+        assert_eq!((b.src.width, b.src.height, b.src.block_height()), (1280, 728, 16));
+        assert_eq!(b.dst_rect, (0, 0, 1280, 100));
+        assert_eq!((b.step.0 >> 32, b.src_origin.0 >> 32, (b.src_origin.0 + 5 * b.step.0) >> 32), (1, 0, 5));
+    }
+
     use super::*;
 
     #[test]

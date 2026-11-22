@@ -345,6 +345,56 @@ fn trace_fault(ctx: &mut Ctx, inst: u64, va: u64, pa: u64, len: usize, at: &std:
 
 /// Run a copy engine transfer: line by line in pitch layout, through the
 /// GOB layout in block-linear, read and written back whole.
+/// A 2D engine blit, nearest texel. Surfaces of the same pixel size are
+/// copied as raw bytes; others are not converted (logged once).
+pub(crate) fn blit(ctx: &mut Ctx, inst: u64, b: &super::maxwell3d::Blit) {
+    let (sbpp, dbpp) = (b.src.bytes_per_pixel() as usize, b.dst.bytes_per_pixel() as usize);
+    if sbpp != dbpp {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::warn!("GPU: 2D blit between formats {:#x} and {:#x} not converted", b.src.format, b.dst.format);
+        }
+        return;
+    }
+    let (ssize, dsize) = (b.src.size(), b.dst.size());
+    if b.src.va == 0 || b.dst.va == 0 || ssize > 64 << 20 || dsize > 64 << 20 {
+        return;
+    }
+    let mut src = vec![0u8; ssize as usize];
+    gpu_read(ctx, inst, b.src.va, &mut src);
+    let mut dst = vec![0u8; dsize as usize];
+    gpu_read(ctx, inst, b.dst.va, &mut dst);
+    let (x0, y0, w, h) = b.dst_rect;
+    let (sw, sh) = (b.src.pixels_wide() as i64, b.src.height as i64);
+    let (dw, dh) = (b.dst.pixels_wide(), b.dst.height);
+    for dy in 0..h {
+        let y = y0 + dy;
+        if y >= dh {
+            break;
+        }
+        let sy = (b.src_origin.1 + dy as i64 * b.step.1) >> 32;
+        if !(0..sh).contains(&sy) {
+            continue;
+        }
+        for dx in 0..w {
+            let x = x0 + dx;
+            if x >= dw {
+                break;
+            }
+            let sx = (b.src_origin.0 + dx as i64 * b.step.0) >> 32;
+            if !(0..sw).contains(&sx) {
+                continue;
+            }
+            let so = b.src.offset(sx as u32, sy as u32) as usize;
+            let d = b.dst.offset(x, y) as usize;
+            if let (Some(p), true) = (src.get(so..so + sbpp), d + dbpp <= dst.len()) {
+                dst[d..d + dbpp].copy_from_slice(p);
+            }
+        }
+    }
+    gpu_write(ctx, inst, b.dst.va, &dst);
+}
+
 fn copy(ctx: &mut Ctx, inst: u64, c: &super::maxwell3d::Copy) {
     let lines = c.lines.max(1);
     // With remapping the line length counts elements.
@@ -505,6 +555,10 @@ impl GpuBack {
                 }
                 super::maxwell3d::Action::Compute { .. } => self.renderer.flush_resident(ctx, None),
                 super::maxwell3d::Action::ClearZeta { rt, .. } => self.renderer.flush_resident(ctx, Some((rt.va, rt.size()))),
+                super::maxwell3d::Action::Blit(b) => {
+                    self.renderer.flush_resident(ctx, Some((b.src.va, b.src.size())));
+                    self.renderer.flush_resident(ctx, Some((b.dst.va, b.dst.size())));
+                }
                 _ => {}
             }
             match a {
@@ -519,6 +573,7 @@ impl GpuBack {
                 super::maxwell3d::Action::Copy(c) => copy(ctx, inst, &c),
                 super::maxwell3d::Action::Compute { regs } => compute(ctx, inst, &regs),
                 super::maxwell3d::Action::ClearZeta { rt, depth, stencil } => clear_zeta(ctx, inst, &rt, depth, stencil),
+                super::maxwell3d::Action::Blit(b) => blit(ctx, inst, &b),
             }
         }
         if std::mem::take(&mut self.engines.overlay_drawn) {
