@@ -710,8 +710,10 @@ fn capture_screen(m: &switch_lle::machine::Machine) -> Option<Vec<(switch_lle::s
     if !m.bus.dev.display.iter().any(|d| d.composited()) {
         return None;
     }
+    let unmapped = std::cell::Cell::new(0u32);
     let read = |d: usize| {
         let pds = m.bus.dev.mc.smmu_client_pd([0x240, 0x244][d]);
+        let unmapped = &unmapped;
         move |a: u64, out: &mut [u8]| {
             let Some(pds) = pds else { return m.bus.read_bytes(a, out) };
             let mut done = 0;
@@ -720,13 +722,34 @@ fn capture_screen(m: &switch_lle::machine::Machine) -> Option<Vec<(switch_lle::s
                 let n = ((0x1000 - (va & 0xfff)) as usize).min(out.len() - done);
                 match switch_lle::soc::mc::smmu_translate(&m.bus.mem, pds[(va >> 32) as usize & 3], va & 0xffff_ffff) {
                     Some(pa) => m.bus.read_bytes(pa, &mut out[done..done + n]),
-                    None => out[done..done + n].fill(0),
+                    None => {
+                        unmapped.set(unmapped.get() + 1);
+                        out[done..done + n].fill(0)
+                    }
                 }
                 done += n;
             }
         }
     };
-    m.bus.dev.display[0].capture_layers(read(0)).or_else(|| m.bus.dev.display[1].capture_layers(read(1)))
+    let layers = m.bus.dev.display[0].capture_layers(read(0)).or_else(|| m.bus.dev.display[1].capture_layers(read(1)));
+    // SL_DC_FLIP_LOG=1: every shown frame's layers: address, how much of
+    // the buffer is non-black, pages the display could not translate
+    // (the first 400 frames).
+    if let (true, Some(l)) = (switch_lle::log::flag("SL_DC_FLIP_LOG", false), layers.as_ref()) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 400 {
+            let d: Vec<String> = l
+                .iter()
+                .map(|(f, px)| {
+                    let lit = px.chunks(4).step_by(97).filter(|p| p.iter().take(3).any(|&b| b != 0)).count();
+                    let total = px.chunks(4).step_by(97).count().max(1);
+                    format!("{:#x} depth {} {}% lit", f.addr, f.layer_depth, lit * 100 / total)
+                })
+                .collect();
+            eprintln!("[info ] frame {:.3} s: {} ({} unmapped pages)", m.bus.clock.us() as f64 / 1e6, d.join(", "), unmapped.get());
+        }
+    }
+    layers
 }
 
 /// The settings menu's rows: label, switch state (None: an action), key.
