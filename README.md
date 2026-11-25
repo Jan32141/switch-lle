@@ -271,7 +271,7 @@ Useful debugging options: `--log debug`, `--trace-bpmp`, `--trace-a64`,
 Code is translated to x86-64 by block JITs (`src/jit/`) on x86-64 hosts
 (Linux, other Unix, Windows): the BPMP's, the four Cortex-A57 cores' and the
 audio DSP's. A Horizon boot runs at about 50–150 million A64 instructions per
-second and reaches the HOME menu in a few minutes.
+second and reaches the HOME menu about as fast as a real Switch boots.
 Translated BPMP code produces exactly the same state and device timing as the
 interpreter (`--jit-verify` runs both side by side and stops at the first
 difference). `--no-jit` uses the interpreter only. Each BPMP register access
