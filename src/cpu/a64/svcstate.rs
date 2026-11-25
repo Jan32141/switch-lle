@@ -42,7 +42,7 @@ static ON: AtomicU8 = AtomicU8::new(2);
 pub fn enabled() -> bool {
     match ON.load(Ordering::Relaxed) {
         2 => {
-            let on = crate::log::flag("SL_SVC_STATE", false);
+            let on = crate::log::flag("SL_SVC_STATE", false) || crate::log::flag("SL_SYSLOG", false);
             ON.store(on as u8, Ordering::Relaxed);
             on
         }

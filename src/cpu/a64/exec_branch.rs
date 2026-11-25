@@ -191,6 +191,16 @@ impl Core {
                         crate::warn!("  its last debug output: {}", m);
                     }
                 }
+                // OutputDebugString(ptr, len), printed live with SL_DEBUG_OUT.
+                if imm == 0x27 && self.el == 0 && super::ipcnames::debug_out() {
+                    let b = self.read_el0_bytes(bus, self.x[0], (self.x[1] as usize).min(4096));
+                    let asid = self.ttbr0[1] >> 48;
+                    let name = super::svcstate::name_of(asid);
+                    let who = if name.trim().is_empty() { format!("asid {:#x}", asid) } else { name.trim().to_string() };
+                    for line in String::from_utf8_lossy(&b).lines().map(str::trim_end).filter(|l| !l.is_empty()) {
+                        crate::info!("[dbg] {}: {}", who, line);
+                    }
+                }
                 // SendSyncRequest (message in TLS) and
                 // SendSyncRequestWithUserBuffer (message in x0, handle x2).
                 if (imm == 0x21 || imm == 0x22) && self.el == 0 && super::ipcnames::err_watch() {

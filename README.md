@@ -202,7 +202,9 @@ Lighter-weight watches through environment variables:
 | `SL_IPC_ERR=1` | every failed IPC request: process, service, command, result code (file system requests with their path, settings requests with the setting's name, `sm:GetService` with the service) |
 | `SL_IPC_ALL=<name or 0xasid>[,...]` | with `SL_IPC_ERR`: those processes' successful requests too |
 | `SL_SVC_STATE=1` | remember each thread's last system call (process names in the IPC lines; report on exit) |
+| `SL_SYSLOG=1` | the console's own log output in one stream: `SL_LM_LOG`, `SL_DEBUG_OUT` and process names together |
 | `SL_LM_LOG=1` | what programs write to the log service (`[lm] process: text`), as Target Manager would show it |
+| `SL_DEBUG_OUT=1` | what programs pass to `svcOutputDebugString` (`[dbg] process: text`), as a debugger would show it |
 | `SL_DC_FLIP_LOG=1` | each shown frame's layers and how much of them is lit |
 | `SL_QUEST_FLAG=0/1` | what `set:sys` GetQuestFlag (in-store demo mode) answers |
 | `SL_RNG_SEED=<n>` | a fixed SE random number seed (default: new each start) |

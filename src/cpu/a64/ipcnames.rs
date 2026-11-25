@@ -22,10 +22,18 @@ pub fn err_watch() -> bool {
 }
 
 /// SL_LM_LOG=1: print what programs send to the log service (lm), as a
-/// dev kit's Target Manager would show it.
+/// dev kit's Target Manager would show it. SL_SYSLOG=1 turns this on along
+/// with SL_DEBUG_OUT and the process names (SL_SVC_STATE).
 pub fn lm_log() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::log::flag("SL_LM_LOG", false))
+    *ON.get_or_init(|| crate::log::flag("SL_LM_LOG", false) || crate::log::flag("SL_SYSLOG", false))
+}
+
+/// SL_DEBUG_OUT=1: print what programs pass to svcOutputDebugString (what a
+/// debugger on the PC would show), as `[dbg] process: text`.
+pub fn debug_out() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::log::flag("SL_DEBUG_OUT", false) || crate::log::flag("SL_SYSLOG", false))
 }
 
 /// Text of log packets per (address space, thread id) until a packet
