@@ -111,10 +111,11 @@ pub fn reply_data_offset(tls: &[u8]) -> Option<usize> {
 /// A request on `handle` from the thread whose TLS is at `tls_addr`.
 /// Returns the first in buffer of a file system request (its path, to
 /// read and pass to `err_watch_annotate`).
-pub fn err_watch_request(asid: u64, tls_addr: u64, handle: u32, tls: &[u8]) -> Option<(u64, u64)> {
+pub fn err_watch_request(asid: u64, tls_addr: u64, handle: u32, tls: &[u8]) -> Vec<(u64, u64)> {
     let w = words(tls);
     let session = name_of(asid, handle).unwrap_or_else(|| format!("handle {:x}", handle));
     let fs = session.starts_with("fsp-");
+    let settings = session.starts_with("set");
     let cmd = cmif_command(&w);
     // ILogger (the session lm's OpenLogger returns) command 0: Log.
     let lm = lm_log() && session == "lm#0" && cmd == Some(0);
@@ -133,13 +134,19 @@ pub fn err_watch_request(asid: u64, tls_addr: u64, handle: u32, tls: &[u8]) -> O
         (None, None) => session,
     };
     ERR_WATCH.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert((asid, tls_addr), label);
+    let ins = buffers(&w).0.into_iter().filter(|b| b.1 != 0);
     if lm {
-        return buffers(&w).0.into_iter().find(|b| b.1 != 0).map(|(a, n)| (a | 1 << 63, n));
+        return ins.take(1).map(|(a, n)| (a | 1 << 63, n)).collect();
+    }
+    // Settings requests name the setting in their in buffers (GetSettingsItemValue:
+    // name, then key), file system requests their path in the first.
+    if settings {
+        return ins.take(2).collect();
     }
     if !fs {
-        return None;
+        return Vec::new();
     }
-    buffers(&w).0.into_iter().find(|b| b.1 != 0)
+    ins.take(1).collect()
 }
 
 /// (address space, thread TLS) -> where the pending request's message is
@@ -388,6 +395,18 @@ mod tests {
         super::reply(0x77, 0, &reply.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
         assert_eq!(super::name_of(0x77, 0x5678).as_deref(), Some("ns:am2"));
         assert_eq!(super::cmif_service_name(&[0x4943_4653, 0, 1, 0, 0xffff_ffff, 0]), None);
+    }
+
+    #[test]
+    fn a_settings_request_hands_out_both_name_buffers() {
+        let words = |w: &[u32]| w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        // Name session 0x2222 of asid 0x78 "set:sys" via a CMIF GetService.
+        let get = [4u32, 8, 0, 0, 0x4943_4653, 0, 1, 0, u32::from_le_bytes(*b"set:"), u32::from_le_bytes(*b"sys\0"), 0, 0];
+        super::request(0x78, 1, 0x1111, &words(&get));
+        super::reply(0x78, 1, &words(&[0, 0x8000_0000, 1 << 5, 0x2222, 0, 0x4f43_4653, 0, 0]));
+        // GetSettingsItemValue: two X buffers (name at 0x1000, key at 0x2000).
+        let req = [4 | 2 << 16, 8, 0x10 << 16, 0x1000, 0x40 << 16, 0x2000, 0x4943_4653, 0, 38, 0];
+        assert_eq!(super::err_watch_request(0x78, 0x9000, 0x2222, &words(&req)), vec![(0x1000, 0x10), (0x2000, 0x40)]);
     }
 
     #[test]

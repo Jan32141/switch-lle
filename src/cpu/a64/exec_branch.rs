@@ -198,7 +198,7 @@ impl Core {
                     let full = self.read_el0_bytes(bus, msg, 0x80);
                     let asid = self.ttbr0[1] >> 48;
                     super::ipcnames::err_watch_message_at(asid, self.tpidrro_el0, msg);
-                    if let Some((a, n)) = super::ipcnames::err_watch_request(asid, self.tpidrro_el0, handle as u32, &full).filter(|&(a, n)| {
+                    let bufs: Vec<(u64, u64)> = super::ipcnames::err_watch_request(asid, self.tpidrro_el0, handle as u32, &full).into_iter().filter(|&(a, n)| {
                         if a >> 63 == 0 {
                             return true;
                         }
@@ -208,9 +208,10 @@ impl Core {
                             crate::info!("[lm] {}: {}", super::svcstate::name_of(asid).trim(), t);
                         }
                         false
-                    }) {
-                        // A file system request's path, when its first in
-                        // buffer holds text.
+                    }).collect();
+                    for (a, n) in bufs {
+                        // A file system request's path or a setting's name,
+                        // when the in buffer holds text.
                         let b = self.read_el0_bytes(bus, a, n.min(0x301) as usize);
                         let text: Vec<u8> = b.iter().take_while(|&&c| c != 0).copied().collect();
                         if !text.is_empty() && text.iter().all(|&c| (0x20..0x7f).contains(&c)) {
