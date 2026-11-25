@@ -72,10 +72,13 @@ fn host_ip(dst: [u8; 4]) -> Ipv4Addr {
 /// subnet, so it goes through the gateway).
 const CONNTEST_IP: [u8; 4] = [198, 18, 0, 2];
 
-/// The connection test's host names (Horizon's nifm asks one of them).
+/// The connection test's host names (Horizon's nifm asks one of them). Dev
+/// units run in another network environment than retail consoles, whose
+/// server names carry it (ctest.cdn.<env>.nintendo.net and the like), so any
+/// ctest.* name of Nintendo's domains counts.
 fn is_conntest(name: &str) -> bool {
     let n = name.trim_end_matches('.').to_ascii_lowercase();
-    n == "ctest.cdn.nintendo.net" || n == "ctest.cdn.n.nintendoswitch.cn"
+    n.starts_with("ctest.") && (n.ends_with(".nintendo.net") || n.ends_with(".nintendoswitch.cn"))
 }
 
 /// A local HTTP server answering the connection test as Nintendo's does
@@ -887,6 +890,8 @@ mod tests {
     fn the_connection_test_is_answered_like_nintendos() {
         use std::io::{Read, Write};
         assert!(super::is_conntest("CTEST.cdn.nintendo.net."));
+        assert!(super::is_conntest("ctest.cdn.dd1.nintendo.net"));
+        assert!(!super::is_conntest("ctest.example.com") && !super::is_conntest("atum.hac.lp1.d4c.nintendo.net"));
         let addr = super::conntest_server().unwrap();
         let mut c = std::net::TcpStream::connect(addr).unwrap();
         c.write_all(b"GET / HTTP/1.1\r\nHost: ctest.cdn.nintendo.net\r\n\r\n").unwrap();
