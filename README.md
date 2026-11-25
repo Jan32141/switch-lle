@@ -93,21 +93,27 @@ vectors.
 | **SDMMC 1–4** | SDHCI + Tegra vendor registers (auto-cal, DLL, tuning), PIO/SDMA/ADMA2 (32/64-bit); SD card and eMMC models (BOOT0/BOOT1/USER partitions, EXT_CSD, CMD6 partition switch, CMD23, tuning) backed by image files |
 | MC / EMC | Storage plus status/self-clearing bits so DRAM training code runs |
 | APB_MISC | HIDREV chip ID (Erista/Mariko), strapping, pinmux storage |
-| Display controller | Windows A–D, banked registers; enabled windows are composited for `--fb-dump` (rotated to landscape like the panel) |
+| Display controller | Windows A–D, banked registers, all colour depths Horizon uses, window position and blending (constant alpha / blend factors); the enabled windows are composited for `--window` and `--fb-dump` (rotated to landscape like the panel) |
 | DSI + panel | Host-triggered packets, bus turn-around, DCS reads (panel ID) |
 | VIC | High-level model of the composition boot software uses (1280×720 → 720×1280 rotation); the Falcon microcode is not executed |
 | Touchscreen | STMFTS FTM4CD60D on I2C3: register space, reset, event FIFO, contact events |
+| **GPU** (GM20B, host1x) | Channels, GPFIFOs, syncpoints, semaphores, GMMU/SMMU; **Maxwell 3D** (draws, render targets, textures, shaders compiled to GLSL or host code) and **Fermi 2D** blits, drawn on the host graphics card through OpenGL 4.3 with a software fallback |
+| **Audio DSP** (ADSP, Cortex-A9) | Runs Nintendo's DSP firmware (with its own JIT); AHUB/APE, audio out to the host's sound card |
+| Joy-Con | Both rail Joy-Cons over UART (wired protocol: handshake, pairing, input reports); buttons from the keyboard, attach/detach from the window's Settings menu |
+| **Wi-Fi** (BCM4356 over PCIe) | The FullMAC firmware interface (msgbuf rings, ioctls, events), one open network "switch-lle", and a user-mode NAT to the host (DHCP, DNS, TCP/UDP) |
+| Bluetooth | HCI controller on UART-D (bring-up, patch RAM); no radio |
+| USB | XUDC device controller (enumerated as the PC would) and, with `SL_USB_LAN=1`, an xHCI host controller with an ASIX AX88179 Ethernet adapter; USB-C PD controller (BM92T) |
+| PCIe | Root ports with the Wi-Fi chip, and the SDEV host bridge (FPGA) on development units (no PC behind it) |
+| Game card | Lotus3 ASIC behind SDMMC2 (`--gamecard`); its handshake is not emulated yet |
 | Everything else | Recorded by a catch-all stub; long polling loops are detected and broken (logged as warnings) so you can see which hardware still needs a model |
 
 ### Not yet emulated
 
-* **USB / XUSB** (real RCM over USB). RCM is modelled by placing the payload
-  where the BootROM would put it.
-* **GPU rendering**: the GM20B model brings nvservices up, runs channels'
-  GPFIFOs (host syncpoints, semaphores, report semaphores) and raises the
-  non-stall interrupt on runlist submits, but executes no 3D/2D work, so
-  nothing is drawn yet. NVDEC/NVENC, HDMI; VIC only as a high-level model.
-* Joy-Con and hardware buttons (power / volume).
+* **USB RCM**: the payload is placed where the BootROM would put it.
+* **The PC side of a development unit**: the SDEV host bridge has no PC
+  behind it, so Target Manager / SystemUpdateSdev cannot connect.
+* NVDEC/NVENC, HDMI output, the VIC's Falcon microcode (VIC is a
+  high-level model).
 * **AArch32 lower ELs** (32-bit userland processes).
 * SE context save/restore (sleep), deep sleep (SC7).
 * Cycle accuracy. The scheduler interleaves processors in time slices, and
@@ -116,48 +122,66 @@ vectors.
 
 ## Current status (Horizon boot)
 
-The stock boot (hekate → package1/2 → kernel → sysmodules) runs from a
-rawnand dump, a decrypted NAND directory (`--nand`) or a firmware directory
-(`--firmware`, NAND generated from the firmware NCAs). The audio DSP (ADSP,
-Cortex-A9) boots its firmware, nvservices brings the GPU up, `am` launches
-qlaunch and overlayDisp, and qlaunch runs its main loop and launches
-`starter` (initial setup; expected with a firmware-generated NAND).
+Retail and development NANDs boot to the **HOME menu** on screen, through
+fusée/Atmosphère or hekate, from a rawnand dump or partition files
+(`--nand`). The initial setup, System Settings, DevMenu and applications run
+and are drawn by the host GPU; touch, Joy-Con buttons and sound work.
 
-Nothing is on screen yet. The open problems, in order:
+Known problems:
 
-1. **Syncpoint 5** (nvnflinger's vsync wait) is never incremented by the
-   model; `SL_VSYNC_EXTRA=5` increments it at every vblank as a stopgap.
-2. **NVN window acquire fails** in sead-based applets (overlayDisp, starter):
-   after the first frame the framework never reaches its "acquire" state, so
-   it presents texture -1. Root cause unknown (applet focus messages from am
-   are a suspect). Worked around below so the processes keep running.
-3. **overlayDisp runs out of graphics memory** for its 1280x720 window
-   textures (its allocator is a ~2 MiB static pool). Worked around below.
-4. Then: Maxwell 3D execution (clears, textured quads) and scan-out.
+* **Wi-Fi on development firmware** stops after the link comes up: the
+  console never sends its first packet (retail firmware connects).
+* **USB Ethernet** (`SL_USB_LAN=1`): the system has not touched the xHCI
+  controller yet; the USB-C fix that should let it do so is untested.
+* Closing an application with X and confirming loops without closing it.
+* The HOME menu's title bar text was missing (possibly fixed by the 2D
+  engine; not checked yet).
+* DevKitUpdater refuses to run ("card boot"): it only works when launched
+  from the PC over the host connection, which is not emulated.
 
-### Workarounds (environment variables, all off by default)
+### Console data and saved writes
 
-Addresses are for the firmware/NAND these were found with (ASLR is
-deterministic in the emulator, so they are stable between runs).
+Everything the emulated console writes goes to journals next to your dumps,
+never into them: `<rawnand>.saved_writes.bin` (or `<nand dir>/saved_writes.bin`)
+and `BOOT0.saved_writes.bin` / `BOOT1.saved_writes.bin`. A journal only applies
+to the dump it was made for. `--fresh` starts (and stays) without them,
+`--writable` writes to the images instead (copies only), `--sd-writable`
+lets the SD card image change.
+
+A typical run of a development unit:
+
+```
+switch-lle rcm fusee.bin --sd sd.img --sd-writable --boot0 BOOT0 --boot1 BOOT1 \
+  --rawnand rawnand.bin --keys dev.keys --dev --window
+```
+
+### Network
+
+The console reaches the network through the host (a user-mode NAT, no
+drivers or admin rights needed). With `SL_NO_INTERNET=1` it stays offline:
+only the local network exists, and Nintendo's connection test (also the
+development environments' `ctest.*` names) is answered locally, so the
+console still counts as connected.
+
+| Variable | Effect |
+|---|---|
+| `SL_NO_INTERNET=1` | offline: no connections leave the host |
+| `SL_NET_TRACE=1` | log DNS queries and the console's new connections |
+| `SL_NET_PORTSCAN=1` | 20 s after DHCP, list the console's open TCP ports |
+| `SL_WIFI_LOG=1` | Wi-Fi firmware interface log |
+| `SL_WIFI_JOIN_EVENTS=1,3,0,7,87,88,16` | the events (and order) a join reports |
+| `SL_USB_LAN=1` | USB Ethernet adapter on the USB-C port (`SL_XHCI_LOG=1`, `SL_PD_LOG=1` to trace) |
+
+### Old workarounds
+
+These stopgaps were needed during bring-up (addresses are for the
+firmware they were found with). Current boots run without them.
 
 ```
 SL_VSYNC_EXTRA=5                         # increment syncpoint 5 at vblank
 SL_ALLOC_HACK=0x10d59c5ea0,0x10d59c5ec0  # overlayDisp: grow heap via svcSetHeapSize when its allocator returns NULL
 SL_RET_IF_NEG=0x10d5893120,0x3f0066a0f0  # NVN present (overlayDisp, starter): return at once for texture -1
 ```
-
-Full command used during development:
-
-```
-SL_VSYNC_EXTRA=5 SL_ALLOC_HACK=0x10d59c5ea0,0x10d59c5ec0 \
-SL_RET_IF_NEG=0x10d5893120,0x3f0066a0f0 \
-switch-lle rcm hekate.bin --sd sd.img --boot0 BOOT0.bin --boot1 BOOT1.bin \
-  --nand nand/ --firmware firmware/ --keys prod.keys \
-  --max-instr 22000000000 --fb-dump fb/s.png --fb-every 10000
-```
-
-qlaunch is reached after ~5.5 billion instructions (about 2–4 minutes at
-25–55 MIPS).
 
 ### Tracing Horizon
 
@@ -170,8 +194,18 @@ qlaunch is reached after ~5.5 billion instructions (about 2–4 minutes at
 * `--log-a64 <pc>`: log registers (and an EL0 backtrace) when a core reaches
   pc; works with the JIT. `SL_TP_DEREF=1` also dumps what x0..x4 point to.
 * `--profile`: hottest guest PCs.
-* Process asids are creation index + 7 with the dumps used here (am 0x10,
-  nvservices 0x11, nvnflinger 0x12, vi 0x13, qlaunch 0x36, overlayDisp 0x37).
+
+Lighter-weight watches through environment variables:
+
+| Variable | Effect |
+|---|---|
+| `SL_IPC_ERR=1` | every failed IPC request: process, service, command, result code (file system requests with their path, settings requests with the setting's name, `sm:GetService` with the service) |
+| `SL_IPC_ALL=<name or 0xasid>[,...]` | with `SL_IPC_ERR`: those processes' successful requests too |
+| `SL_SVC_STATE=1` | remember each thread's last system call (process names in the IPC lines; report on exit) |
+| `SL_LM_LOG=1` | what programs write to the log service (`[lm] process: text`), as Target Manager would show it |
+| `SL_DC_FLIP_LOG=1` | each shown frame's layers and how much of them is lit |
+| `SL_QUEST_FLAG=0/1` | what `set:sys` GetQuestFlag (in-store demo mode) answers |
+| `SL_RNG_SEED=<n>` | a fixed SE random number seed (default: new each start) |
 
 ## Building and running
 
@@ -234,9 +268,11 @@ Useful debugging options: `--log debug`, `--trace-bpmp`, `--trace-a64`,
 
 ### Speed
 
-BPMP code is translated to x86-64 by a block JIT (`src/jit/`) on x86-64
-hosts (Linux, other Unix, Windows), at roughly 100 million guest instructions per second.
-Translated code produces exactly the same state and device timing as the
+Code is translated to x86-64 by block JITs (`src/jit/`) on x86-64 hosts
+(Linux, other Unix, Windows): the BPMP's, the four Cortex-A57 cores' and the
+audio DSP's. A Horizon boot runs at about 50–150 million A64 instructions per
+second and reaches the HOME menu in a few minutes.
+Translated BPMP code produces exactly the same state and device timing as the
 interpreter (`--jit-verify` runs both side by side and stops at the first
 difference). `--no-jit` uses the interpreter only. Each BPMP register access
 costs `--mmio-latency` extra ticks (default 40, about 100 ns), since
@@ -273,7 +309,7 @@ touchscreen: with `--window` the left mouse button is your finger, and
 ```
 src/
   cpu/arm7/      BPMP: ARMv4T ARM + Thumb interpreter
-  jit/           BPMP block translator to x86-64 (+ code page tracking)
+  jit/           block translators to x86-64: BPMP, A57, audio DSP (+ code page tracking)
   cpu/a64/       Cortex-A57: AArch64 interpreter
     mmu.rs         stage-1 translation + TLB
     sysregs.rs     system registers, generic timer
@@ -283,6 +319,9 @@ src/
   bus.rs         physical address space + MMIO routing
   machine.rs     BPMP + 4 cores + scheduler, reset/interrupt plumbing
   loader.rs      boot modes (BootROM / RCM / AArch64)
+  nand.rs        eMMC user area built from partition files (--nand)
+  launcher.rs    the machine manager (bin/launcher.rs)
+  window/        X11 and Win32 windows
 fw/              demo firmware in C (BPMP payload + A57 image), built with clang
 tests/           end-to-end test booting the demo firmware
 ```
@@ -306,9 +345,9 @@ themselves if it is missing.
 
 ## Roadmap
 
-1. Fix the NVN window acquire problem properly (see "Current status") and
-   find the real producer of syncpoint 5, then drop the workarounds.
-2. Maxwell 3D: execute the methods qlaunch/starter use for their first frames
-   (clears, simple textured quads, shaders) well enough to see something.
-3. Display scan-out of the presented layer (`--fb-dump` / `--window`).
-4. Performance: the A64 JIT runs at 25–55 MIPS; boot to qlaunch takes minutes.
+1. Networking on development firmware: Wi-Fi past link-up, then USB
+   Ethernet.
+2. The SDEV host bridge's PC side, so SDK tools (Target Manager, log
+   output, system updates) can talk to an emulated development unit.
+3. The open bugs above (closing applications, HOME title bar text).
+4. Performance.
