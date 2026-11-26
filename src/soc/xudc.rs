@@ -8,8 +8,8 @@
 //!
 //! Modelled so far: the status registers' write-1-to-clear bits, endpoint
 //! reloads and state changes completing at once, and the port: with a
-//! cable to a PC plugged in (`cable`) and the controller enabled and
-//! running, the port connects at high speed (connect and reset done) and a
+//! cable to a PC plugged in (`cable`) and the controller enabled (the
+//! pull-up; RUN is not needed), the port connects at high speed (connect and reset done) and a
 //! port status change event goes to the event ring, with the interrupt.
 //! SL_XUDC_LOG=1 logs every register access and event.
 
@@ -39,7 +39,6 @@ const EREPHI: u32 = 0x02c;
 const EREPLO_ECS: u32 = 1 << 0;
 const EREPLO_SEGI: u32 = 1 << 1;
 const CTRL: u32 = 0x030;
-const CTRL_RUN: u32 = 1 << 0;
 const CTRL_IE: u32 = 1 << 4;
 const CTRL_ENABLE: u32 = 1 << 31;
 const ST: u32 = 0x034;
@@ -176,7 +175,9 @@ impl Xudc {
     /// posting port status change events.
     pub fn service(&mut self, ctx: &mut Ctx) {
         let ctrl = self.regs.get(CTRL);
-        let running = ctrl & CTRL_ENABLE != 0 && ctrl & CTRL_RUN != 0;
+        // ENABLE is the pull-up (what makes the PC see a device, as in
+        // Linux' tegra-xudc); Horizon sets it without RUN.
+        let running = ctrl & CTRL_ENABLE != 0;
         if self.cable && running && !self.connected {
             // The host saw the pull-up, reset the port and runs it at
             // high speed: connected, enabled, link in U0.
