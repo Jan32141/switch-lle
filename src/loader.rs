@@ -437,6 +437,16 @@ pub fn plug_usb(m: &mut Machine, plugged: bool) {
     m.bus.usb_cable(plugged);
 }
 
+/// Plug the USB-C LAN adapter in or out (SL_USB_LAN): the USB-PD
+/// controller reports it and alerts the console.
+pub fn plug_lan_adapter(m: &mut Machine, plugged: bool) {
+    if let Some(pd) = m.bus.dev.i2c[0].devices.get_mut(&crate::soc::i2c::BM92T_ADDR) {
+        pd.plug_adapter(plugged);
+    }
+    m.bus.dev.update_pd();
+    m.bus.dev.update_gpio_irqs();
+}
+
 /// Attach (or detach) the right or left Joy-Con: its rail detect line (H6
 /// right, E6 left, active low) and the UART it talks on (B right, C left).
 pub fn attach_joycon(m: &mut Machine, right: bool, attached: bool) {

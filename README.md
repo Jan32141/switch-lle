@@ -170,7 +170,7 @@ console still counts as connected.
 | `SL_NET_PORTSCAN=1` | 20 s after DHCP, list the console's open TCP ports |
 | `SL_WIFI_LOG=1` | Wi-Fi firmware interface log |
 | `SL_WIFI_JOIN_EVENTS=1,3,0,7,87,88,16` | the events (and order) a join reports |
-| `SL_USB_LAN=1` | USB Ethernet adapter on the USB-C port (`SL_XHCI_LOG=1`, `SL_PD_LOG=1` to trace) |
+| `SL_USB_LAN=1` | USB Ethernet adapter on the USB-C port (`SL_XHCI_LOG=1`, `SL_PD_LOG=1` to trace); `SL_USB_LAN_AT=<ms>` plugs it in at that emulated time instead of at power-on |
 
 ### Old workarounds
 

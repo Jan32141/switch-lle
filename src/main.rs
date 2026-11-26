@@ -910,6 +910,7 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
     // The game card image the menu inserts (from --gamecard or chosen).
     let mut gamecard_path = o.cfg.gamecard.clone();
     let mut gamecard_picker = None;
+    let mut lan_plug_at = switch_lle::soc::i2c::lan_plug_at_ms().filter(|_| switch_lle::log::flag("SL_USB_LAN", false));
     let mut usb_script: Vec<(u64, bool)> = std::env::var("SL_USB_AT")
         .map(|v| {
             v.split(',')
@@ -1089,6 +1090,11 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
             }
             switch_lle::loader::plug_usb(m, plugged);
             usb_script.remove(0);
+        }
+        // SL_USB_LAN_AT=<ms>: plug the LAN adapter in then (a plug event).
+        if lan_plug_at.is_some_and(|at| now_ms >= at) {
+            lan_plug_at = None;
+            switch_lle::loader::plug_lan_adapter(m, true);
         }
         m.bus.usb_poll();
         while let Some((at, file)) = gamecard_script.first().cloned() {

@@ -61,6 +61,9 @@ pub trait I2cDevice {
     fn set_reset(&mut self, _held: bool) {}
     /// USB-PD controllers: a USB-C cable to a PC plugged in or out.
     fn plug_usb(&mut self, _plugged: bool) {}
+    /// USB-PD controllers: a USB-C device (the LAN adapter) plugged in or
+    /// out, the console being the host and powering it.
+    fn plug_adapter(&mut self, _plugged: bool) {}
     /// Whether the chip drives its (active low) alert output.
     fn alert(&self) -> bool {
         false
@@ -241,13 +244,28 @@ impl Bm92t {
         // SL_USB_LAN=1: a USB-C adapter with the LAN chip is plugged in from
         // the start, the console being the host (SL_USB_LAN_DR picks the
         // data role value, 2 = DFP by default).
-        if crate::log::flag("SL_USB_LAN", false) {
-            let dr = std::env::var("SL_USB_LAN_DR").ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(2) & 3;
-            chip.regs[BM92T_STATUS1] = STATUS1_INSERT | dr << STATUS1_DR_SHIFT | STATUS1_SRC_MODE;
-            crate::info!("USB-C: a USB device (adapter) is plugged in, the console is the host (STATUS1 {:#06x})", chip.regs[BM92T_STATUS1]);
+        // With SL_USB_LAN_AT=<ms> it is plugged in later instead, as a plug
+        // event (alert) at that emulated time.
+        let mut pd = Bm92t { chip, held: false, alert: false };
+        if crate::log::flag("SL_USB_LAN", false) && lan_plug_at_ms().is_none() {
+            pd.chip.regs[BM92T_STATUS1] = adapter_status1();
+            crate::info!("USB-C: a USB device (adapter) is plugged in, the console is the host (STATUS1 {:#06x})", pd.chip.regs[BM92T_STATUS1]);
         }
-        Bm92t { chip, held: false, alert: false }
+        pd
     }
+}
+
+/// SL_USB_LAN_AT=<ms>: when the LAN adapter is plugged in (emulated
+/// milliseconds); unset or 0: from the start.
+pub fn lan_plug_at_ms() -> Option<u64> {
+    std::env::var("SL_USB_LAN_AT").ok().and_then(|v| v.trim().parse().ok()).filter(|&ms| ms > 0)
+}
+
+/// STATUS1 with the adapter in: inserted, the data role (SL_USB_LAN_DR, 2 =
+/// DFP by default) and source mode.
+fn adapter_status1() -> u16 {
+    let dr = std::env::var("SL_USB_LAN_DR").ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(2) & 3;
+    STATUS1_INSERT | dr << STATUS1_DR_SHIFT | STATUS1_SRC_MODE
 }
 
 impl Bm92t {
@@ -307,6 +325,18 @@ impl I2cDevice for Bm92t {
 
     fn plug_usb(&mut self, plugged: bool) {
         self.plug_pc(plugged);
+    }
+
+    fn plug_adapter(&mut self, plugged: bool) {
+        let keep = self.chip.regs[BM92T_STATUS1] & (7 << 4);
+        self.chip.regs[BM92T_STATUS1] = keep | if plugged { adapter_status1() } else { 0 };
+        self.chip.regs[BM92T_ALERT_STATUS as usize] |= ALERT_PLUGPULL;
+        self.alert = true;
+        crate::info!(
+            "USB-C: USB device (adapter) {} (STATUS1 {:#06x})",
+            if plugged { "plugged in, the console is the host" } else { "pulled out" },
+            self.chip.regs[BM92T_STATUS1]
+        );
     }
 
     fn set_reset(&mut self, held: bool) {
@@ -687,5 +717,14 @@ mod tests {
         pd.write(&[BM92T_ALERT_STATUS], &mut ctx);
         pd.read(&mut v, &mut ctx);
         assert!(!pd.alert());
+        // The LAN adapter plugged in later: a plug alert, then the status.
+        pd.plug_adapter(true);
+        assert!(pd.alert());
+        pd.write(&[BM92T_ALERT_STATUS], &mut ctx);
+        pd.read(&mut v, &mut ctx);
+        assert_eq!(u16::from_le_bytes(v) & ALERT_PLUGPULL, ALERT_PLUGPULL);
+        pd.write(&[BM92T_STATUS1 as u8], &mut ctx);
+        pd.read(&mut v, &mut ctx);
+        assert_eq!(u16::from_le_bytes(v) & !(7 << 4), STATUS1_INSERT | 2 << STATUS1_DR_SHIFT | STATUS1_SRC_MODE);
     }
 }
