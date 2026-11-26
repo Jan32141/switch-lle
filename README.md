@@ -131,8 +131,6 @@ Known problems:
 
 * **Wi-Fi on development firmware** stops after the link comes up: the
   console never sends its first packet (retail firmware connects).
-* **USB Ethernet** (`SL_USB_LAN=1`): the system has not touched the xHCI
-  controller yet; the USB-C fix that should let it do so is untested.
 * Closing an application with X and confirming loops without closing it.
 * The HOME menu's title bar text was missing (possibly fixed by the 2D
   engine; not checked yet).
@@ -171,6 +169,11 @@ console still counts as connected.
 | `SL_WIFI_LOG=1` | Wi-Fi firmware interface log |
 | `SL_WIFI_JOIN_EVENTS=1,3,0,7,87,88,16` | the events (and order) a join reports |
 | `SL_USB_LAN=1` | USB Ethernet adapter on the USB-C port (`SL_XHCI_LOG=1`, `SL_PD_LOG=1` to trace); `SL_USB_LAN_AT=<ms>` plugs it in at that emulated time instead of at power-on |
+
+**Wired LAN works** on development firmware: with `SL_USB_LAN=1
+SL_USB_LAN_AT=40000` the adapter is plugged in 40 s after start, the
+system brings up its USB host, and System Settings → Internet shows a
+wired connection with an address from the emulator (`10.13.37.x`).
 
 ### Old workarounds
 
@@ -347,8 +350,7 @@ themselves if it is missing.
 
 ## Roadmap
 
-1. Networking on development firmware: Wi-Fi past link-up, then USB
-   Ethernet.
+1. Wi-Fi on development firmware past link-up (wired LAN works).
 2. The SDEV host bridge's PC side, so SDK tools (Target Manager, log
    output, system updates) can talk to an emulated development unit.
 3. The open bugs above (closing applications, HOME title bar text).
