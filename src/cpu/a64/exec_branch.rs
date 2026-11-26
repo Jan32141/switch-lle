@@ -225,14 +225,24 @@ impl Core {
                         }
                         false
                     }).collect();
+                    let mut texts = Vec::new();
                     for (a, n) in bufs {
                         // A file system request's path or a setting's name,
                         // when the in buffer holds text.
                         let b = self.read_el0_bytes(bus, a, n.min(0x301) as usize);
                         let text: Vec<u8> = b.iter().take_while(|&&c| c != 0).copied().collect();
                         if !text.is_empty() && text.iter().all(|&c| (0x20..0x7f).contains(&c)) {
-                            super::ipcnames::err_watch_annotate(asid, self.tpidrro_el0, &String::from_utf8_lossy(&text));
+                            let t = String::from_utf8_lossy(&text).into_owned();
+                            super::ipcnames::err_watch_annotate(asid, self.tpidrro_el0, &t);
+                            texts.push(t);
                         }
+                    }
+                    // SL_SETTING: GetSettingsItemValue(name, key) to answer.
+                    if texts.len() == 2
+                        && !super::ipcnames::setting_overrides().is_empty()
+                        && super::ipcnames::pending_label(asid, self.tpidrro_el0).is_some_and(|l| l.starts_with("set:sys#38 "))
+                    {
+                        super::ipcnames::setting_request(asid, self.tpidrro_el0, &full, &texts[0], &texts[1]);
                     }
                 }
                 // SL_TRACE_SVC=<process name or asid>:<svc>[:<count>[:calls]]: from

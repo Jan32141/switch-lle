@@ -18,7 +18,7 @@ static ERR_WATCH: Mutex<Option<HashMap<(u64, u64), String>>> = Mutex::new(None);
 /// SL_SVC_STATE=1 for process and service names).
 pub fn err_watch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::log::flag("SL_IPC_ERR", false) || quest_override().is_some() || lm_log())
+    *ON.get_or_init(|| crate::log::flag("SL_IPC_ERR", false) || quest_override().is_some() || lm_log() || !setting_overrides().is_empty())
 }
 
 /// SL_LM_LOG=1: print what programs send to the log service (lm), as a
@@ -107,6 +107,75 @@ pub fn quest_override() -> Option<bool> {
 /// The request the thread at `tls_addr` awaits the reply to, if watched.
 pub fn pending_label(asid: u64, tls_addr: u64) -> Option<String> {
     ERR_WATCH.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&(asid, tls_addr)).cloned()
+}
+
+/// SL_SETTING=<name>!<key>=<value>[,...]: what set:sys GetSettingsItemValue
+/// answers for these settings, whatever the console has (or lacks).
+/// Values: `u8!0x1`, `u16!..`, `u32!..`, `u64!..` (little endian) or
+/// `str!text` / plain text (NUL terminated).
+pub fn setting_overrides() -> &'static [(String, String, Vec<u8>)] {
+    static V: std::sync::OnceLock<Vec<(String, String, Vec<u8>)>> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("SL_SETTING").map(|v| parse_setting_overrides(&v)).unwrap_or_default())
+}
+
+fn parse_setting_overrides(spec: &str) -> Vec<(String, String, Vec<u8>)> {
+    let mut out = Vec::new();
+    for item in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((path, value)) = item.split_once('=') else { continue };
+        let Some((name, key)) = path.split_once('!') else { continue };
+        let num = |v: &str, n: usize| {
+            let v = v.trim();
+            let x = match v.strip_prefix("0x") {
+                Some(h) => u64::from_str_radix(h, 16).ok(),
+                None => v.parse().ok(),
+            };
+            x.map(|x| x.to_le_bytes()[..n].to_vec())
+        };
+        let bytes = match value.split_once('!') {
+            Some(("u8", v)) => num(v, 1),
+            Some(("u16", v)) => num(v, 2),
+            Some(("u32", v)) => num(v, 4),
+            Some(("u64", v)) => num(v, 8),
+            Some(("str", v)) => Some([v.as_bytes(), &[0]].concat()),
+            _ => Some([value.as_bytes(), &[0]].concat()),
+        };
+        if let Some(b) = bytes {
+            out.push((name.trim().to_string(), key.trim().to_string(), b));
+        }
+    }
+    out
+}
+
+/// GetSettingsItemValue requests to answer: (asid, TLS) -> (out buffer,
+/// its size, the value, "name!key").
+static SETTING_PENDING: Mutex<Option<HashMap<(u64, u64), (u64, u64, Vec<u8>, String)>>> = Mutex::new(None);
+
+/// A set:sys GetSettingsItemValue (command 38) for `name` / `key` is pending
+/// on this thread: if SL_SETTING overrides it, remember where to answer.
+pub fn setting_request(asid: u64, tls_addr: u64, tls: &[u8], name: &str, key: &str) {
+    let Some((_, _, v)) = setting_overrides().iter().find(|(n, k, _)| n == name && k == key) else { return };
+    let Some(&(out, size)) = buffers(&words(tls)).1.first() else { return };
+    SETTING_PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert((asid, tls_addr), (out, size, v.clone(), format!("{}!{}", name, key)));
+}
+
+/// The pending override for this thread's request, if any.
+pub fn take_setting_request(asid: u64, tls_addr: u64) -> Option<(u64, u64, Vec<u8>, String)> {
+    SETTING_PENDING.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&(asid, tls_addr))
+}
+
+/// Rewrite a CMIF reply as a success carrying `data` (u64 words) as its
+/// output; returns the byte offset and new bytes to write back.
+pub fn success_reply(tls: &[u8], data: &[u8]) -> Option<(usize, Vec<u8>)> {
+    let w = words(tls);
+    let i = w.iter().position(|&v| v == 0x4f43_4653)?;
+    let mut b = tls.get(i * 4..(i + 4) * 4)?.to_vec();
+    b[8..12].copy_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(data);
+    Some((i * 4, b))
 }
 
 /// Where a successful CMIF reply's output data starts in TLS (byte offset).
@@ -415,6 +484,14 @@ mod tests {
         // GetSettingsItemValue: two X buffers (name at 0x1000, key at 0x2000).
         let req = [4 | 2 << 16, 8, 0x10 << 16, 0x1000, 0x40 << 16, 0x2000, 0x4943_4653, 0, 38, 0];
         assert_eq!(super::err_watch_request(0x78, 0x9000, 0x2222, &words(&req)), vec![(0x1000, 0x10), (0x2000, 0x40)]);
+    }
+
+    #[test]
+    fn setting_overrides_are_parsed() {
+        let v = super::parse_setting_overrides("bsp0!tm_transport=usb, a!b=u32!0x10,c!d=str!x");
+        assert_eq!(v[0], ("bsp0".into(), "tm_transport".into(), b"usb\0".to_vec()));
+        assert_eq!(v[1].2, vec![0x10, 0, 0, 0]);
+        assert_eq!(v[2].2, b"x\0".to_vec());
     }
 
     #[test]

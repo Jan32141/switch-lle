@@ -633,6 +633,25 @@ impl Core {
             let asid = self.ttbr0[1] >> 48;
             let msg = ipcnames::err_watch_message(asid, self.tpidrro_el0);
             let mut b = self.read_el0_bytes(bus, msg, 0x40);
+            // SL_SETTING: answer GetSettingsItemValue with the given value.
+            if let Some((out, size, v, what)) = ipcnames::take_setting_request(asid, self.tpidrro_el0) {
+                let n = v.len().min(size as usize);
+                let mut ok = self.x[0] == 0;
+                for (i, &byte) in v[..n].iter().enumerate() {
+                    match self.translate_raw(bus, out + i as u64, mmu::Access::Write, 0) {
+                        Ok(pa) => ok &= bus.mem.write_bytes(pa, &[byte]),
+                        Err(_) => ok = false,
+                    }
+                }
+                if let (true, Some((o, bytes))) = (ok, ipcnames::success_reply(&b, &(n as u64).to_le_bytes())) {
+                    if let Ok(pa) = self.translate_raw(bus, msg + o as u64, mmu::Access::Write, 0) {
+                        bus.mem.write_bytes(pa, &bytes);
+                        let end = (o + bytes.len()).min(b.len());
+                        b[o..end].copy_from_slice(&bytes[..end - o]);
+                        crate::info!("SL_SETTING: {}'s {} answered {:02x?}", svcstate::name_of(asid).trim(), what, &v[..n]);
+                    }
+                }
+            }
             if let Some(v) = ipcnames::quest_override() {
                 let quest = ipcnames::pending_label(asid, self.tpidrro_el0).is_some_and(|l| l.starts_with("set:sys") && l.ends_with("#47"));
                 if let (true, 0, Some(o)) = (quest, self.x[0], ipcnames::reply_data_offset(&b)) {
