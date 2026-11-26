@@ -228,6 +228,11 @@ const STATUS1_DR_SHIFT: u16 = 8;
 const STATUS1_SRC_MODE: u16 = 1 << 12;
 /// ALERT_STATUS: plug inserted or pulled.
 const ALERT_PLUGPULL: u16 = 1 << 3;
+/// ALERT_STATUS: a device to power (OTG) was plugged in.
+const ALERT_SRC_PLUGIN: u16 = 1 << 13;
+const BM92T_STATUS2: usize = 0x04;
+/// STATUS2: an OTG device (the console powers it) is inserted.
+const STATUS2_OTG_INSERT: u16 = 1 << 13;
 /// ALERT_STATUS: a command written to COMMAND finished.
 const ALERT_CMD_DONE: u16 = 1 << 2;
 const BM92T_COMMAND: u8 = 0x05;
@@ -249,6 +254,7 @@ impl Bm92t {
         let mut pd = Bm92t { chip, held: false, alert: false };
         if crate::log::flag("SL_USB_LAN", false) && lan_plug_at_ms().is_none() {
             pd.chip.regs[BM92T_STATUS1] = adapter_status1();
+            pd.chip.regs[BM92T_STATUS2] = STATUS2_OTG_INSERT;
             crate::info!("USB-C: a USB device (adapter) is plugged in, the console is the host (STATUS1 {:#06x})", pd.chip.regs[BM92T_STATUS1]);
         }
         pd
@@ -330,12 +336,16 @@ impl I2cDevice for Bm92t {
     fn plug_adapter(&mut self, plugged: bool) {
         let keep = self.chip.regs[BM92T_STATUS1] & (7 << 4);
         self.chip.regs[BM92T_STATUS1] = keep | if plugged { adapter_status1() } else { 0 };
-        self.chip.regs[BM92T_ALERT_STATUS as usize] |= ALERT_PLUGPULL;
+        // A real BM92T marks an OTG device in STATUS2 and with its own alert
+        // bit (as the switchroot kernel's driver reads them).
+        self.chip.regs[BM92T_STATUS2] = if plugged { STATUS2_OTG_INSERT } else { 0 };
+        self.chip.regs[BM92T_ALERT_STATUS as usize] |= ALERT_PLUGPULL | if plugged { ALERT_SRC_PLUGIN } else { 0 };
         self.alert = true;
         crate::info!(
-            "USB-C: USB device (adapter) {} (STATUS1 {:#06x})",
+            "USB-C: USB device (adapter) {} (STATUS1 {:#06x}, STATUS2 {:#06x})",
             if plugged { "plugged in, the console is the host" } else { "pulled out" },
-            self.chip.regs[BM92T_STATUS1]
+            self.chip.regs[BM92T_STATUS1],
+            self.chip.regs[BM92T_STATUS2]
         );
     }
 
@@ -722,7 +732,10 @@ mod tests {
         assert!(pd.alert());
         pd.write(&[BM92T_ALERT_STATUS], &mut ctx);
         pd.read(&mut v, &mut ctx);
-        assert_eq!(u16::from_le_bytes(v) & ALERT_PLUGPULL, ALERT_PLUGPULL);
+        assert_eq!(u16::from_le_bytes(v), ALERT_PLUGPULL | ALERT_SRC_PLUGIN);
+        pd.write(&[BM92T_STATUS2 as u8], &mut ctx);
+        pd.read(&mut v, &mut ctx);
+        assert_eq!(u16::from_le_bytes(v), STATUS2_OTG_INSERT);
         pd.write(&[BM92T_STATUS1 as u8], &mut ctx);
         pd.read(&mut v, &mut ctx);
         assert_eq!(u16::from_le_bytes(v) & !(7 << 4), STATUS1_INSERT | 2 << STATUS1_DR_SHIFT | STATUS1_SRC_MODE);
