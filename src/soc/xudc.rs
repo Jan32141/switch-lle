@@ -260,9 +260,9 @@ impl Xudc {
     /// event for each that asks for one (IOC).
     fn run_ring(&mut self, ctx: &mut Ctx, ep: u32) {
         let (mut deq, mut dcs) = self.ep_deq(ctx, ep);
-        // The device context index is (endpoint << 1) | dir_in; its low
-        // bit is the direction for dedicated endpoints. EP0 (index 1) uses
-        // each data-stage TRB's own direction bit.
+        // The endpoint index is (endpoint << 1) | dir_in, EP0 being index 0
+        // (as in Linux' tegra-xudc); the low bit is the direction for
+        // dedicated endpoints. EP0 uses each data-stage TRB's own direction.
         for _ in 0..256 {
             let mut raw = [0u8; 16];
             ctx.dma_read(deq, &mut raw);
@@ -291,7 +291,7 @@ impl Xudc {
                     // Device -> host: collect the bytes for a host bridge.
                     let mut buf = vec![0u8; len];
                     ctx.dma_read(ptr, &mut buf);
-                    if ep == 1 {
+                    if ep == 0 {
                         self.ep0_in.extend_from_slice(&buf);
                     }
                     self.in_data.extend_from_slice(&buf);
@@ -309,7 +309,7 @@ impl Xudc {
                     ep, deq, ty, len, if dir_in { "IN" } else { "OUT" }, residual
                 );
             }
-            if ep == 1 && ty == TRB_STATUS_STAGE {
+            if ep == 0 && ty == TRB_STATUS_STAGE {
                 self.ep0_done = true;
             }
             if control & (1 << 5) != 0 {
@@ -560,7 +560,8 @@ impl Mmio for Xudc {
             EP_HALT | EP_PAUSE => {
                 // Halting EP0 (device context index 1) stalls the
                 // control transfer.
-                if off == EP_HALT && val & 2 != 0 {
+                // EP0 (index 0) halted: the console stalls the request.
+                if off == EP_HALT && val & 1 != 0 && self.regs.get(EP_HALT) & 1 == 0 {
                     self.ep0_stalled = true;
                 }
                 // A halt or pause takes effect at once and reports the
@@ -636,12 +637,12 @@ mod tests {
         x.regs.set(ERST0BALO, erst as u32);
         x.regs.set(ERSTSZ, 16);
         x.regs.set(EREPLO, erst as u32 | EREPLO_ECS);
-        // Endpoint context array at 0x80002000; EP0 = index 1.
+        // Endpoint context array at 0x80002000; EP0 = index 0.
         let ecp = DRAM_BASE + 0x2000;
         x.regs.set(ECPLO, ecp as u32);
         // EP0's transfer ring at 0x80003000, cycle 1.
         let ring = DRAM_BASE + 0x3000;
-        ctx.dma_write(ecp + EP_CTX_SIZE + 8, &(ring as u32 | 1).to_le_bytes());
+        ctx.dma_write(ecp + 8, &(ring as u32 | 1).to_le_bytes());
 
         // Host SETUP: GET_DESCRIPTOR(device), wLength 18.
         x.host_setup(&mut ctx, [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 18, 0x00]);
@@ -668,7 +669,7 @@ mod tests {
         ctx.dma_write(ring + 16, &trb(0, 0, TRB_STATUS_STAGE, false));
 
         // Ring EP0's doorbell (device context index 1).
-        x.write(DB, 1 << 8, &mut ctx);
+        x.write(DB, 1 << 16, &mut ctx);
 
         // The device's descriptor reached the host-facing buffer.
         assert_eq!(x.in_data, desc);
@@ -727,7 +728,7 @@ mod tests {
         let ecp = DRAM_BASE + 0x2000;
         x.regs.set(ECPLO, ecp as u32);
         let ring = DRAM_BASE + 0x3000;
-        ctx.dma_write(ecp + EP_CTX_SIZE + 8, &(ring as u32 | 1).to_le_bytes());
+        ctx.dma_write(ecp + 8, &(ring as u32 | 1).to_le_bytes());
 
         x.out_data.extend([0xaa, 0xbb, 0xcc]);
         let buf = DRAM_BASE + 0x4000;
@@ -737,7 +738,7 @@ mod tests {
         let ctrl: u32 = 1 | 1 << 5 | TRB_DATA_STAGE << 10; // OUT (dir bit clear)
         t[12..16].copy_from_slice(&ctrl.to_le_bytes());
         ctx.dma_write(ring, &t);
-        x.write(DB, 1 << 8, &mut ctx);
+        x.write(DB, 1 << 16, &mut ctx);
 
         assert_eq!(rd(&mut ctx, buf, 3), vec![0xaa, 0xbb, 0xcc]);
         // Transfer event residual: 8 asked, 3 supplied -> 5.
