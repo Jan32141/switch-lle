@@ -142,6 +142,11 @@ const MBOX_DEST_FALC: u32 = 1 << 27;
 const MBOX_DEST_SMI: u32 = 1 << 28;
 const MBOX_INT_EN: u32 = 1 << 31;
 /// Mailbox message types: acknowledge, negative acknowledge.
+/// XUSB_CFG_ARU_SMI_INTR: the mailbox interrupt's status; bit 3 is set
+/// while the firmware's message waits, written back (1 clears) to
+/// acknowledge, which drops the interrupt line. Bit 1: firmware hang.
+const ARU_SMI_INTR: u32 = 0x428;
+const SMI_INTR_EN: u32 = 1 << 3;
 const MBOX_ACK: u32 = 128;
 const MBOX_NAK: u32 = 129;
 /// XUSB_CFG_ARU_C11_CSBRANGE (page) and the CSB window.
@@ -954,6 +959,7 @@ impl Xhci {
         }
         self.fpci.set(MBOX_DATA_OUT, MBOX_ACK << 24 | (msg & 0xff_ffff));
         self.fpci.set(MBOX_CMD, (val & !MBOX_DEST_FALC) | MBOX_DEST_SMI | MBOX_INT_EN);
+        self.fpci.set(ARU_SMI_INTR, self.fpci.get(ARU_SMI_INTR) | SMI_INTR_EN);
         self.mbox_irq = true;
     }
 
@@ -992,6 +998,13 @@ impl Mmio for Xhci {
                 match c {
                     0 => {}
                     MBOX_CMD => self.mbox_write(val),
+                    ARU_SMI_INTR => {
+                        let v = self.fpci.get(c) & !val;
+                        self.fpci.set(c, v);
+                        if v & SMI_INTR_EN == 0 {
+                            self.mbox_irq = false;
+                        }
+                    }
                     MBOX_OWNER => self.fpci.set(c, val),
                     c if (CSB_WINDOW..CSB_WINDOW + 0x200).contains(&c) => {
                         let a = self.csb_addr(c);
@@ -1468,5 +1481,10 @@ mod tests {
         x.write(FPCI + MBOX_CMD, MBOX_INT_EN | MBOX_DEST_FALC, &mut ctx);
         assert!(x.mbox_interrupt_line());
         assert_eq!(x.read(FPCI + MBOX_DATA_OUT, &mut ctx), MBOX_ACK << 24 | 0x1234);
+        // The interrupt handler acknowledges by writing the status back.
+        let st = x.read(FPCI + ARU_SMI_INTR, &mut ctx);
+        assert_eq!(st & SMI_INTR_EN, SMI_INTR_EN);
+        x.write(FPCI + ARU_SMI_INTR, st, &mut ctx);
+        assert!(!x.mbox_interrupt_line());
     }
 }
