@@ -206,6 +206,9 @@ pub struct Xhci {
     slots: Vec<Option<Slot>>,
     /// The firmware mailbox interrupt.
     mbox_irq: bool,
+    /// Context size the driver uses (32 as HCCPARAMS1 says, or 64 bytes:
+    /// seen in the first Address Device's input context).
+    cs: u64,
 }
 
 impl Xhci {
@@ -225,6 +228,7 @@ impl Xhci {
             devices: (0..NUM_PORTS).map(|_| None).collect(),
             slots: (0..=MAX_SLOTS).map(|_| None).collect(),
             mbox_irq: false,
+            cs: 32,
         };
         x.reset();
         x
@@ -442,10 +446,25 @@ impl Xhci {
                 let drop = Self::rd32(ctx, ptr);
                 let add = Self::rd32(ctx, ptr + 4);
                 let deconfigure = ty == TRB_CONFIGURE_EP && t[3] & (1 << 9) != 0;
+                if ty == TRB_ADDRESS_DEVICE {
+                    // A driver using 64-byte contexts leaves the rest of the
+                    // input control context zero and puts the slot context
+                    // (with its root port) at +64.
+                    let mut gap = [0u8; 32];
+                    ctx.dma_read(ptr + 32, &mut gap);
+                    let mut sc64 = [0u8; 32];
+                    ctx.dma_read(ptr + 64, &mut sc64);
+                    let cs = if gap.iter().all(|&b| b == 0) && (1..=NUM_PORTS as u8).contains(&sc64[6]) { 64 } else { 32 };
+                    if cs != self.cs {
+                        crate::info!("xHCI: the driver uses {}-byte contexts", cs);
+                        self.cs = cs;
+                    }
+                }
+                let cs = self.cs;
                 let slot = self.slots[slot_id].as_mut().unwrap();
                 if ty == TRB_ADDRESS_DEVICE || add & 1 != 0 {
                     let mut sc = [0u8; 32];
-                    ctx.dma_read(ptr + 32, &mut sc);
+                    ctx.dma_read(ptr + cs, &mut sc);
                     if ty == TRB_ADDRESS_DEVICE {
                         slot.port = sc[6] as usize;
                     }
@@ -459,7 +478,7 @@ impl Xhci {
                         slot.rings[dci] = None;
                         slot.waiting[dci] = false;
                         if out != 0 {
-                            ctx.dma_write(out + 32 * dci as u64, &[0u8; 32]);
+                            ctx.dma_write(out + cs * dci as u64, &[0u8; 32]);
                         }
                     }
                     let added = add >> dci & 1 != 0 || ty == TRB_ADDRESS_DEVICE && dci == 1;
@@ -467,7 +486,7 @@ impl Xhci {
                         continue;
                     }
                     let mut ec = [0u8; 32];
-                    ctx.dma_read(ptr + 32 + 32 * dci as u64, &mut ec);
+                    ctx.dma_read(ptr + cs + cs * dci as u64, &mut ec);
                     if ty != TRB_EVALUATE_CTX {
                         let lo = u64::from_le_bytes(ec[8..16].try_into().unwrap());
                         slot.rings[dci] = Some(Ring { deq: lo & !0xf, cycle: lo & 1 != 0 });
@@ -476,7 +495,7 @@ impl Xhci {
                         ec[0] = (ec[0] & !7) | 1;
                     }
                     if out != 0 {
-                        ctx.dma_write(out + 32 * dci as u64, &ec);
+                        ctx.dma_write(out + cs * dci as u64, &ec);
                     }
                 }
                 if out != 0 {
@@ -507,7 +526,7 @@ impl Xhci {
                 // Endpoint state: stopped.
                 let out = self.dcbaa_entry(ctx, slot_id);
                 if out != 0 {
-                    let a = out + 32 * dci as u64;
+                    let a = out + self.cs * dci as u64;
                     let v = (Self::rd32(ctx, a) & !7) | 3;
                     Self::wr32(ctx, a, v);
                 }
@@ -522,7 +541,7 @@ impl Xhci {
                 }
                 let out = self.dcbaa_entry(ctx, slot_id);
                 if out != 0 {
-                    let a = out + 32 * dci as u64;
+                    let a = out + self.cs * dci as u64;
                     ctx.dma_write(a + 8, &raw.to_le_bytes());
                 }
                 ok(slot_id)
@@ -703,6 +722,17 @@ impl Xhci {
             }
             let complete = trbs.last().is_some_and(|(_, t)| matches!((t[3] >> 10) & 0x3f, TRB_STATUS | TRB_NOOP));
             if !complete {
+                if self.log {
+                    let t = Self::read_trb(ctx, ring.deq);
+                    crate::info!(
+                        "xHCI: slot {} EP0: no complete request at {:#x} (cycle {}, {} TRBs, first {:08x?})",
+                        slot,
+                        ring.deq,
+                        ring.cycle as u8,
+                        trbs.len(),
+                        t
+                    );
+                }
                 return;
             }
             let first = trbs[0].1;
@@ -1333,6 +1363,15 @@ mod tests {
     /// discover and receives the router's offer.
     #[test]
     fn a_driver_gets_a_dhcp_offer_through_the_usb_adapter() {
+        dhcp_through_the_adapter(32);
+    }
+
+    #[test]
+    fn a_driver_with_64_byte_contexts_works_too() {
+        dhcp_through_the_adapter(64);
+    }
+
+    fn dhcp_through_the_adapter(cs: u64) {
         let mut m = mem();
         let clock = Clock { ticks: 0, ticks_per_us: 1 };
         let mut sig = Signals::default();
@@ -1380,8 +1419,8 @@ mod tests {
         ctx.dma_write(dcbaa + 8, &out_ctx.to_le_bytes());
         // Input: add slot + EP0; slot ctx root port; EP0 ring.
         ctx.dma_write(in_ctx + 4, &3u32.to_le_bytes());
-        ctx.dma_write(in_ctx + 32 + 4, &((port as u32) << 16).to_le_bytes());
-        ctx.dma_write(in_ctx + 64 + 8, &(ep0 | 1).to_le_bytes());
+        ctx.dma_write(in_ctx + cs + 4, &((port as u32) << 16).to_le_bytes());
+        ctx.dma_write(in_ctx + 2 * cs + 8, &(ep0 | 1).to_le_bytes());
         let e = h.command(&mut x, &mut ctx, in_ctx, TRB_ADDRESS_DEVICE << 10 | slot << 24);
         assert_eq!(e[2] >> 24, CC_SUCCESS);
         assert_eq!(rd(&mut ctx, out_ctx + 12, 4)[3] >> 3, 2, "slot addressed");
@@ -1407,8 +1446,8 @@ mod tests {
 
         // Configure the bulk endpoints (IN 0x82 = DCI 5, OUT 0x03 = DCI 6).
         ctx.dma_write(in_ctx + 4, &((1u32 << 5) | (1 << 6) | 1).to_le_bytes());
-        ctx.dma_write(in_ctx + 32 + 32 * 5 + 8, &(bin | 1).to_le_bytes());
-        ctx.dma_write(in_ctx + 32 + 32 * 6 + 8, &(bout | 1).to_le_bytes());
+        ctx.dma_write(in_ctx + cs + cs * 5 + 8, &(bin | 1).to_le_bytes());
+        ctx.dma_write(in_ctx + cs + cs * 6 + 8, &(bout | 1).to_le_bytes());
         let e = h.command(&mut x, &mut ctx, in_ctx, TRB_CONFIGURE_EP << 10 | slot << 24);
         assert_eq!(e[2] >> 24, CC_SUCCESS);
 
