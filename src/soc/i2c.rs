@@ -226,6 +226,9 @@ const STATUS1_DR_UFP: u16 = 1 << 8;
 /// mode (the console powers VBUS), as with a USB-C adapter (OTG).
 const STATUS1_DR_SHIFT: u16 = 8;
 const STATUS1_SRC_MODE: u16 = 1 << 12;
+/// STATUS1: 5 V on VBUS; the console takes power as a sink.
+const STATUS1_VSAFE: u16 = 1 << 10;
+const STATUS1_SPDSNK: u16 = 1 << 14;
 /// ALERT_STATUS: plug inserted or pulled.
 const ALERT_PLUGPULL: u16 = 1 << 3;
 /// ALERT_STATUS: a device to power (OTG) was plugged in.
@@ -279,7 +282,9 @@ impl Bm92t {
     /// sink without a PD contract) or pull it out, and raise an alert.
     pub fn plug_pc(&mut self, plugged: bool) {
         let keep = self.chip.regs[BM92T_STATUS1] & (7 << 4);
-        self.chip.regs[BM92T_STATUS1] = keep | if plugged { STATUS1_INSERT | STATUS1_DR_UFP } else { 0 };
+        // A PC powers the port: 5 V on VBUS (VSAFE) and the console as the
+        // sink (SPDSNK), as the switchroot kernel's driver reads them.
+        self.chip.regs[BM92T_STATUS1] = keep | if plugged { STATUS1_INSERT | STATUS1_DR_UFP | STATUS1_VSAFE | STATUS1_SPDSNK } else { 0 };
         self.chip.regs[BM92T_ALERT_STATUS as usize] |= ALERT_PLUGPULL;
         self.alert = true;
         crate::info!("USB-C: cable to a PC {}", if plugged { "plugged in" } else { "pulled out" });
