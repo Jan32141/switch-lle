@@ -35,8 +35,9 @@ Start the emulator with SL_TM_PORT=<port> (and the dev kit on USB), then:
     switch-lle-tm [--port N] send <hex> [...]   send bytes (e.g. 01020304), show replies
     switch-lle-tm [--port N] file <path>        send a file's bytes, show replies
     switch-lle-tm [--port N] hello              say hello to tma (service 0xcd5ed1b8), show its answer
-    switch-lle-tm [--port N] packet <service> [command] [body hex]
-                                                a tma packet to a service (name or hex id)
+    switch-lle-tm [--port N] [--task T] packet <service> [command] [body hex]
+                                                a tma packet to a service (name or hex id),
+                                                with task id T (default 1)
     switch-lle-tm services                      the services tma has, with their ids
     switch-lle-tm [--port N] beacon [version]   ask the console who it is (BeaconQuery)
     switch-lle-tm [--port N] connect [version]  start a session (ConnectFromHost)
@@ -102,9 +103,10 @@ fn service_name(id: u32) -> Option<&'static str> {
 }
 
 /// A tma packet: the 32-byte header and the body.
-fn tma_packet(service: u32, command: i16, body: &[u8]) -> Vec<u8> {
+fn tma_packet(service: u32, task: u32, command: i16, body: &[u8]) -> Vec<u8> {
     let mut p = vec![0u8; 32];
     p[0..4].copy_from_slice(&service.to_le_bytes());
+    p[4..8].copy_from_slice(&task.to_le_bytes());
     p[8..10].copy_from_slice(&command.to_le_bytes());
     p[12..16].copy_from_slice(&(body.len() as u32).to_le_bytes());
     p.extend_from_slice(body);
@@ -138,6 +140,23 @@ fn describe(b: &[u8]) -> String {
         at += 32 + size;
     }
     s
+}
+
+/// Whether `b` is whole tma packets: 32-byte headers, each followed by the
+/// body size it announces.
+fn whole_packets(b: &[u8]) -> Result<(), String> {
+    let mut at = 0;
+    while at < b.len() {
+        if b.len() - at < 32 {
+            return Err(format!("{} bytes left after {} are not a whole 32-byte header", b.len() - at, at));
+        }
+        let size = u32::from_le_bytes(b[at + 12..at + 16].try_into().unwrap()) as usize;
+        if b.len() - at - 32 < size {
+            return Err(format!("the header at {} announces a {}-byte body, only {} follow", at, size, b.len() - at - 32));
+        }
+        at += 32 + size;
+    }
+    Ok(())
 }
 
 /// A control packet header with no body.
@@ -196,6 +215,11 @@ fn run() -> Result<(), String> {
         port = args.get(i + 1).and_then(|p| p.parse().ok()).ok_or("--port needs a number")?;
         args.drain(i..i + 2);
     }
+    let mut task = 1u32;
+    if let Some(i) = args.iter().position(|a| a == "--task") {
+        task = args.get(i + 1).and_then(|t| t.parse().ok()).ok_or("--task needs a number")?;
+        args.drain(i..i + 2);
+    }
     let Some(cmd) = args.first().cloned() else {
         println!("{}", USAGE);
         return Ok(());
@@ -220,7 +244,7 @@ fn run() -> Result<(), String> {
                 args.get(1).map_or(Ok(0), |v| v.parse().map_err(|_| format!("not a version number: {:?}", v)))
             };
             let bytes = if cmd == "hello" {
-                tma_packet(0xcd5e_d1b8, 0, &[])
+                tma_packet(0xcd5e_d1b8, 0, 0, &[])
             } else if cmd == "packet" {
                 let service = parse_service(args.get(1).ok_or("packet needs a service (name or hex id)")?)?;
                 let command: i16 = args.get(2).map_or(Ok(0), |c| c.parse().map_err(|_| format!("not a command number: {:?}", c)))?;
@@ -228,7 +252,7 @@ fn run() -> Result<(), String> {
                     Some(h) => parse_hex(h)?,
                     None => Vec::new(),
                 };
-                tma_packet(service, command, &body)
+                tma_packet(service, task, command, &body)
             } else if cmd == "beacon" {
                 ctrl_packet(28, version()?)
             } else if cmd == "connect" {
@@ -245,6 +269,14 @@ fn run() -> Result<(), String> {
             };
             if bytes.is_empty() {
                 return Err("nothing to send".into());
+            }
+            // tma reads a 32-byte header and then exactly the body it
+            // announces; anything shorter makes its receive thread give up
+            // (the console then needs a restart). Only whole packets go out.
+            if matches!(cmd.as_str(), "send" | "file") && std::env::var_os("TM_RAW").is_none() {
+                if let Err(e) = whole_packets(&bytes) {
+                    return Err(format!("{} (set TM_RAW=1 to send it anyway)", e));
+                }
             }
             println!("PC -> console, {} bytes:", bytes.len());
             print!("{}", dump(&bytes));
@@ -268,7 +300,10 @@ mod tests {
     fn hex_and_dump() {
         assert_eq!(super::parse_hex("01 0a:ff").unwrap(), vec![1, 10, 255]);
         assert!(super::parse_hex("abc").is_err());
-        let p = super::tma_packet(0xcd5e_d1b8, 3, b"hi");
+        let p = super::tma_packet(0xcd5e_d1b8, 0, 3, b"hi");
+        assert!(super::whole_packets(&p).is_ok());
+        assert!(super::whole_packets(&p[..4]).is_err());
+        assert!(super::whole_packets(&p[..33]).is_err());
         assert_eq!((p.len(), &p[..4], &p[8..10], &p[12..16]), (34, &[0xb8, 0xd1, 0x5e, 0xcd][..], &[3, 0][..], &[2, 0, 0, 0][..]));
         let d = super::describe(&p);
         assert!(d.contains("service 0xcd5ed1b8") && d.contains("body text: hi"), "{}", d);
