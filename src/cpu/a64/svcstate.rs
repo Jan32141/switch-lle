@@ -37,6 +37,61 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// SL_LOG_MOD=<process>:<offset>[,<offset>...][;<process>:...]: tracepoints
+/// (as `--log-a64`) at these offsets from the start of the named process's
+/// module, wherever this run placed it (address space layouts change from
+/// run to run). The module is the one holding the process's system call
+/// code, found at its first system call (needs SL_SVC_STATE=1 or
+/// SL_SYSLOG=1 for the process names).
+fn mod_specs() -> &'static [(String, Vec<u64>)] {
+    static V: std::sync::OnceLock<Vec<(String, Vec<u64>)>> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("SL_LOG_MOD").map(|v| parse_mod_specs(&v)).unwrap_or_default())
+}
+
+fn parse_mod_specs(spec: &str) -> Vec<(String, Vec<u64>)> {
+    spec.split(';')
+        .filter_map(|part| {
+            let (name, offs) = part.split_once(':')?;
+            let offs: Vec<u64> =
+                offs.split(',').filter_map(|o| u64::from_str_radix(o.trim().trim_start_matches("0x"), 16).ok()).collect();
+            (!offs.is_empty()).then(|| (name.trim().to_string(), offs))
+        })
+        .collect()
+}
+
+/// Resolved SL_LOG_MOD addresses, the processes done, and a generation
+/// cores compare against to pick new ones up.
+static MOD_TP: Mutex<(Vec<u64>, Vec<String>)> = Mutex::new((Vec::new(), Vec::new()));
+pub static MOD_TP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether SL_LOG_MOD names `process` and its module is not placed yet.
+pub fn mod_tracepoint_pending(process: &str) -> bool {
+    mod_specs().iter().any(|(n, _)| n == process) && !MOD_TP.lock().unwrap().1.iter().any(|n| n == process)
+}
+
+/// `process`'s module starts at `base`: its SL_LOG_MOD tracepoints are set.
+pub fn resolve_mod_tracepoints(process: &str, base: u64) {
+    let mut g = MOD_TP.lock().unwrap();
+    if g.1.iter().any(|n| n == process) {
+        return;
+    }
+    g.1.push(process.to_string());
+    let mut set = Vec::new();
+    for (_, offs) in mod_specs().iter().filter(|(n, _)| n == process) {
+        for o in offs {
+            g.0.push(base + o);
+            set.push(format!("{:#x}", base + o));
+        }
+    }
+    crate::info!("SL_LOG_MOD: {}'s module at {:#x}: tracepoints at {}", process, base, set.join(", "));
+    MOD_TP_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The SL_LOG_MOD tracepoints resolved so far.
+pub fn mod_tracepoint_list() -> Vec<u64> {
+    MOD_TP.lock().unwrap().0.clone()
+}
 static ON: AtomicU8 = AtomicU8::new(2);
 
 pub fn enabled() -> bool {
@@ -202,5 +257,14 @@ mod tests {
         assert!(s.threads[&(asid, 2)].warned, "a second without a call is a busy loop");
         assert!(!s.threads[&(asid, 1)].warned);
         assert!(s.registered.contains_key("lm:get") && !s.registered.contains_key("lm"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn log_mod_specs_are_parsed() {
+        let v = super::parse_mod_specs("tma:0x5d658,36360; pm:0x10");
+        assert_eq!(v, vec![("tma".to_string(), vec![0x5d658, 0x36360]), ("pm".to_string(), vec![0x10])]);
     }
 }

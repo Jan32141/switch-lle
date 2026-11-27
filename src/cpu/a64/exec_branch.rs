@@ -274,6 +274,15 @@ impl Core {
                 let remember = self.el == 0 && super::svcstate::enabled();
                 if traced || remember {
                     let asid = self.ttbr0[1] >> 48;
+                    // SL_LOG_MOD: place the process's module tracepoints.
+                    if remember {
+                        let name = super::svcstate::name_of(asid);
+                        if super::svcstate::mod_tracepoint_pending(name.trim()) {
+                            if let Some(base) = self.module_base(bus, self.cur_pc) {
+                                super::svcstate::resolve_mod_tracepoints(name.trim(), base);
+                            }
+                        }
+                    }
                     let mut extra = String::new();
                     if imm == 0x27 {
                         // OutputDebugString(ptr, len)

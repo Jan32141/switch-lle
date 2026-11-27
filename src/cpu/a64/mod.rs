@@ -172,6 +172,8 @@ pub struct Core {
     /// `--log-a64`: log the registers whenever execution reaches these
     /// addresses, without stopping.
     pub tracepoints: Vec<u64>,
+    /// The SL_LOG_MOD generation `tracepoints` includes.
+    pub tp_gen: u64,
     /// `--dump-a64`: (pc, va, len): hex-dump EL0 memory when reaching pc.
     pub dumps: Vec<(u64, u64, usize)>,
     pub hit_breakpoint: bool,
@@ -261,6 +263,7 @@ impl Core {
             breakpoints: Vec::new(),
             watch: Vec::new(),
             tracepoints: Vec::new(),
+            tp_gen: 0,
             dumps: Vec::new(),
             hit_breakpoint: false,
             undef_count: 0,
@@ -799,7 +802,21 @@ impl Core {
     // --- execution ----------------------------------------------------------
 
     /// Execute up to `n` instructions; returns how many ran.
+    /// Take in SL_LOG_MOD tracepoints placed since the last look.
+    pub fn sync_mod_tracepoints(&mut self) {
+        let g = svcstate::MOD_TP_GEN.load(std::sync::atomic::Ordering::Relaxed);
+        if g != self.tp_gen {
+            self.tp_gen = g;
+            for a in svcstate::mod_tracepoint_list() {
+                if !self.tracepoints.contains(&a) {
+                    self.tracepoints.push(a);
+                }
+            }
+        }
+    }
+
     pub fn run(&mut self, bus: &mut Bus, n: u64) -> u64 {
+        self.sync_mod_tracepoints();
         let mut done = 0;
         while done < n && !self.stopped {
             if self.halted {

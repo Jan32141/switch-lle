@@ -210,6 +210,7 @@ Lighter-weight watches through environment variables:
 | `SL_LM_LOG=1` | what programs write to the log service (`[lm] process: text`), as Target Manager would show it |
 | `SL_DEBUG_OUT=1` | what programs pass to `svcOutputDebugString` (`[dbg] process: text`), as a debugger would show it |
 | `SL_DC_FLIP_LOG=1` | each shown frame's layers and how much of them is lit |
+| `SL_LOG_MOD=<process>:<offset>[,...][;...]` | tracepoints (as `--log-a64`) at offsets in a process's module, wherever this run placed it (with `SL_SVC_STATE=1` or `SL_SYSLOG=1`) |
 | `SL_QUEST_FLAG=0/1` | what `set:sys` GetQuestFlag (in-store demo mode) answers |
 | `SL_SETTING=<name>!<key>=<value>[,...]` | what `set:sys` GetSettingsItemValue answers for those settings (`u8!0x1`, `u32!..`, `str!text` or plain text) |
 | `SL_RNG_SEED=<n>` | a fixed SE random number seed (default: new each start) |
