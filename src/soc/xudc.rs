@@ -69,6 +69,10 @@ const TRB_NORMAL: u32 = 1;
 const TRB_DATA_STAGE: u32 = 3;
 const TRB_STATUS_STAGE: u32 = 4;
 const TRB_LINK: u32 = 6;
+/// Event Data TRB: its completion event carries the TRB's parameter (the
+/// driver's cookie), the bytes moved since the last one, and the ED flag.
+const TRB_EVENT_DATA: u32 = 7;
+const EVENT_ED: u32 = 1 << 2;
 const TRB_TRANSFER_EVENT: u32 = 32;
 const TRB_PORT_STATUS_CHANGE: u32 = 34;
 const TRB_SETUP_PACKET_EVENT: u32 = 63;
@@ -260,6 +264,8 @@ impl Xudc {
     /// event for each that asks for one (IOC).
     fn run_ring(&mut self, ctx: &mut Ctx, ep: u32) {
         let (mut deq, mut dcs) = self.ep_deq(ctx, ep);
+        // Bytes moved since the last Event Data TRB.
+        let mut ed_bytes = 0usize;
         // The endpoint index is (endpoint << 1) | dir_in, EP0 being index 0
         // (as in Linux' tegra-xudc); the low bit is the direction for
         // dedicated endpoints. EP0 uses each data-stage TRB's own direction.
@@ -280,7 +286,8 @@ impl Xudc {
                 continue;
             }
             let ptr = (w(0) as u64) | (w(1) as u64) << 32;
-            let len = (status & 0xff_ffff) as usize;
+            // Bits 16:0; TD size above them.
+            let len = (status & 0x1_ffff) as usize;
             let dir_in = match ty {
                 TRB_DATA_STAGE => control & (1 << 16) != 0, // data_stage_dir
                 _ => ep & 1 != 0,                           // dedicated endpoint parity
@@ -312,12 +319,21 @@ impl Xudc {
             if ep == 0 && ty == TRB_STATUS_STAGE {
                 self.ep0_done = true;
             }
-            if control & (1 << 5) != 0 {
+            if ty == TRB_EVENT_DATA {
+                if control & (1 << 5) != 0 {
+                    // The cookie, the bytes since the last event data TRB.
+                    let moved = std::mem::take(&mut ed_bytes) as u32 & 0xff_ffff;
+                    self.post_event(ctx, [w(0), w(1), moved | COMP_SUCCESS << 24, TRB_TRANSFER_EVENT << 10 | ep << 16 | EVENT_ED]);
+                }
+            } else if control & (1 << 5) != 0 {
                 // IOC: transfer event (TRB pointer, residual | code, ep).
                 self.post_event(
                     ctx,
                     [deq as u32, (deq >> 32) as u32, residual | COMP_SUCCESS << 24, TRB_TRANSFER_EVENT << 10 | ep << 16],
                 );
+            }
+            if ty == TRB_NORMAL || ty == TRB_DATA_STAGE {
+                ed_bytes += len - residual as usize;
             }
             deq += 16;
         }
@@ -681,6 +697,28 @@ mod tests {
         assert_eq!(u64::from_le_bytes([e2[0], e2[1], e2[2], e2[3], e2[4], e2[5], e2[6], e2[7]]), ring + 16);
         // The interrupt line is asserted (event pending).
         assert_ne!(x.regs.get(ST) & ST_IP, 0);
+
+        // As Horizon does it: a data stage whose length word carries a TD
+        // size (bits 21:17), then an Event Data TRB with the driver's
+        // cookie; the status stage comes later, on its own doorbell.
+        x.in_data.clear();
+        x.ep0_in.clear();
+        x.ep0_done = false;
+        x.host_setup(&mut ctx, [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 18, 0x00]);
+        let ring2 = ring + 32;
+        ctx.dma_write(ring2, &trb(dbuf, 1 << 17 | 18, TRB_DATA_STAGE, true));
+        let mut ed = trb(0x1234_5678_9abc, 0, TRB_EVENT_DATA, false);
+        ed[12] |= 1 << 5; // IOC
+        ctx.dma_write(ring2 + 16, &ed);
+        x.write(DB, 2 << 16, &mut ctx);
+        assert_eq!(x.ep0_in, desc, "the TD size is not part of the length");
+        // (The data stage's own IOC event at +64, then the Event Data one.)
+        let ev = rd(&mut ctx, erst + 80, 16);
+        assert_eq!(&ev[0..8], &0x1234_5678_9abcu64.to_le_bytes(), "the event carries the cookie");
+        let w2 = u32::from_le_bytes(ev[8..12].try_into().unwrap());
+        let w3 = u32::from_le_bytes(ev[12..16].try_into().unwrap());
+        assert_eq!((w2 & 0xff_ffff, w3 >> 10 & 0x3f, w3 & EVENT_ED), (18, TRB_TRANSFER_EVENT, EVENT_ED));
+        assert!(!x.ep0_done, "done only with the status stage");
     }
 
     /// The host side walks device descriptor, address, configuration,
