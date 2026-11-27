@@ -7,6 +7,7 @@
 //!   switch-lle-tm [--port N] send <hex> [...]   send bytes, then show replies
 //!   switch-lle-tm [--port N] file <path>        send a file's bytes, show replies
 //!   switch-lle-tm [--port N] beacon|connect     a control packet (below), show replies
+//!   switch-lle-tm [--port N] hb watch|send|control  the PCIe host bridge (SL_HB_PORT)
 //!
 //! The dev kits' own (older) tma, as found on 12.x firmware, frames every
 //! packet with a 32-byte header: u32 service id (a hash of the service),
@@ -42,7 +43,12 @@ Start the emulator with SL_TM_PORT=<port> (and the dev kit on USB), then:
     switch-lle-tm [--port N] beacon [version]   ask the console who it is (BeaconQuery)
     switch-lle-tm [--port N] connect [version]  start a session (ConnectFromHost)
 
-The default port is 20180.";
+    switch-lle-tm [--port N] hb watch           the PCIe host bridge (SL_HB_PORT): show tma's messages
+    switch-lle-tm [--port N] hb send <header hex> [payload hex]
+                                                send a message to tma, show replies
+    switch-lle-tm [--port N] hb control <code>  send a link control code (e.g. -1 close)
+
+The default port is 20180 (20181 for hb).";
 
 /// Hex and printable text, 16 bytes a line.
 fn dump(b: &[u8]) -> String {
@@ -210,9 +216,9 @@ fn show(c: &mut TcpStream, wait: Option<Duration>) -> std::io::Result<()> {
 
 fn run() -> Result<(), String> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let mut port = 20180u16;
+    let mut port = None;
     if let Some(i) = args.iter().position(|a| a == "--port") {
-        port = args.get(i + 1).and_then(|p| p.parse().ok()).ok_or("--port needs a number")?;
+        port = Some(args.get(i + 1).and_then(|p| p.parse::<u16>().ok()).ok_or("--port needs a number")?);
         args.drain(i..i + 2);
     }
     let mut task = 1u32;
@@ -232,6 +238,10 @@ fn run() -> Result<(), String> {
         println!("  0xcd5ed1b8  (the connection hello)");
         return Ok(());
     }
+    if cmd == "hb" {
+        return hb(&args[1..], port.unwrap_or(20181));
+    }
+    let port = port.unwrap_or(20180);
     let mut c = TcpStream::connect(("127.0.0.1", port))
         .map_err(|e| format!("cannot connect to 127.0.0.1:{} ({}); is the emulator running with SL_TM_PORT={}?", port, e, port))?;
     c.set_nodelay(true).ok();
@@ -284,6 +294,113 @@ fn run() -> Result<(), String> {
             show(&mut c, Some(Duration::from_secs(3))).map_err(io)
         }
         _ => Err(format!("unknown command {:?}\n\n{}", cmd, USAGE)),
+    }
+}
+
+/// A host bridge message for the client: u32 header length (0xffffffff:
+/// a control code), u32 payload length (or the code), header, payload.
+fn hb_frame(hdr: Option<&[u8]>, payload_or_code: &[u8], code: i32) -> Vec<u8> {
+    let mut v = Vec::new();
+    match hdr {
+        None => {
+            v.extend(u32::MAX.to_le_bytes());
+            v.extend((code as u32).to_le_bytes());
+        }
+        Some(h) => {
+            v.extend((h.len() as u32).to_le_bytes());
+            v.extend((payload_or_code.len() as u32).to_le_bytes());
+            v.extend(h);
+            v.extend(payload_or_code);
+        }
+    }
+    v
+}
+
+/// The header's fields as far as known: i32 kind (negative: channel
+/// control), u16 channel, two bytes, the rest.
+fn hb_describe(h: &[u8]) -> String {
+    if h.len() < 8 {
+        return format!("short header {:02x?}", h);
+    }
+    let kind = i32::from_le_bytes(h[0..4].try_into().unwrap());
+    let ch = u16::from_le_bytes(h[4..6].try_into().unwrap());
+    let name = match ch {
+        1 => " (Control)",
+        0x100 => " (tma_hb)",
+        _ => "",
+    };
+    let rest: Vec<String> = h[6..].iter().map(|x| format!("{:02x}", x)).collect();
+    format!("kind {} channel {:#x}{} rest [{}]", kind, ch, name, rest.join(" "))
+}
+
+/// Print the messages tma sends over the host bridge, for `limit` or for ever.
+fn hb_show(c: &mut TcpStream, limit: Option<Duration>) -> std::io::Result<()> {
+    let start = Instant::now();
+    c.set_read_timeout(Some(Duration::from_millis(200)))?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 65536];
+    loop {
+        if limit.is_some_and(|l| start.elapsed() > l) {
+            return Ok(());
+        }
+        match c.read(&mut chunk) {
+            Ok(0) => {
+                println!("(the emulator closed the connection)");
+                return Ok(());
+            }
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(e) => return Err(e),
+        }
+        while buf.len() >= 8 {
+            let h = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+            let p = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+            if h == u32::MAX {
+                println!("console -> PC: link control code {}", p as i32);
+                buf.drain(..8);
+                continue;
+            }
+            let n = 8 + h as usize + p as usize;
+            if buf.len() < n {
+                break;
+            }
+            let hdr = &buf[8..8 + h as usize];
+            let payload = &buf[8 + h as usize..n];
+            println!("console -> PC: {}, payload {} bytes", hb_describe(hdr), payload.len());
+            print!("{}", dump(hdr));
+            print!("{}", dump(&payload[..payload.len().min(512)]));
+            buf.drain(..n);
+        }
+    }
+}
+
+fn hb(args: &[String], port: u16) -> Result<(), String> {
+    let io = |e: std::io::Error| e.to_string();
+    let mut c = TcpStream::connect(("127.0.0.1", port))
+        .map_err(|e| format!("cannot connect to 127.0.0.1:{} ({}); is the emulator running with SL_HB_PORT={}?", port, e, port))?;
+    c.set_nodelay(true).ok();
+    println!("connected to the console's host bridge (127.0.0.1:{})", port);
+    match args.first().map(String::as_str) {
+        Some("watch") | None => hb_show(&mut c, None).map_err(io),
+        Some("send") => {
+            let hdr = parse_hex(args.get(1).ok_or("hb send needs a header (hex, at least 8 bytes)")?)?;
+            if hdr.len() < 8 {
+                return Err("tma wants a header of at least 8 bytes".into());
+            }
+            let payload = match args.get(2) {
+                Some(p) => parse_hex(p)?,
+                None => Vec::new(),
+            };
+            println!("PC -> console: {}, payload {} bytes", hb_describe(&hdr), payload.len());
+            c.write_all(&hb_frame(Some(&hdr), &payload, 0)).map_err(io)?;
+            hb_show(&mut c, Some(Duration::from_secs(3))).map_err(io)
+        }
+        Some("control") => {
+            let code: i32 = args.get(1).and_then(|v| v.parse().ok()).ok_or("hb control needs a number")?;
+            c.write_all(&hb_frame(None, &[], code)).map_err(io)?;
+            hb_show(&mut c, Some(Duration::from_secs(3))).map_err(io)
+        }
+        Some(o) => Err(format!("unknown hb command {:?}\n\n{}", o, USAGE)),
     }
 }
 

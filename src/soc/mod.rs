@@ -22,6 +22,7 @@ pub mod fuse;
 pub mod gic;
 pub mod gpio;
 pub mod gpu;
+pub mod hb_link;
 pub mod hda;
 pub mod host1x;
 pub mod i2c;

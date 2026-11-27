@@ -7,7 +7,7 @@
 //! configuration cycles on the port's secondary bus. Port 0 has nothing
 //! attached, except on an SDEV development unit: there its PCIe host
 //! bridge to the developer's PC (a Xilinx FPGA, 10ee:7021) sits behind
-//! it, modelled as a device with no PC attached (see [`HostBridge`]).
+//! it (see [`HostBridge`]; SL_HB_PORT attaches a PC).
 //! Everything not modelled keeps what is written.
 //!
 //! Configuration space is a flat window at +0x0100_0000 (0x02000000):
@@ -15,6 +15,7 @@
 //! register[11:8] in bits 27:24.
 
 use super::bcm4356::{self, Bcm4356};
+use super::hb_link::{HbHost, HbLink, REG_READY};
 use super::{Ctx, Mmio, RegFile};
 
 pub const BASE: u64 = 0x0100_0000;
@@ -64,22 +65,28 @@ const HB_BAR0_SIZE: u64 = HB_BAR0.1;
 /// Root port the host bridge sits behind.
 const HB_PORT: usize = 0;
 
-/// The SDEV host bridge ("TICSPlug", connection type "HBX") with no
-/// developer PC attached: config space plus a BAR whose registers keep
-/// what is written. tma maps it and then polls, sleeping between polls,
-/// for a PC that never comes; without the device at all its transport
-/// polls without sleeping and starves every other service on core 3.
+/// The SDEV host bridge ("TICSPlug", connection type "HBX"): config space
+/// plus a BAR whose registers keep what is written. With no PC attached
+/// tma maps it and then polls, sleeping between polls, for a PC that
+/// never comes; without the device at all its transport polls without
+/// sleeping and starves every other service on core 3. SL_HB_PORT plays
+/// the PC (see [`hb_link`]).
 pub struct HostBridge {
     pub ep: Endpoint,
     regs: Vec<u32>,
     /// What was reported already: found by a scan, BAR assigned, memory
     /// decoding on, first register access.
     seen: std::cell::Cell<u8>,
+    pub link: HbLink,
+    host: Option<HbHost>,
 }
 
 impl HostBridge {
     fn new() -> HostBridge {
-        HostBridge { ep: Endpoint::sdev_hostbridge(), regs: vec![0; (HB_BAR0_SIZE / 4) as usize], seen: Default::default() }
+        let host = HbHost::from_env();
+        let log = crate::log::flag("SL_HB_LOG", false);
+        let link = HbLink::new(host.is_some(), log);
+        HostBridge { ep: Endpoint::sdev_hostbridge(), regs: vec![0; (HB_BAR0_SIZE / 4) as usize], seen: Default::default(), link, host }
     }
 
     /// Log a step of the bring-up once.
@@ -112,7 +119,8 @@ impl HostBridge {
 
     fn read(&self, off: u32) -> u32 {
         self.note(8, format_args!("first register access (read {:#x})", off));
-        let v = self.regs.get(off as usize / 4).copied().unwrap_or(0);
+        let stored = self.regs.get(off as usize / 4).copied().unwrap_or(0);
+        let v = self.link.read(off, stored).unwrap_or(stored);
         if crate::log::flag("SL_HB_LOG", false) {
             crate::info!("hostbridge: read {:#x} -> {:#x}", off, v);
         }
@@ -124,9 +132,29 @@ impl HostBridge {
         if crate::log::flag("SL_HB_LOG", false) {
             crate::info!("hostbridge: write {:#x} <- {:#x}", off, val);
         }
+        let v = self.link.write(off, val);
         if let Some(r) = self.regs.get_mut(off as usize / 4) {
-            *r = val;
+            *r = v;
         }
+        if let Some(ready) = self.link.ready_after(off, val) {
+            self.regs[REG_READY as usize / 4] = ready;
+        }
+    }
+
+    /// Serve the link; true when the card raises its interrupt.
+    fn poll(&mut self, ctx: &mut Ctx) -> bool {
+        if let Some(h) = self.host.as_mut() {
+            h.poll(&mut self.link);
+        }
+        let irq = self.link.service(ctx);
+        if let Some(h) = self.host.as_mut() {
+            h.poll(&mut self.link);
+        }
+        irq
+    }
+
+    fn msi_data(&self) -> Option<u32> {
+        (self.ep.read(MSI_CTRL) & MSI_ENABLE != 0).then(|| self.ep.read(MSI_DATA))
     }
 }
 
@@ -286,6 +314,20 @@ impl Pcie {
     pub fn poll_net(&mut self, ctx: &mut Ctx) {
         self.chip.poll_net(ctx);
         self.update_chip_irq();
+        let fire = self.hostbridge.as_mut().map_or(false, |h| h.poll(ctx));
+        if fire {
+            if let Some(v) = self.hostbridge.as_ref().and_then(|h| h.msi_data()) {
+                self.raise_msi(v & 0xff);
+            }
+        }
+    }
+
+    /// Set the AFI vector bit of MSI `v`.
+    fn raise_msi(&mut self, v: u32) {
+        if v < AFI_MSI_VECS * 32 {
+            let reg = AFI_MSI_VEC + 4 * (v / 32);
+            self.regs.set(reg, self.regs.get(reg) | 1 << (v % 32));
+        }
     }
 
     /// Turn the chip's interrupt into an MSI (AFI vector bit) on its rising
@@ -293,11 +335,7 @@ impl Pcie {
     fn update_chip_irq(&mut self) {
         let level = self.chip.interrupt_line();
         if level && !self.chip_irq && self.msi_enabled() {
-            let v = self.wifi.read(MSI_DATA) & 0xff;
-            if v < AFI_MSI_VECS * 32 {
-                let reg = AFI_MSI_VEC + 4 * (v / 32);
-                self.regs.set(reg, self.regs.get(reg) | 1 << (v % 32));
-            }
+            self.raise_msi(self.wifi.read(MSI_DATA) & 0xff);
         }
         self.chip_irq = level;
     }

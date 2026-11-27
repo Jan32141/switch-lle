@@ -36,44 +36,73 @@ TCP/IP stack (segments of 1448 bytes), on the port from
 `BridgeSettings!port`, reached through the SDEV's PCIe host bridge (Xilinx
 FPGA 10ee:7021, one 2 MiB memory BAR).
 
-What tma does with the bridge card so far:
-
-* registers 0x3c, 0x40, 0x44, 0x48: one per DMA channel (0..3); tma writes
-  3 to channel 0's at start-up;
-* register 0x4: written 0 (several times; a reset or acknowledgement);
-* it reads no registers while no PC is there: it waits on one event per
-  channel (the card's interrupts), one second at a time;
-* data moves through DMA buffers in memory.
-
 Set-up through the system's pcie service: the card's function is acquired
 by vendor/device id (10ee:7021), 8 MSI vectors are enabled (one event
-each), and a 2 MiB buffer is mapped for DMA (its bus address goes to the
-card). The buffer is laid out as:
+each), and a 2 MiB buffer is mapped for DMA. tma reaches the card's
+registers (BAR0, 32-bit) through the pcie service.
+
+| reg | use |
+|---|---|
+| 0x000 | magic: tma writes 0xabcdabcd (0xbcdebcde in one mode) and reads it back |
+| 0x004 | the PC's ready word: tma clears it and waits for 0xef05ef05 |
+| 0x00c | written 0x10001 during set-up |
+| 0x014 | protocol version: the upper half must be 1 (else tma gives up) |
+| 0x03c, 0x040, 0x044, 0x048 | doorbells of channels 0..3: 1 = the queues changed, 3 = reset |
+| 0x104, 0x108 | written 0xff and 0x88 during set-up |
+| 0x10c | a connection nonce (random ^ 0xbeef, plus 1) |
+| 0x110 | nonzero once the PC accepted the connection |
+| 0x118 (64-bit) | the DMA buffer's bus address |
+
+Handshake, retried every 100 ms for up to five seconds: write 0 to 0x4;
+wait until the function is acquired; write the buffer address, 0x10001 to
+0xc, 0xff to 0x104, 0x88 to 0x108; read 0x0. If it is not the magic,
+write the magic there and start over; else read 0x4 (wants 0xef05ef05)
+and 0x14 (version 1.x). Then tma resets its queues, writes the nonce to
+0x10c, rings doorbell 0 (1) and waits for MSI vector 0 and a nonzero
+0x110.
+
+Once connected, tma rings doorbell 0 (writes 1 to 0x3c) after every slot
+it posts or frees, and waits for MSI vector 0, five seconds at a time. On
+a timeout it posts a ping; without an answer by the next timeout it
+drops the link. On a failure it writes 3 to 0x3c.
+
+The buffer is laid out as:
 
 ```
 0x0000 .. 0x1000        control page
-0x1000 .. 0x1000+S/2    queue A
-0x1000+S/2 .. 0x1000+S  queue B            S = (2 MiB - 4 KiB) & ~0x1fff
+0x1000 .. 0x1000+S/2    queue A (tma sends)
+0x1000+S/2 .. 0x1000+S  queue B (tma receives)        S = (2 MiB - 4 KiB) & ~0x1fff
 ```
 
-Each queue is a linked list of slots in shared memory: a 4 KiB header,
-then `(size - 4 KiB) / (payload + 4 KiB)` equal slots of (payload + 4 KiB).
+Each queue is a 4 KiB header and 14 slots of 4 KiB + 64 KiB (the payload
+size the driver uses). Both directions work alike:
 
-* Queue header: u32 at +0 is the peer's position, u32 at +4 the own one
-  (both offsets from the queue's start). A reader follows the slots' next
-  offsets from its position until it reaches the peer's.
-* Slot: u32 +0 the next slot's offset (0 when freed); u32 +4 length and
-  flags (bit 31: no data, a control slot; bit 29: a total length follows
-  at +8; the low bits the length); u32 +8 the total length of a packet in
-  several slots; the payload at +0x1000.
-* Queue A (the first half) is tma's sending queue: it posts filled slots
-  and takes back those the card has finished with. Queue B (the second)
-  is the receiving one: tma reads slots the card filled (the length and
-  flags at +4, the payload at +0x1000).
+* Queue header: u32 +0 is the consumer's position, u32 +4 the producer's
+  (offsets from the queue's start). Both start at the first slot, a dummy
+  that counts as consumed.
+* Slot: u32 +0 the next slot's offset, u32 +4 the length and flags
+  (bit 31: a control slot, the whole word a negative code; bit 29: a
+  header follows), u32 +8 the header's length, the header from +0xc, the
+  payload from +0x1000.
+* The producer fills a slot, writes its offset into the next field of the
+  slot at its position and moves its position there. The consumer follows
+  the next fields from its position; once done with a slot it clears the
+  slot's length word and moves its position to it. Slots behind the
+  consumer's position are free again. A position above 0xfffefcf0 marks
+  a closed queue.
 
-Still to learn: what the control page holds, how tma tells the card about
-new slots (a register or the control page), and which MSI vector the card
-raises for what.
+Control codes: -2 ping (answered with -4), -4 pong, -1 close, -3 reset,
+-5 the peer went away.
+
+Messages carry a header of at least 8 bytes: i32 kind (negative: channel
+control, -1/-2 close, -3 open), u16 channel at +4 (tma has two: 1
+"Control" and 0x100 "tma_hb"), then more fields, and the payload.
+
+The emulator plays the PC with `SL_HB_PORT=<port>`: the card answers the
+handshake and pings itself and passes the messages to a TCP client
+(`switch-lle-tm hb watch|send|control`), framed as u32 header length,
+u32 payload length, header, payload (a header length of 0xffffffff sends
+a control code instead). `SL_HB_LOG=1` logs the traffic.
 
 ## Packets
 
