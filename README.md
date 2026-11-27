@@ -236,6 +236,31 @@ Sound plays through WinMM, the host GPU is reached through WGL (an
 OpenGL 4.3 core context, as EGL gives on Linux). Not on Windows:
 `SL_HOST_PROFILE`.
 
+### Android (arm64, Termux)
+
+The emulator builds and runs natively on 64-bit ARM Android inside
+[Termux](https://termux.dev) (F-Droid or GitHub build), as a command-line
+program:
+
+```
+pkg install rust git x11-repo
+pkg install termux-x11-nightly pulseaudio   # window and sound (optional)
+cargo build --release
+termux-x11 :0 &                             # with the Termux:X11 app installed
+DISPLAY=:0 ./target/release/switch-lle rcm fusee.bin --sd sd.img ... --window
+```
+
+`termux-setup-storage` gives access to the phone's storage
+(`~/storage/shared/...`) for the dumps. Limits on ARM hosts:
+
+* **No JIT** yet (the translators emit x86-64): every processor runs in
+  the interpreter, several times slower than on a PC.
+* **Graphics**: the host GPU path needs desktop OpenGL 4.3 through EGL,
+  which Android drivers do not offer (GLES only); without it the GPU is
+  drawn in software.
+* `--nand <dir>` loads partition files into RAM; on a phone a rawnand dump
+  (`--rawnand`, read from storage as needed) is the better choice.
+
 ### Machine manager
 
 `switch-lle-launcher` (built next to `switch-lle`) manages several consoles

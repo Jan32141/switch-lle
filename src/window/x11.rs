@@ -130,8 +130,24 @@ impl Window {
             std::env::var("DISPLAY").map_err(|_| "DISPLAY is not set (no X11/XWayland session)".to_string())?;
         let (host, num) = parse_display(&display).ok_or_else(|| format!("cannot parse DISPLAY={}", display))?;
         let mut conn = if host.is_empty() {
-            let path = format!("/tmp/.X11-unix/X{}", num);
-            Conn::Unix(UnixStream::connect(&path).map_err(|e| format!("{}: {}", path, e))?)
+            // The usual socket, then $TMPDIR's (Termux:X11 on Android, which
+            // has no writable /tmp).
+            let mut paths = vec![format!("/tmp/.X11-unix/X{}", num)];
+            if let Ok(t) = std::env::var("TMPDIR") {
+                paths.push(format!("{}/.X11-unix/X{}", t.trim_end_matches('/'), num));
+            }
+            let mut last = String::new();
+            let mut stream = None;
+            for path in &paths {
+                match UnixStream::connect(path) {
+                    Ok(s) => {
+                        stream = Some(s);
+                        break;
+                    }
+                    Err(e) => last = format!("{}: {}", path, e),
+                }
+            }
+            Conn::Unix(stream.ok_or(last)?)
         } else {
             let addr = format!("{}:{}", host, 6000 + num);
             Conn::Tcp(std::net::TcpStream::connect(&addr).map_err(|e| format!("{}: {}", addr, e))?)

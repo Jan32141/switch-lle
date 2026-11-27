@@ -1815,6 +1815,7 @@ fn real_main() -> ExitCode {
             }
         }
     }
+    #[cfg(target_arch = "x86_64")]
     if std::env::var_os("SL_JIT_STATS").is_some() {
         eprint!("{}", switch_lle::jit::a64::fill_report());
         let total = m.total_instructions();
