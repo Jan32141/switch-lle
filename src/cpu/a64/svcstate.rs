@@ -241,6 +241,12 @@ pub fn report(now_us: u64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn log_mod_specs_are_parsed() {
+        let v = super::parse_mod_specs("tma:0x5d658,36360; pm:0x10");
+        assert_eq!(v, vec![("tma".to_string(), vec![0x5d658, 0x36360]), ("pm".to_string(), vec![0x10])]);
+    }
+
     use super::*;
 
     #[test]
@@ -260,11 +266,3 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn log_mod_specs_are_parsed() {
-        let v = super::parse_mod_specs("tma:0x5d658,36360; pm:0x10");
-        assert_eq!(v, vec![("tma".to_string(), vec![0x5d658, 0x36360]), ("pm".to_string(), vec![0x10])]);
-    }
-}
