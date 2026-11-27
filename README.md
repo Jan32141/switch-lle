@@ -253,8 +253,10 @@ DISPLAY=:0 ./target/release/switch-lle rcm fusee.bin --sd sd.img ... --window
 `termux-setup-storage` gives access to the phone's storage
 (`~/storage/shared/...`) for the dumps. Limits on ARM hosts:
 
-* **No JIT** yet (the translators emit x86-64): every processor runs in
-  the interpreter, several times slower than on a PC.
+* **The CPU cores have a JIT** (`src/jit/arm64`): integer instructions are
+  copied with their registers renamed, branches are native, the rest goes
+  to the interpreter one instruction at a time. The BPMP and the audio DSP
+  are interpreted. `SL_A64_JIT=0` turns it off (to compare).
 * **Graphics**: the host GPU path needs desktop OpenGL 4.3 through EGL,
   which Android drivers do not offer (GLES only); without it the GPU is
   drawn in software.

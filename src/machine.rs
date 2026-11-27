@@ -66,7 +66,7 @@ pub struct Machine {
     /// BPMP block translator (None = interpreter only).
     #[cfg(target_arch = "x86_64")]
     pub jit: Option<crate::jit::Jit>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub a64_jit: Option<crate::jit::A64Jit>,
     /// ADSP translator (SL_ADSP_JIT=1 while being verified).
     #[cfg(target_arch = "x86_64")]
@@ -123,7 +123,7 @@ impl Machine {
             next_vblank_us: VBLANK_PERIOD_US,
             #[cfg(target_arch = "x86_64")]
             jit: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             a64_jit: None,
             #[cfg(target_arch = "x86_64")]
             a9_jit: None,
@@ -143,6 +143,14 @@ impl Machine {
                 self.a9_jit = crate::jit::A9Jit::new();
             }
             if self.jit.is_none() || self.a64_jit.is_none() {
+                crate::warn!("JIT: cannot map executable memory, using the interpreter");
+            }
+        }
+        // On ARM hosts: the CPU cores only (BPMP and audio DSP interpreted).
+        #[cfg(target_arch = "aarch64")]
+        if crate::log::flag("SL_A64_JIT", true) {
+            self.a64_jit = crate::jit::A64Jit::new();
+            if self.a64_jit.is_none() {
                 crate::warn!("JIT: cannot map executable memory, using the interpreter");
             }
         }
@@ -418,12 +426,12 @@ impl Machine {
 
     /// Run core `i` for about `n` instructions (translated when possible).
     fn run_core(&mut self, i: usize, n: u64) -> u64 {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let k = match &mut self.a64_jit {
             Some(jit) => jit.run(&mut self.cores[i], &mut self.bus, n),
             None => self.cores[i].run(&mut self.bus, n),
         };
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let k = self.cores[i].run(&mut self.bus, n);
         if !self.bus.dev.gic.sgi_log.is_empty() {
             self.log_sgis();

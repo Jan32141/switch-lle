@@ -12,8 +12,12 @@ pub mod a64;
 pub mod a9;
 #[cfg(target_arch = "x86_64")]
 pub mod arm7;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod exec_mem;
+#[cfg(target_arch = "aarch64")]
+pub mod arm64;
+#[cfg(target_arch = "aarch64")]
+pub use arm64::A64Jit;
 #[cfg(target_arch = "x86_64")]
 pub mod x86;
 
