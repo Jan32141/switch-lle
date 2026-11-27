@@ -14,6 +14,10 @@
 //! then the body. Service 0xcd5ed1b8 is the connection hello: tma sends
 //! the packet back with a text about itself in the body.
 //!
+//! Service ids are a hash of the service's name (`service_id`): start with
+//! the first byte, then h = h * 1000003 ^ byte for every byte, and xor the
+//! length at the end (32-bit).
+//!
 //! Control packets use the 32-byte header of the host-target protocol as
 //! Atmosphère's open reimplementation (htclow ctrl) lays it out: signature
 //! 0x78825637, sequence id, reserved, body size, version (s16), packet type
@@ -32,7 +36,8 @@ Start the emulator with SL_TM_PORT=<port> (and the dev kit on USB), then:
     switch-lle-tm [--port N] file <path>        send a file's bytes, show replies
     switch-lle-tm [--port N] hello              say hello to tma (service 0xcd5ed1b8), show its answer
     switch-lle-tm [--port N] packet <service> [command] [body hex]
-                                                a tma packet to any service id (hex)
+                                                a tma packet to a service (name or hex id)
+    switch-lle-tm services                      the services tma has, with their ids
     switch-lle-tm [--port N] beacon [version]   ask the console who it is (BeaconQuery)
     switch-lle-tm [--port N] connect [version]  start a session (ConnectFromHost)
 
@@ -47,6 +52,53 @@ fn dump(b: &[u8]) -> String {
         s += &format!("  {:06x}  {:<48} {}\n", k * 16, hex.join(" "), text);
     }
     s
+}
+
+/// The services the dev kits' tma (12.x) offers, by name.
+const SERVICES: &[&str] = &[
+    "HTCSService",
+    "HostIOService",
+    "HostDirectoryIOService",
+    "DebugService",
+    "CoredumpService",
+    "EnvService",
+    "SettingsService",
+    "PowerManagementService",
+    "ControllerService",
+    "TMADiagnosticsService",
+    "BenchmarkService",
+    "BenchmarkReportService",
+    "PerformanceMonitor::Service",
+];
+
+/// A service's id: tma's hash of its name.
+fn service_id(name: &str) -> u32 {
+    let b = name.as_bytes();
+    let Some(&first) = b.first() else { return 0 };
+    let mut h = first as u32;
+    for &c in b {
+        h = h.wrapping_mul(1_000_003) ^ c as u32;
+    }
+    h ^ b.len() as u32
+}
+
+/// A service by name (any of tma's, or another name to hash) or hex id.
+fn parse_service(s: &str) -> Result<u32, String> {
+    if let Some(h) = s.strip_prefix("0x") {
+        return u32::from_str_radix(h, 16).map_err(|_| format!("not a hex service id: {:?}", s));
+    }
+    if s.len() == 8 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return u32::from_str_radix(s, 16).map_err(|_| format!("not a hex service id: {:?}", s));
+    }
+    Ok(service_id(s))
+}
+
+/// The name of a known service id.
+fn service_name(id: u32) -> Option<&'static str> {
+    if id == 0xcd5e_d1b8 {
+        return Some("hello");
+    }
+    SERVICES.iter().copied().find(|n| service_id(n) == id)
 }
 
 /// A tma packet: the 32-byte header and the body.
@@ -70,8 +122,9 @@ fn describe(b: &[u8]) -> String {
         let size = w(12) as usize;
         let body = &b[at + 32..(at + 32 + size).min(b.len())];
         s += &format!(
-            "  tma packet: service {:#010x}, task {:#x}, command {}, byte 0x0a {:#x}, body {} bytes{}\n",
+            "  tma packet: service {:#010x}{}, task {:#x}, command {}, byte 0x0a {:#x}, body {} bytes{}\n",
             w(0),
+            service_name(w(0)).map_or(String::new(), |n| format!(" ({})", n)),
             w(4),
             i16::from_le_bytes([h[8], h[9]]),
             h[10],
@@ -147,6 +200,14 @@ fn run() -> Result<(), String> {
         println!("{}", USAGE);
         return Ok(());
     };
+    if cmd == "services" {
+        println!("tma's services (12.x) and their ids:");
+        for n in SERVICES {
+            println!("  {:#010x}  {}", service_id(n), n);
+        }
+        println!("  0xcd5ed1b8  (the connection hello)");
+        return Ok(());
+    }
     let mut c = TcpStream::connect(("127.0.0.1", port))
         .map_err(|e| format!("cannot connect to 127.0.0.1:{} ({}); is the emulator running with SL_TM_PORT={}?", port, e, port))?;
     c.set_nodelay(true).ok();
@@ -161,8 +222,7 @@ fn run() -> Result<(), String> {
             let bytes = if cmd == "hello" {
                 tma_packet(0xcd5e_d1b8, 0, &[])
             } else if cmd == "packet" {
-                let service = args.get(1).ok_or("packet needs a service id (hex)")?;
-                let service = u32::from_str_radix(service.trim_start_matches("0x"), 16).map_err(|_| format!("not a hex service id: {:?}", service))?;
+                let service = parse_service(args.get(1).ok_or("packet needs a service (name or hex id)")?)?;
                 let command: i16 = args.get(2).map_or(Ok(0), |c| c.parse().map_err(|_| format!("not a command number: {:?}", c)))?;
                 let body = match args.get(3) {
                     Some(h) => parse_hex(h)?,
@@ -212,6 +272,11 @@ mod tests {
         assert_eq!((p.len(), &p[..4], &p[8..10], &p[12..16]), (34, &[0xb8, 0xd1, 0x5e, 0xcd][..], &[3, 0][..], &[2, 0, 0, 0][..]));
         let d = super::describe(&p);
         assert!(d.contains("service 0xcd5ed1b8") && d.contains("body text: hi"), "{}", d);
+        assert_eq!(super::service_id("HTCSService"), 0xb644_d830);
+        assert_eq!(super::service_id("HostIOService"), 0x5fae_4d7e);
+        assert_eq!(super::parse_service("0x5fae4d7e"), Ok(0x5fae_4d7e));
+        assert_eq!(super::parse_service("HostIOService"), Ok(0x5fae_4d7e));
+        assert_eq!(super::service_name(0xb644_d830), Some("HTCSService"));
         let b = super::ctrl_packet(28, 1);
         assert_eq!(b.len(), 32);
         assert_eq!(&b[..4], &[0x37, 0x56, 0x82, 0x78]);
