@@ -88,6 +88,13 @@ pub fn resolve_mod_tracepoints(process: &str, base: u64) {
     MOD_TP_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Add a tracepoint at `addr` on every core, as SL_LOG_MOD does once it
+/// has placed a module (for tests).
+pub fn add_tracepoint(addr: u64) {
+    MOD_TP.lock().unwrap().0.push(addr);
+    MOD_TP_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
 /// The SL_LOG_MOD tracepoints resolved so far.
 pub fn mod_tracepoint_list() -> Vec<u64> {
     MOD_TP.lock().unwrap().0.clone()

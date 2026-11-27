@@ -174,6 +174,8 @@ pub struct Core {
     pub tracepoints: Vec<u64>,
     /// The SL_LOG_MOD generation `tracepoints` includes.
     pub tp_gen: u64,
+    /// How often a tracepoint fired.
+    pub tracepoint_hits: u64,
     /// `--dump-a64`: (pc, va, len): hex-dump EL0 memory when reaching pc.
     pub dumps: Vec<(u64, u64, usize)>,
     pub hit_breakpoint: bool,
@@ -264,6 +266,7 @@ impl Core {
             watch: Vec::new(),
             tracepoints: Vec::new(),
             tp_gen: 0,
+            tracepoint_hits: 0,
             dumps: Vec::new(),
             hit_breakpoint: false,
             undef_count: 0,
@@ -885,6 +888,7 @@ impl Core {
                 continue;
             }
             if !self.tracepoints.is_empty() && self.tracepoints.contains(&self.pc) {
+                self.tracepoint_hits += 1;
                 let regs: Vec<String> = (0..31).map(|i| format!("x{}={:#x}", i, self.x[i])).collect();
                 crate::info!(
                     "tracepoint core{} (instr {}, {} us) EL{} asid {:#x} pc {:#x} sp {:#x} {}",

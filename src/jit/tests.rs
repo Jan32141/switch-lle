@@ -825,3 +825,27 @@ fn a64_spinlock_hints_and_daif_match_interpreter() {
     }
 }
 
+
+/// A tracepoint placed while translated, chained code already runs (as
+/// SL_LOG_MOD places them) still fires.
+#[test]
+fn a_tracepoint_placed_later_fires_in_translated_code() {
+    use crate::machine::Machine;
+    // loop: add x0, x0, #1; add x1, x1, #1; b loop
+    let prog: [u32; 3] = [0x9100_0400, 0x9100_0421, 0x17ff_fffe];
+    let base = 0x8000_0000u64;
+    let mut m = Machine::new(false, 64 << 20);
+    let bytes: Vec<u8> = prog.iter().flat_map(|w| w.to_le_bytes()).collect();
+    m.bus.load(base, &bytes);
+    for u in m.bus.dev.uart.iter_mut() {
+        u.echo = false;
+    }
+    m.start_core(0, base);
+    m.enable_jit();
+    m.run(Some(2_000_000));
+    assert!(m.a64_jit.as_ref().unwrap().blocks_compiled > 0);
+    assert_eq!(m.cores[0].tracepoint_hits, 0);
+    crate::cpu::a64::svcstate::add_tracepoint(base + 4);
+    m.run(Some(4_000_000));
+    assert!(m.cores[0].tracepoint_hits > 0, "the tracepoint never fired");
+}
