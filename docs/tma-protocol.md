@@ -56,13 +56,24 @@ card). The buffer is laid out as:
 0x1000+S/2 .. 0x1000+S  queue B            S = (2 MiB - 4 KiB) & ~0x1fff
 ```
 
-Each queue (one per direction, which is which still open) is a shared
-list of slots: a 4 KiB header whose first two u32 are offsets (from the
-queue's start) of the list heads, then equal slots of (payload + 4 KiB),
-`(size - 4 KiB) / slot` of them, each starting with a u32 status (0 =
-free) before its data. Still to learn: the slot header's fields, which
-queue is which, what the control page holds, and which register or MSI
-vector signals what.
+Each queue is a linked list of slots in shared memory: a 4 KiB header,
+then `(size - 4 KiB) / (payload + 4 KiB)` equal slots of (payload + 4 KiB).
+
+* Queue header: u32 at +0 is the peer's position, u32 at +4 the own one
+  (both offsets from the queue's start). A reader follows the slots' next
+  offsets from its position until it reaches the peer's.
+* Slot: u32 +0 the next slot's offset (0 when freed); u32 +4 length and
+  flags (bit 31: no data, a control slot; bit 29: a total length follows
+  at +8; the low bits the length); u32 +8 the total length of a packet in
+  several slots; the payload at +0x1000.
+* Queue A (the first half) is tma's sending queue: it posts filled slots
+  and takes back those the card has finished with. Queue B (the second)
+  is the receiving one: tma reads slots the card filled (the length and
+  flags at +4, the payload at +0x1000).
+
+Still to learn: what the control page holds, how tma tells the card about
+new slots (a register or the control page), and which MSI vector the card
+raises for what.
 
 ## Packets
 
