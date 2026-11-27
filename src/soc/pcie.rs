@@ -106,6 +106,9 @@ impl HostBridge {
 
     fn config_write(&mut self, reg: u32, val: u32) {
         self.ep.write(reg, val);
+        if crate::log::flag("SL_HB_LOG", false) {
+            crate::info!("hostbridge: config {:#x} <- {:#x} (now {:#x})", reg, val, self.ep.read(reg));
+        }
         if reg == HB_BAR0.0 + 4 || reg == HB_BAR0.0 && val != u32::MAX {
             let b = self.ep.bar(HB_BAR0.0);
             if (BASE..END).contains(&b) {
@@ -190,7 +193,7 @@ impl Endpoint {
         cfg[0x34 / 4] = 0x48;
         cfg[0x3c / 4] = 1 << 8; // INTA
         cfg[0x48 / 4] = 0x0003 << 16 | 0x58 << 8 | 0x01; // power management
-        cfg[0x58 / 4] = 0x0080 << 16 | 0xac << 8 | 0x05; // MSI, 64-bit
+        cfg[0x58 / 4] = 0x0086 << 16 | 0xac << 8 | 0x05; // MSI, 64-bit, 8 vectors (tma asks for 8)
         cfg[0xac / 4] = 0x0002 << 16 | 0x10; // PCIe endpoint
         cfg[0xb8 / 4] = 0x0011 << 16; // link status: x1, 2.5 GT/s
         let bar_type = BAR_MEM64 | BAR_PREFETCH;
@@ -208,6 +211,8 @@ impl Endpoint {
             // Identification and capability headers are read only.
             0x00 | 0x08 | 0x2c | 0x34 | 0x48 | 0xac | 0xb8 => {}
             0x04 => *slot = (*slot & 0xffff_0000) | (val & 0xffff),
+            // MSI: only the enable bit and the vectors enabled are written.
+            MSI_CTRL => *slot = (*slot & !MSI_WRITABLE) | (val & MSI_WRITABLE),
             _ => match self.bars.iter().find(|b| b.0 == reg) {
                 Some(&(_, size)) => *slot = (val & !(size - 1)) | self.bar_type,
                 None => *slot = val,
@@ -256,6 +261,8 @@ pub const PCIE_MSI_IRQ: usize = 99;
 const MSI_CTRL: u32 = 0x58;
 const MSI_DATA: u32 = 0x64;
 const MSI_ENABLE: u32 = 1 << 16;
+/// Enable and Multiple Message Enable (vectors enabled, log2) bits.
+const MSI_WRITABLE: u32 = MSI_ENABLE | 7 << 20;
 
 /// BAR0 / BAR2 config registers and sizes of the Wi-Fi chip.
 const WIFI_BAR0: (u32, u64) = (0x10, 0x8000);
@@ -472,6 +479,10 @@ mod tests {
         p.write(RP_SIZE + RP_BUS_NUMBERS, 0x020200, &mut ctx);
         assert_eq!(p.peek(RP_VEND_XP) & RP_VEND_XP_DL_UP, RP_VEND_XP_DL_UP);
         assert_eq!(p.peek(cfg(1, 0)), 0x7021_10ee);
+        // MSI: 64-bit, 8 vectors; the enable and vector count are writable.
+        assert_eq!(p.peek(cfg(1, 0x58)) >> 16, 0x0086);
+        p.write(cfg(1, 0x58), 0x0031_0000, &mut ctx);
+        assert_eq!(p.peek(cfg(1, 0x58)), 0x00b7_ac05);
         assert_eq!(p.peek(cfg(1, 0x08)) >> 8, 0x0c);
         assert_eq!(p.peek(cfg(2, 0)), 0x43ec_14e4); // Wi-Fi still on port 1
         // BAR0: 2 MiB, 64-bit prefetchable; registers keep what is written.
