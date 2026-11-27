@@ -802,21 +802,26 @@ impl Core {
     // --- execution ----------------------------------------------------------
 
     /// Execute up to `n` instructions; returns how many ran.
-    /// Take in SL_LOG_MOD tracepoints placed since the last look.
-    pub fn sync_mod_tracepoints(&mut self) {
+    /// Take in SL_LOG_MOD tracepoints placed since the last look. True when
+    /// new ones came: translated code (chained past them) must be dropped.
+    pub fn sync_mod_tracepoints(&mut self) -> bool {
         let g = svcstate::MOD_TP_GEN.load(std::sync::atomic::Ordering::Relaxed);
-        if g != self.tp_gen {
-            self.tp_gen = g;
-            for a in svcstate::mod_tracepoint_list() {
-                if !self.tracepoints.contains(&a) {
-                    self.tracepoints.push(a);
-                }
+        if g == self.tp_gen {
+            return false;
+        }
+        self.tp_gen = g;
+        let mut added = false;
+        for a in svcstate::mod_tracepoint_list() {
+            if !self.tracepoints.contains(&a) {
+                self.tracepoints.push(a);
+                added = true;
             }
         }
+        added
     }
 
     pub fn run(&mut self, bus: &mut Bus, n: u64) -> u64 {
-        self.sync_mod_tracepoints();
+        let _ = self.sync_mod_tracepoints();
         let mut done = 0;
         while done < n && !self.stopped {
             if self.halted {

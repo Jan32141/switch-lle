@@ -130,7 +130,9 @@ impl A64Jit {
     /// Run up to about `n` instructions (blocks run to their end), with
     /// the same contract as `Core::run`.
     pub fn run(&mut self, core: &mut Core, bus: &mut Bus, n: u64) -> u64 {
-        core.sync_mod_tracepoints();
+        if core.sync_mod_tracepoints() {
+            self.flush(bus);
+        }
         use crate::cpu::a64::alloc_hack;
         // Tracing and debugging hooks: the interpreter does those.
         if core.trace

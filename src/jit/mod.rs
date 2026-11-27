@@ -451,7 +451,10 @@ mod imp {
         /// Run up to about `n` instructions (blocks run to their end), with
         /// the same contract as `Core::run`.
         pub fn run(&mut self, core: &mut Core, bus: &mut Bus, n: u64) -> u64 {
-            core.sync_mod_tracepoints();
+            if core.sync_mod_tracepoints() {
+                // Blocks chained past the new tracepoints: start over.
+                self.flush(bus);
+            }
             if core.trace || core.trace_el0.is_some() || !core.watch.is_empty()
                 || core.trace_el0_at.is_some_and(|(pc, _)| {
                     pc != 0 || crate::soc::brcm_fw::TRACE_REQUESTED.load(std::sync::atomic::Ordering::Relaxed)
