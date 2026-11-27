@@ -6,6 +6,12 @@
 //!   switch-lle-tm [--port N] watch              show what the console sends
 //!   switch-lle-tm [--port N] send <hex> [...]   send bytes, then show replies
 //!   switch-lle-tm [--port N] file <path>        send a file's bytes, show replies
+//!   switch-lle-tm [--port N] beacon|connect     a control packet (below), show replies
+//!
+//! Control packets use the 32-byte header of the host-target protocol as
+//! Atmosphère's open reimplementation (htclow ctrl) lays it out: signature
+//! 0x78825637, sequence id, reserved, body size, version (s16), packet type
+//! (u16: 16 ConnectFromHost, 28 BeaconQuery), channel (u32), share (u64).
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -18,6 +24,8 @@ Start the emulator with SL_TM_PORT=<port> (and the dev kit on USB), then:
     switch-lle-tm [--port N] watch              show what the console sends
     switch-lle-tm [--port N] send <hex> [...]   send bytes (e.g. 01020304), show replies
     switch-lle-tm [--port N] file <path>        send a file's bytes, show replies
+    switch-lle-tm [--port N] beacon [version]   ask the console who it is (BeaconQuery)
+    switch-lle-tm [--port N] connect [version]  start a session (ConnectFromHost)
 
 The default port is 20180.";
 
@@ -30,6 +38,20 @@ fn dump(b: &[u8]) -> String {
         s += &format!("  {:06x}  {:<48} {}\n", k * 16, hex.join(" "), text);
     }
     s
+}
+
+/// A control packet header with no body.
+fn ctrl_packet(packet_type: u16, version: i16) -> Vec<u8> {
+    let mut p = Vec::with_capacity(32);
+    p.extend_from_slice(&0x7882_5637u32.to_le_bytes()); // signature
+    p.extend_from_slice(&0u32.to_le_bytes()); // sequence id
+    p.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    p.extend_from_slice(&0u32.to_le_bytes()); // body size
+    p.extend_from_slice(&version.to_le_bytes());
+    p.extend_from_slice(&packet_type.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes()); // channel
+    p.extend_from_slice(&0u64.to_le_bytes()); // share
+    p
 }
 
 fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
@@ -84,8 +106,15 @@ fn run() -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     match cmd.as_str() {
         "watch" => show(&mut c, None).map_err(io),
-        "send" | "file" => {
-            let bytes = if cmd == "send" {
+        "send" | "file" | "beacon" | "connect" => {
+            let version = || -> Result<i16, String> {
+                args.get(1).map_or(Ok(0), |v| v.parse().map_err(|_| format!("not a version number: {:?}", v)))
+            };
+            let bytes = if cmd == "beacon" {
+                ctrl_packet(28, version()?)
+            } else if cmd == "connect" {
+                ctrl_packet(16, version()?)
+            } else if cmd == "send" {
                 let mut v = Vec::new();
                 for a in &args[1..] {
                     v.extend(parse_hex(a)?);
@@ -120,6 +149,10 @@ mod tests {
     fn hex_and_dump() {
         assert_eq!(super::parse_hex("01 0a:ff").unwrap(), vec![1, 10, 255]);
         assert!(super::parse_hex("abc").is_err());
+        let b = super::ctrl_packet(28, 1);
+        assert_eq!(b.len(), 32);
+        assert_eq!(&b[..4], &[0x37, 0x56, 0x82, 0x78]);
+        assert_eq!(&b[16..20], &[1, 0, 28, 0]);
         assert!(super::dump(b"AB\x00").contains("41 42 00"));
     }
 }
