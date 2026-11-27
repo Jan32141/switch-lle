@@ -93,8 +93,11 @@ pub struct Xudc {
     /// The sequence number of the last SETUP packet handed to the guest
     /// (the data and status stage TRBs echo it back).
     setup_seq: u32,
-    /// Bytes the device produced on an IN transfer, waiting for a host.
+    /// Bytes the device sent on its IN data endpoints (not EP0), waiting
+    /// for the PC side (the TM bridge) to take them.
     pub in_data: Vec<u8>,
+    /// SL_TM_PORT: the PC side of the data endpoints as a TCP server.
+    bridge: Option<TmBridge>,
     /// Bytes a host sent, waiting for the device's next OUT transfer.
     pub out_data: std::collections::VecDeque<u8>,
     /// OUT endpoints whose next receive waits for host data (bit = index).
@@ -108,11 +111,92 @@ pub struct Xudc {
     host: Option<HostEnum>,
 }
 
+/// SL_TM_PORT=<port>: the PC end of the console's USB data endpoints as a
+/// TCP server on 127.0.0.1:<port> (one client at a time): what the console
+/// sends on its bulk IN endpoints goes to the client, what the client
+/// sends goes to the bulk OUT endpoints. SL_TM_LOG=1 logs both directions.
+pub struct TmBridge {
+    listener: std::net::TcpListener,
+    client: Option<std::net::TcpStream>,
+    log: bool,
+}
+
+impl TmBridge {
+    fn from_env() -> Option<TmBridge> {
+        let port: u16 = std::env::var("SL_TM_PORT").ok()?.trim().parse().ok()?;
+        let listener = match std::net::TcpListener::bind(("127.0.0.1", port)) {
+            Ok(l) => l,
+            Err(e) => {
+                crate::warn!("TM bridge: cannot listen on 127.0.0.1:{}: {}", port, e);
+                return None;
+            }
+        };
+        listener.set_nonblocking(true).ok()?;
+        crate::info!("TM bridge: listening on 127.0.0.1:{} for the console's USB data endpoints", port);
+        Some(TmBridge { listener, client: None, log: crate::log::flag("SL_TM_LOG", false) })
+    }
+
+    fn dump(what: &str, b: &[u8]) -> String {
+        let hex: Vec<String> = b.iter().take(64).map(|x| format!("{:02x}", x)).collect();
+        format!("{} {} bytes: {}{}", what, b.len(), hex.join(" "), if b.len() > 64 { " ..." } else { "" })
+    }
+
+    fn poll(&mut self, x: &mut Xudc, ctx: &mut Ctx) {
+        use std::io::{ErrorKind, Read, Write};
+        if self.client.is_none() {
+            if let Ok((c, addr)) = self.listener.accept() {
+                let _ = c.set_nonblocking(true);
+                let _ = c.set_nodelay(true);
+                crate::info!("TM bridge: {} connected", addr);
+                self.client = Some(c);
+            }
+        }
+        let Some(c) = self.client.as_mut() else {
+            // Nobody listens: keep the latest output only.
+            if x.in_data.len() > 1 << 20 {
+                let cut = x.in_data.len() - (1 << 20);
+                x.in_data.drain(..cut);
+            }
+            return;
+        };
+        let mut gone = false;
+        let mut buf = [0u8; 65536];
+        match c.read(&mut buf) {
+            Ok(0) => gone = true,
+            Ok(n) => {
+                if self.log {
+                    crate::info!("{}", Self::dump("TM bridge: PC -> console", &buf[..n]));
+                }
+                x.host_send(ctx, &buf[..n]);
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(_) => gone = true,
+        }
+        if !x.in_data.is_empty() && !gone {
+            match c.write(&x.in_data) {
+                Ok(n) => {
+                    if self.log {
+                        crate::info!("{}", Self::dump("TM bridge: console -> PC", &x.in_data[..n]));
+                    }
+                    x.in_data.drain(..n);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(_) => gone = true,
+            }
+        }
+        if gone {
+            crate::info!("TM bridge: the client disconnected");
+            self.client = None;
+        }
+    }
+}
+
 impl Xudc {
     pub fn new() -> Xudc {
         Xudc {
             log: std::env::var_os("SL_XUDC_LOG").is_some(),
             host: crate::log::flag("SL_USB_HOST", true).then(HostEnum::default),
+            bridge: TmBridge::from_env(),
             ..Default::default()
         }
     }
@@ -121,6 +205,10 @@ impl Xudc {
     /// enumerate the device (descriptors, address, configuration) as a USB
     /// host would and log what it offers. `now` in emulated microseconds.
     pub fn poll(&mut self, ctx: &mut Ctx, now: u64) {
+        if let Some(mut b) = self.bridge.take() {
+            b.poll(self, ctx);
+            self.bridge = Some(b);
+        }
         let Some(mut h) = self.host.take() else { return };
         if !self.connected {
             if h.step != 0 || h.since != 0 {
@@ -321,8 +409,9 @@ impl Xudc {
                     ctx.dma_read(ptr, &mut buf);
                     if ep == 0 {
                         self.ep0_in.extend_from_slice(&buf);
+                    } else {
+                        self.in_data.extend_from_slice(&buf);
                     }
-                    self.in_data.extend_from_slice(&buf);
                 } else {
                     // Host -> device: fill the buffer from queued host data.
                     let mut buf = vec![0u8; len];
@@ -709,7 +798,7 @@ mod tests {
         x.write(DB, 1 << 16, &mut ctx);
 
         // The device's descriptor reached the host-facing buffer.
-        assert_eq!(x.in_data, desc);
+        assert_eq!(x.ep0_in, desc);
         // Two transfer events followed the setup event, pointing at the TRBs.
         let e1 = rd(&mut ctx, erst + 16, 16);
         let e2 = rd(&mut ctx, erst + 32, 16);
@@ -769,6 +858,46 @@ mod tests {
         assert!(h.configured);
         assert_eq!(h.next_request(), None);
         assert_eq!(h.string(3), " \"D\"");
+    }
+
+    /// The TM bridge passes the data endpoints' bytes to a TCP client and
+    /// back.
+    #[test]
+    fn the_tm_bridge_passes_bytes_both_ways() {
+        use std::io::{Read, Write};
+        let mut m = mem();
+        let clock = Clock { ticks: 0, ticks_per_us: 1 };
+        let mut sig = Signals::default();
+        let mut ctx = Ctx { mem: &mut m, clock: &clock, sig: &mut sig, cpu: 5, iommu: None };
+        let mut x = Xudc::new();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut b = TmBridge { listener, client: None, log: false };
+        let mut pc = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        pc.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        // The console sent something on its IN endpoint.
+        x.in_data.extend_from_slice(b"hello");
+        for _ in 0..100 {
+            b.poll(&mut x, &mut ctx);
+            if x.in_data.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut got = [0u8; 5];
+        pc.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"hello");
+        // The PC answers: it reaches the OUT side.
+        pc.write_all(&[9, 8, 7]).unwrap();
+        for _ in 0..100 {
+            b.poll(&mut x, &mut ctx);
+            if !x.out_data.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(x.out_data.iter().copied().collect::<Vec<_>>(), vec![9, 8, 7]);
     }
 
     /// A receive on a data endpoint stays pending until the PC sends.

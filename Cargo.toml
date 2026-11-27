@@ -17,6 +17,11 @@ path = "src/main.rs"
 name = "switch-lle-launcher"
 path = "src/bin/launcher.rs"
 
+# Talks to a development unit's tma over the emulator's USB bridge.
+[[bin]]
+name = "switch-lle-tm"
+path = "src/bin/tm.rs"
+
 # Runs the Cortex-A9 core on a flat RAM image (differential testing).
 [[bin]]
 name = "a9run"
