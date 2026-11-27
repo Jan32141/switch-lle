@@ -43,7 +43,26 @@ What tma does with the bridge card so far:
 * register 0x4: written 0 (several times; a reset or acknowledgement);
 * it reads no registers while no PC is there: it waits on one event per
   channel (the card's interrupts), one second at a time;
-* data moves through DMA buffers in memory (format still to be learned).
+* data moves through DMA buffers in memory.
+
+Set-up through the system's pcie service: the card's function is acquired
+by vendor/device id (10ee:7021), 8 MSI vectors are enabled (one event
+each), and a 2 MiB buffer is mapped for DMA (its bus address goes to the
+card). The buffer is laid out as:
+
+```
+0x0000 .. 0x1000        control page
+0x1000 .. 0x1000+S/2    queue A
+0x1000+S/2 .. 0x1000+S  queue B            S = (2 MiB - 4 KiB) & ~0x1fff
+```
+
+Each queue (one per direction, which is which still open) is a shared
+list of slots: a 4 KiB header whose first two u32 are offsets (from the
+queue's start) of the list heads, then equal slots of (payload + 4 KiB),
+`(size - 4 KiB) / slot` of them, each starting with a u32 status (0 =
+free) before its data. Still to learn: the slot header's fields, which
+queue is which, what the control page holds, and which register or MSI
+vector signals what.
 
 ## Packets
 
