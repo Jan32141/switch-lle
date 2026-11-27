@@ -8,6 +8,12 @@
 //!   switch-lle-tm [--port N] file <path>        send a file's bytes, show replies
 //!   switch-lle-tm [--port N] beacon|connect     a control packet (below), show replies
 //!
+//! The dev kits' own (older) tma, as found on 12.x firmware, frames every
+//! packet with a 32-byte header: u32 service id (a hash of the service),
+//! u32 task id, s16 command, u8, u32 body size at 0x0c (at most 0xe000),
+//! then the body. Service 0xcd5ed1b8 is the connection hello: tma sends
+//! the packet back with a text about itself in the body.
+//!
 //! Control packets use the 32-byte header of the host-target protocol as
 //! Atmosphère's open reimplementation (htclow ctrl) lays it out: signature
 //! 0x78825637, sequence id, reserved, body size, version (s16), packet type
@@ -24,6 +30,9 @@ Start the emulator with SL_TM_PORT=<port> (and the dev kit on USB), then:
     switch-lle-tm [--port N] watch              show what the console sends
     switch-lle-tm [--port N] send <hex> [...]   send bytes (e.g. 01020304), show replies
     switch-lle-tm [--port N] file <path>        send a file's bytes, show replies
+    switch-lle-tm [--port N] hello              say hello to tma (service 0xcd5ed1b8), show its answer
+    switch-lle-tm [--port N] packet <service> [command] [body hex]
+                                                a tma packet to any service id (hex)
     switch-lle-tm [--port N] beacon [version]   ask the console who it is (BeaconQuery)
     switch-lle-tm [--port N] connect [version]  start a session (ConnectFromHost)
 
@@ -36,6 +45,44 @@ fn dump(b: &[u8]) -> String {
         let hex: Vec<String> = line.iter().map(|x| format!("{:02x}", x)).collect();
         let text: String = line.iter().map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '.' }).collect();
         s += &format!("  {:06x}  {:<48} {}\n", k * 16, hex.join(" "), text);
+    }
+    s
+}
+
+/// A tma packet: the 32-byte header and the body.
+fn tma_packet(service: u32, command: i16, body: &[u8]) -> Vec<u8> {
+    let mut p = vec![0u8; 32];
+    p[0..4].copy_from_slice(&service.to_le_bytes());
+    p[8..10].copy_from_slice(&command.to_le_bytes());
+    p[12..16].copy_from_slice(&(body.len() as u32).to_le_bytes());
+    p.extend_from_slice(body);
+    p
+}
+
+/// Split what arrived into tma packets and describe each (header fields,
+/// body as text when it is text).
+fn describe(b: &[u8]) -> String {
+    let mut s = String::new();
+    let mut at = 0;
+    while b.len() - at >= 32 {
+        let h = &b[at..at + 32];
+        let w = |o: usize| u32::from_le_bytes(h[o..o + 4].try_into().unwrap());
+        let size = w(12) as usize;
+        let body = &b[at + 32..(at + 32 + size).min(b.len())];
+        s += &format!(
+            "  tma packet: service {:#010x}, task {:#x}, command {}, byte 0x0a {:#x}, body {} bytes{}\n",
+            w(0),
+            w(4),
+            i16::from_le_bytes([h[8], h[9]]),
+            h[10],
+            size,
+            if body.len() < size { " (more to come)" } else { "" }
+        );
+        let text: String = body.iter().take_while(|&&c| c != 0).map(|&c| c as char).collect();
+        if !text.is_empty() && text.chars().all(|c| c == '\n' || c == '\r' || c == '\t' || (' '..='~').contains(&c)) {
+            s += &format!("  body text: {}\n", text.trim_end());
+        }
+        at += 32 + size;
     }
     s
 }
@@ -80,6 +127,7 @@ fn show(c: &mut TcpStream, wait: Option<Duration>) -> std::io::Result<()> {
             Ok(n) => {
                 println!("[{:7.3} s] console -> PC, {} bytes:", start.elapsed().as_secs_f64(), n);
                 print!("{}", dump(&buf[..n]));
+                print!("{}", describe(&buf[..n]));
                 std::io::stdout().flush()?;
             }
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
@@ -106,11 +154,22 @@ fn run() -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     match cmd.as_str() {
         "watch" => show(&mut c, None).map_err(io),
-        "send" | "file" | "beacon" | "connect" => {
+        "send" | "file" | "beacon" | "connect" | "hello" | "packet" => {
             let version = || -> Result<i16, String> {
                 args.get(1).map_or(Ok(0), |v| v.parse().map_err(|_| format!("not a version number: {:?}", v)))
             };
-            let bytes = if cmd == "beacon" {
+            let bytes = if cmd == "hello" {
+                tma_packet(0xcd5e_d1b8, 0, &[])
+            } else if cmd == "packet" {
+                let service = args.get(1).ok_or("packet needs a service id (hex)")?;
+                let service = u32::from_str_radix(service.trim_start_matches("0x"), 16).map_err(|_| format!("not a hex service id: {:?}", service))?;
+                let command: i16 = args.get(2).map_or(Ok(0), |c| c.parse().map_err(|_| format!("not a command number: {:?}", c)))?;
+                let body = match args.get(3) {
+                    Some(h) => parse_hex(h)?,
+                    None => Vec::new(),
+                };
+                tma_packet(service, command, &body)
+            } else if cmd == "beacon" {
                 ctrl_packet(28, version()?)
             } else if cmd == "connect" {
                 ctrl_packet(16, version()?)
@@ -149,6 +208,10 @@ mod tests {
     fn hex_and_dump() {
         assert_eq!(super::parse_hex("01 0a:ff").unwrap(), vec![1, 10, 255]);
         assert!(super::parse_hex("abc").is_err());
+        let p = super::tma_packet(0xcd5e_d1b8, 3, b"hi");
+        assert_eq!((p.len(), &p[..4], &p[8..10], &p[12..16]), (34, &[0xb8, 0xd1, 0x5e, 0xcd][..], &[3, 0][..], &[2, 0, 0, 0][..]));
+        let d = super::describe(&p);
+        assert!(d.contains("service 0xcd5ed1b8") && d.contains("body text: hi"), "{}", d);
         let b = super::ctrl_packet(28, 1);
         assert_eq!(b.len(), 32);
         assert_eq!(&b[..4], &[0x37, 0x56, 0x82, 0x78]);
