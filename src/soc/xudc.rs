@@ -97,6 +97,8 @@ pub struct Xudc {
     pub in_data: Vec<u8>,
     /// Bytes a host sent, waiting for the device's next OUT transfer.
     pub out_data: std::collections::VecDeque<u8>,
+    /// OUT endpoints whose next receive waits for host data (bit = index).
+    out_waiting: u32,
     /// EP0: the bytes of the current control transfer's IN data stage,
     /// whether its status stage has run, whether the guest stalled it.
     ep0_in: Vec<u8>,
@@ -259,6 +261,18 @@ impl Xudc {
         self.post_event(ctx, [lo, hi, self.setup_seq & 0xffff, TRB_SETUP_PACKET_EVENT << 10]);
     }
 
+    /// The PC sends `data` on the OUT endpoints: queue it and complete the
+    /// receives that waited for it.
+    pub fn host_send(&mut self, ctx: &mut Ctx, data: &[u8]) {
+        self.out_data.extend(data.iter().copied());
+        let waiting = std::mem::take(&mut self.out_waiting);
+        for ep in 0..32 {
+            if waiting & (1 << ep) != 0 {
+                self.run_ring(ctx, ep);
+            }
+        }
+    }
+
     /// Process endpoint `ep`'s transfer ring after its doorbell: walk the
     /// TRBs the controller owns, move their data, and post a transfer
     /// event for each that asks for one (IOC).
@@ -292,6 +306,13 @@ impl Xudc {
                 TRB_DATA_STAGE => control & (1 << 16) != 0, // data_stage_dir
                 _ => ep & 1 != 0,                           // dedicated endpoint parity
             };
+            // A receive on a data endpoint waits for the PC to send
+            // something (completing it empty makes the driver post the next
+            // one at once, without end): stop here, it stays pending.
+            if ty == TRB_NORMAL && !dir_in && ep != 0 && self.out_data.is_empty() {
+                self.out_waiting |= 1 << ep;
+                break;
+            }
             let mut residual = 0u32;
             if ty == TRB_NORMAL || ty == TRB_DATA_STAGE {
                 if dir_in {
@@ -748,6 +769,41 @@ mod tests {
         assert!(h.configured);
         assert_eq!(h.next_request(), None);
         assert_eq!(h.string(3), " \"D\"");
+    }
+
+    /// A receive on a data endpoint stays pending until the PC sends.
+    #[test]
+    fn a_bulk_receive_waits_for_the_pc() {
+        let mut m = mem();
+        let clock = Clock { ticks: 0, ticks_per_us: 1 };
+        let mut sig = Signals::default();
+        let mut ctx = Ctx { mem: &mut m, clock: &clock, sig: &mut sig, cpu: 5, iommu: None };
+        let mut x = Xudc::new();
+        let erst = DRAM_BASE + 0x1000;
+        x.regs.set(ERST0BALO, erst as u32);
+        x.regs.set(ERSTSZ, 16);
+        x.regs.set(EREPLO, erst as u32 | EREPLO_ECS);
+        let ecp = DRAM_BASE + 0x2000;
+        x.regs.set(ECPLO, ecp as u32);
+        // EP1 OUT = index 2: its ring holds one 32-byte receive (IOC).
+        let ring = DRAM_BASE + 0x3000;
+        ctx.dma_write(ecp + 2 * EP_CTX_SIZE + 8, &(ring as u32 | 1).to_le_bytes());
+        let buf = DRAM_BASE + 0x4000;
+        let mut t = [0u8; 16];
+        t[0..4].copy_from_slice(&(buf as u32).to_le_bytes());
+        t[8..12].copy_from_slice(&32u32.to_le_bytes());
+        t[12..16].copy_from_slice(&(1u32 | 1 << 5 | TRB_NORMAL << 10).to_le_bytes());
+        ctx.dma_write(ring, &t);
+        x.write(DB, 2 << 8, &mut ctx);
+        // Nothing sent yet: no event, the receive stays pending.
+        assert_eq!(x.regs.get(ST) & ST_IP, 0);
+        assert_eq!(rd(&mut ctx, erst, 16), vec![0; 16]);
+        // The PC sends 5 bytes: they land and the receive completes.
+        x.host_send(&mut ctx, &[1, 2, 3, 4, 5]);
+        assert_eq!(rd(&mut ctx, buf, 5), vec![1, 2, 3, 4, 5]);
+        let e = rd(&mut ctx, erst, 16);
+        assert_eq!(u32::from_le_bytes(e[8..12].try_into().unwrap()) & 0xff_ffff, 27, "residual");
+        assert_ne!(x.regs.get(ST) & ST_IP, 0);
     }
 
     /// An OUT transfer: queued host data is written into the TRB buffer,
