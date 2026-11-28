@@ -622,6 +622,10 @@ impl DrawIo<'_, '_> {
                     raw_handle, tic_id, tsc_id, slot, handle_offset, around.join(" "), tic_base, tsc_base, w
                 );
             }
+            // The hardware samples an empty descriptor as all zeros
+            // (transparent black): HOME's title backdrop samples handle
+            // 0xffffffff and must not show (it drew as a solid box).
+            return Some(empty_texture());
         }
         let fmt = TexFormat::of(format)?;
         let (bw, bhp) = fmt.block;
@@ -681,6 +685,12 @@ impl DrawIo<'_, '_> {
         self.tex_store.insert(key, (hash, t.clone(), pages));
         Some(t)
     }
+}
+
+/// What an empty texture header samples as: transparent black.
+fn empty_texture() -> Arc<Texture> {
+    static T: std::sync::OnceLock<Arc<Texture>> = std::sync::OnceLock::new();
+    T.get_or_init(|| Arc::new(Texture { hash: 0x0e3e_7e7e_0000_0001, va: 0, w: 1, h: 1, rgba: vec![[0; 4]], linear: false, wrap: [0, 0] })).clone()
 }
 
 /// Where a texture header's data is and how big it is: (GPU VA, bytes).
@@ -2391,6 +2401,11 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn an_empty_texture_header_samples_transparent() {
+        assert_eq!(empty_texture().sample(0.5, 0.5), [0.0; 4]);
+    }
 
     /// A 2x2 RGBA8 pitch texture through its header and sampler pools, as
     /// compute shaders reach it.
