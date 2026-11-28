@@ -47,6 +47,10 @@ Start the emulator with SL_TM_PORT=<port> (and the dev kit on USB), then:
     switch-lle-tm [--port N] hb send <header hex> [payload hex]
                                                 send a message to tma, show replies
     switch-lle-tm [--port N] hb control <code>  send a link control code (e.g. -1 close)
+    switch-lle-tm [--port N] hb open [channel]  open a channel (default 1, Control)
+    switch-lle-tm [--port N] hb hello           tma's hello packet on channel 1, show replies
+    switch-lle-tm [--port N] [--task T] hb packet <service> [command] [body hex]
+                                                a tma packet on channel 1
 
 The default port is 20180 (20181 for hb).";
 
@@ -239,7 +243,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     if cmd == "hb" {
-        return hb(&args[1..], port.unwrap_or(20181));
+        return hb(&args[1..], port.unwrap_or(20181), task);
     }
     let port = port.unwrap_or(20180);
     let mut c = TcpStream::connect(("127.0.0.1", port))
@@ -316,8 +320,25 @@ fn hb_frame(hdr: Option<&[u8]>, payload_or_code: &[u8], code: i32) -> Vec<u8> {
     v
 }
 
-/// The header's fields as far as known: i32 kind (negative: channel
-/// control), u16 channel, two bytes, the rest.
+/// A data message's header: i32 total size (header and payload), u16
+/// channel, u8 header size (8), 0.
+fn hb_data_header(channel: u16, payload: usize) -> Vec<u8> {
+    let mut h = ((payload + 8) as i32).to_le_bytes().to_vec();
+    h.extend(channel.to_le_bytes());
+    h.extend([8, 0]);
+    h
+}
+
+fn parse_num(v: &str) -> Result<u16, String> {
+    let r = match v.strip_prefix("0x") {
+        Some(h) => u16::from_str_radix(h, 16),
+        None => v.parse(),
+    };
+    r.map_err(|_| format!("not a number: {:?}", v))
+}
+
+/// The header's fields as far as known: i32 total size (negative: channel
+/// control), u16 channel, u8 header size, 0, the rest.
 fn hb_describe(h: &[u8]) -> String {
     if h.len() < 8 {
         return format!("short header {:02x?}", h);
@@ -369,12 +390,15 @@ fn hb_show(c: &mut TcpStream, limit: Option<Duration>) -> std::io::Result<()> {
             println!("console -> PC: {}, payload {} bytes", hb_describe(hdr), payload.len());
             print!("{}", dump(hdr));
             print!("{}", dump(&payload[..payload.len().min(512)]));
+            if payload.len() >= 32 {
+                print!("{}", describe(payload));
+            }
             buf.drain(..n);
         }
     }
 }
 
-fn hb(args: &[String], port: u16) -> Result<(), String> {
+fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     let mut c = TcpStream::connect(("127.0.0.1", port))
         .map_err(|e| format!("cannot connect to 127.0.0.1:{} ({}); is the emulator running with SL_HB_PORT={}?", port, e, port))?;
@@ -393,6 +417,34 @@ fn hb(args: &[String], port: u16) -> Result<(), String> {
             };
             println!("PC -> console: {}, payload {} bytes", hb_describe(&hdr), payload.len());
             c.write_all(&hb_frame(Some(&hdr), &payload, 0)).map_err(io)?;
+            hb_show(&mut c, Some(Duration::from_secs(3))).map_err(io)
+        }
+        Some("hello") | Some("packet") => {
+            // A tma packet on channel 1 ("Control"), as over USB.
+            let pkt = if args[0] == "hello" {
+                tma_packet(0xcd5e_d1b8, 0, 0, &[])
+            } else {
+                let service = parse_service(args.get(1).ok_or("hb packet needs a service (name or hex id)")?)?;
+                let command: i16 = args.get(2).map_or(Ok(0), |c| c.parse().map_err(|_| format!("not a command number: {:?}", c)))?;
+                let body = match args.get(3) {
+                    Some(h) => parse_hex(h)?,
+                    None => Vec::new(),
+                };
+                tma_packet(service, task, command, &body)
+            };
+            let hdr = hb_data_header(1, pkt.len());
+            println!("PC -> console: {}, payload {} bytes", hb_describe(&hdr), pkt.len());
+            print!("{}", dump(&pkt));
+            c.write_all(&hb_frame(Some(&hdr), &pkt, 0)).map_err(io)?;
+            hb_show(&mut c, Some(Duration::from_secs(5))).map_err(io)
+        }
+        Some("open") => {
+            let ch: u16 = args.get(1).map_or(Ok(1), |v| parse_num(v))?;
+            let mut hdr = (-3i32).to_le_bytes().to_vec();
+            hdr.extend(ch.to_le_bytes());
+            hdr.extend([8, 0]);
+            println!("PC -> console: {}", hb_describe(&hdr));
+            c.write_all(&hb_frame(Some(&hdr), &[0], 0)).map_err(io)?;
             hb_show(&mut c, Some(Duration::from_secs(3))).map_err(io)
         }
         Some("control") => {
