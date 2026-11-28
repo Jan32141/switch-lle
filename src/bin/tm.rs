@@ -51,6 +51,9 @@ Start the emulator with SL_TM_PORT=<port> (and the dev kit on USB), then:
     switch-lle-tm [--port N] hb hello           the session hello (0x30eb2f3a) on channel 0x100, show replies
     switch-lle-tm [--port N] hb ctl <type> [body hex]
                                                 a Control message (u32 type, u32 length, body)
+    switch-lle-tm [--port N] hb get <name> <key>   read a system setting through tma (after hb start)
+    switch-lle-tm [--port N] hb set <name> <key> <hex>
+                                                write one (as a 64-byte value; careful: it is saved)
     switch-lle-tm [--port N] hb probe           open channel 1 and try each Control type tma handles
     switch-lle-tm [--port N] hb start           open Control, announce channel 0x100 (tma_hb), open it,
                                                 say hello there, ask TMADiagnosticsService (command 69)
@@ -464,6 +467,60 @@ fn hb_show(c: &mut TcpStream, limit: Option<Duration>) -> std::io::Result<()> {
     }
 }
 
+/// Wait for SettingsService's answer on channel 0x100 and print it.
+fn hb_settings_reply(c: &mut TcpStream, limit: Duration) -> std::io::Result<()> {
+    let sid = service_id("SettingsService");
+    let start = Instant::now();
+    c.set_read_timeout(Some(Duration::from_millis(200)))?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 65536];
+    while start.elapsed() < limit {
+        match c.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(e) => return Err(e),
+        }
+        while buf.len() >= 8 {
+            let h = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+            if h == u32::MAX {
+                buf.drain(..8);
+                continue;
+            }
+            let p = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+            let n = 8 + h as usize + p as usize;
+            if buf.len() < n {
+                break;
+            }
+            let payload = buf[8 + h as usize..n].to_vec();
+            buf.drain(..n);
+            if payload.len() < 32 || u32::from_le_bytes(payload[0..4].try_into().unwrap()) != sid {
+                continue;
+            }
+            let body = &payload[32..];
+            if body.len() < 5 {
+                println!("SettingsService answered with {} bytes: {:02x?}", body.len(), body);
+                return Ok(());
+            }
+            let op = u32::from_le_bytes(body[0..4].try_into().unwrap());
+            let ok = body[4] != 0;
+            println!("SettingsService: op {} {}", op, if ok { "ok" } else { "FAILED (unknown setting, or not allowed)" });
+            if body.len() > 5 {
+                let v = &body[5..];
+                let end = v.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+                println!("value (64 bytes, {} used):", end);
+                print!("{}", dump(&v[..end.max(1)]));
+                if end >= 4 {
+                    println!("  as u32: {}", u32::from_le_bytes(v[0..4].try_into().unwrap()));
+                }
+            }
+            return Ok(());
+        }
+    }
+    println!("(no answer from SettingsService; run hb start first in this emulator session)");
+    Ok(())
+}
+
 fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     let mut c = TcpStream::connect(("127.0.0.1", port))
@@ -513,6 +570,35 @@ fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
             println!("PC -> console: {}", hb_describe(&hdr));
             c.write_all(&hb_frame(Some(&hdr), &[0], 0)).map_err(io)?;
             hb_show(&mut c, Some(Duration::from_secs(3))).map_err(io)
+        }
+        Some("get") | Some("set") => {
+            // SettingsService: u32 op (2 get, 1 set), name and key as C
+            // strings, for a set the 64-byte value. tma answers u32 op,
+            // u8 ok and for a get the 64-byte value.
+            let name = args.get(1).ok_or("hb get/set needs a settings name and a key")?;
+            let key = args.get(2).ok_or("hb get/set needs a settings name and a key")?;
+            let set = args[0] == "set";
+            let mut body = (if set { 1u32 } else { 2u32 }).to_le_bytes().to_vec();
+            for s in [name, key] {
+                if s.len() >= 64 {
+                    return Err(format!("{:?} is too long (at most 63 bytes)", s));
+                }
+                body.extend(s.as_bytes());
+                body.push(0);
+            }
+            if set {
+                let v = parse_hex(args.get(3).ok_or("hb set needs a value (hex, at most 64 bytes)")?)?;
+                if v.len() > 64 {
+                    return Err("the value is at most 64 bytes".into());
+                }
+                let mut v64 = v.clone();
+                v64.resize(64, 0);
+                body.extend(v64);
+            }
+            let pkt = tma_packet(service_id("SettingsService"), 1, 0, &body);
+            println!("PC -> console: SettingsService {} {}!{}", if set { "set" } else { "get" }, name, key);
+            c.write_all(&hb_frame(Some(&hb_data_header(0x100, pkt.len())), &pkt, 0)).map_err(io)?;
+            hb_settings_reply(&mut c, Duration::from_secs(5)).map_err(io)
         }
         Some("ctl") => {
             // A Control channel message: u32 type, u32 total length, body.

@@ -175,6 +175,14 @@ CoredumpService `0x50bf64e6`, EnvService `0xc191dac9`, SettingsService
 `0xba2c1174`, BenchmarkReportService `0x378d2db4`,
 PerformanceMonitor::Service `0xa148f3a6`.
 
+SettingsService (any command) takes a body of u32 op (2: get, 1: set),
+the settings name and key as zero-terminated strings (at most 64 bytes
+each) and for a set a 64-byte value; it gets the value with
+GetSettingsItemValue (set:sys) and sets it with set:fd
+SetSettingsItemValue (size 64), then reads it back. It answers u32 op,
+u8 success and for a get the 64-byte value. A check before (through the
+settings service) can refuse both.
+
 TMADiagnosticsService takes command 69 only, with a 4-byte sub-command in
 the body, and answers with a 4-byte result.
 
