@@ -48,12 +48,12 @@ Start the emulator with SL_TM_PORT=<port> (and the dev kit on USB), then:
                                                 send a message to tma, show replies
     switch-lle-tm [--port N] hb control <code>  send a link control code (e.g. -1 close)
     switch-lle-tm [--port N] hb open [channel]  open a channel (default 1, Control)
-    switch-lle-tm [--port N] hb hello           tma's USB hello packet on channel 0x100, show replies
+    switch-lle-tm [--port N] hb hello           the session hello (0x30eb2f3a) on channel 0x100, show replies
     switch-lle-tm [--port N] hb ctl <type> [body hex]
                                                 a Control message (u32 type, u32 length, body)
     switch-lle-tm [--port N] hb probe           open channel 1 and try each Control type tma handles
     switch-lle-tm [--port N] hb start           open Control, announce channel 0x100 (tma_hb), open it,
-                                                ask TMADiagnosticsService (command 69) there
+                                                say hello there, ask TMADiagnosticsService (command 69)
     switch-lle-tm [--port N] [--task T] hb packet <service> [command] [body hex]
                                                 a tma packet on channel 0x100 (after hb start)
 
@@ -325,6 +325,10 @@ fn hb_frame(hdr: Option<&[u8]>, payload_or_code: &[u8], code: i32) -> Vec<u8> {
     v
 }
 
+/// The hello of tma's session on the host bridge (channel 0x100): a u32
+/// body; tma answers with a text about itself, as to the USB hello.
+const HB_HELLO: u32 = 0x30eb_2f3a;
+
 /// A data message's header: i32 total size (header and payload), u16
 /// channel, u8 header size (8), 0.
 fn hb_data_header(channel: u16, payload: usize) -> Vec<u8> {
@@ -484,7 +488,7 @@ fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
         Some("hello") | Some("packet") => {
             // A tma packet on channel 1 ("Control"), as over USB.
             let pkt = if args[0] == "hello" {
-                tma_packet(0xcd5e_d1b8, 0, 0, &[])
+                tma_packet(HB_HELLO, 0, 0, &[0; 4])
             } else {
                 let service = parse_service(args.get(1).ok_or("hb packet needs a service (name or hex id)")?)?;
                 let command: i16 = args.get(2).map_or(Ok(0), |c| c.parse().map_err(|_| format!("not a command number: {:?}", c)))?;
@@ -539,7 +543,10 @@ fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
             send_ctl(&mut c, &msg).map_err(io)?;
             hb_show(&mut c, Some(Duration::from_secs(3))).map_err(io)?;
             step(&mut c, "open channel 0x100 (tma_hb)", open_header(0x100), vec![0], 3)?;
-            // Packets on 0x100 go straight to tma's services (no hello).
+            // The session's hello: tma answers with what it is (as the USB
+            // hello) and from then on serves.
+            let pkt = tma_packet(HB_HELLO, 0, 0, &[0; 4]);
+            step(&mut c, "hello (0x30eb2f3a) on channel 0x100", hb_data_header(0x100, pkt.len()), pkt, 4)?;
             let pkt = tma_packet(service_id("TMADiagnosticsService"), 1, 69, &[0, 0, 0, 0]);
             step(&mut c, "TMADiagnosticsService command 69 on channel 0x100", hb_data_header(0x100, pkt.len()), pkt, 5)
         }

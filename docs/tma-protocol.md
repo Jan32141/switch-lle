@@ -126,9 +126,11 @@ copies it as a C string) padded to 4 bytes, u16
 channel, u8 flags (bit 0: on) and 7 more bytes. For the name `tma_hb`
 tma creates its channel 0x100 and opens it; once both sides opened it,
 tma starts its `nn.tma.TICS_SESSION` thread, which reads tma packets
-(the 32-byte header and body, as over USB) from it. There is no hello:
-`0xf8da3cd6` (a text, at most 0xffc bytes) and `0x30eb2f3a` (a u32) are
-handled by the session itself, every other packet goes to the services.
+(the 32-byte header and body, as over USB) from it. The session handles
+two ids itself: `0x30eb2f3a` is its hello (a u32 body; tma answers with
+its text about the target, connection type "HBX", and marks the session
+connected) and `0xf8da3cd6` a host text (at most 0xffc bytes); every
+other packet goes to the services.
 This works after a type 9, which installs what creates named channels;
 tma answers type 9 with a type 16 of its own (status 0x80000000, an
 empty list). Type 17 makes tma close the bridge connection (it posts the
