@@ -183,6 +183,13 @@ SetSettingsItemValue (size 64), then reads it back. It answers u32 op,
 u8 success and for a get the 64-byte value. A check before (through the
 settings service) can refuse both.
 
+DebugService: commands 65 and 94 have their own handlers; for any other
+command the body is u32 op, u64, then per op. Op 1 (LoadExe) takes the
+program's path and its arguments as C strings (at most 1024 bytes each)
+and has the debug monitor (`dmnt:-`) load it; the answer (u32 7, ...)
+carries the new process id. Op 0x20 is a variant answering 16 bytes,
+op 0x1a attaches to a process when it starts.
+
 TMADiagnosticsService takes command 69 only, with a 4-byte sub-command in
 the body, and answers with a 4-byte result.
 

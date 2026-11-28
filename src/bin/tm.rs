@@ -55,6 +55,8 @@ Start the emulator with SL_TM_PORT=<port> (and the dev kit on USB), then:
     switch-lle-tm [--port N] hb get <name> <key>   read a system setting through tma (after hb start)
     switch-lle-tm [--port N] hb set <name> <key> <hex>
                                                 write one (as a 64-byte value; careful: it is saved)
+    switch-lle-tm [--port N] hb launch <path> [args]
+                                                have tma load a program from the PC (DebugService LoadExe)
     switch-lle-tm [--port N] hb probe           open channel 1 and try each Control type tma handles
     switch-lle-tm [--port N] hb start           open Control, announce channel 0x100 (tma_hb), open it,
                                                 say hello there, ask TMADiagnosticsService (command 69)
@@ -619,6 +621,27 @@ fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
             println!("PC -> console: SettingsService {} {}!{}", if set { "set" } else { "get" }, name, key);
             c.write_all(&hb_frame(Some(&hb_data_header(0x100, pkt.len())), &pkt, 0)).map_err(io)?;
             hb_settings_reply(&mut c, Duration::from_secs(5)).map_err(io)
+        }
+        Some("launch") => {
+            // DebugService op 1 (LoadExe): u32 op, u64 0, the program's path
+            // and its arguments as C strings (at most 1024 bytes each). tma
+            // has dmnt load it; dmnt reads the file from the PC through
+            // HostIO, so watch what tma asks for.
+            let path = args.get(1).ok_or("hb launch needs the program's path (as the PC would give it)")?;
+            let argv = args.get(2).map(String::as_str).unwrap_or("");
+            if path.len() >= 1024 || argv.len() >= 1024 {
+                return Err("path and arguments are at most 1023 bytes".into());
+            }
+            let mut body = 1u32.to_le_bytes().to_vec();
+            body.extend(0u64.to_le_bytes());
+            body.extend(path.as_bytes());
+            body.push(0);
+            body.extend(argv.as_bytes());
+            body.push(0);
+            let pkt = request_packet(service_id("DebugService"), task, 1, &body);
+            println!("PC -> console: DebugService LoadExe {:?} {:?}; showing what tma sends for 30 s", path, argv);
+            c.write_all(&hb_frame(Some(&hb_data_header(0x100, pkt.len())), &pkt, 0)).map_err(io)?;
+            hb_show(&mut c, Some(Duration::from_secs(30))).map_err(io)
         }
         Some("ctl") => {
             // A Control channel message: u32 type, u32 total length, body.
