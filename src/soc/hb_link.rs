@@ -14,7 +14,7 @@
 //! | 0x104, 0x108 | written 0xff, 0x88 while setting up |
 //! | 0x10c | a connection nonce tma writes before it rings the doorbell |
 //! | 0x110 | nonzero once the PC accepted the connection |
-//! | 0x118/0x11c | a bus address of a 2 MiB buffer in the console's memory |
+//! | 0x118/0x11c | bus address of a 2 MiB buffer in the console's memory: payloads' 16-byte-aligned part is there |
 //!
 //! The card raises MSI vector 0 for channel 0 (tma waits on it, five
 //! seconds at a time; on a timeout it pings).
@@ -197,7 +197,7 @@ impl HbLink {
 
     /// Do what the doorbell and the queues ask; true when the card should
     /// raise its interrupt.
-    pub fn service(&mut self, mem: &mut dyn Dma) -> bool {
+    pub fn service(&mut self, mem: &mut dyn Dma, host: &mut dyn Dma) -> bool {
         if !self.pc {
             self.doorbell = false;
             return false;
@@ -210,11 +210,11 @@ impl HbLink {
                     irq = true;
                 }
             } else {
-                irq |= self.take_sent(mem);
+                irq |= self.take_sent(mem, host);
             }
         }
         if self.connected {
-            irq |= self.post_pending(mem);
+            irq |= self.post_pending(mem, host);
         }
         irq
     }
@@ -230,7 +230,7 @@ impl HbLink {
     }
 
     /// Take what tma posted in its sending queue.
-    fn take_sent(&mut self, mem: &mut dyn Dma) -> bool {
+    fn take_sent(&mut self, mem: &mut dyn Dma, host: &mut dyn Dma) -> bool {
         let q = self.queue_a();
         let mut any = false;
         for _ in 0..SLOTS {
@@ -265,7 +265,7 @@ impl HbLink {
                     mem.read(s + 0xc, &mut hdr);
                 }
                 let mut payload = vec![0; len];
-                mem.read(s + 0x1000, &mut payload);
+                self.read_payload(mem, host, s + 0x1000, &mut payload);
                 Msg::Data(hdr, payload)
             };
             mem.w32(s + 4, 0);
@@ -288,10 +288,10 @@ impl HbLink {
     }
 
     /// Put waiting messages into tma's receiving queue.
-    fn post_pending(&mut self, mem: &mut dyn Dma) -> bool {
+    fn post_pending(&mut self, mem: &mut dyn Dma, host: &mut dyn Dma) -> bool {
         let mut any = false;
         while let Some(m) = self.to_target.front() {
-            if !post(mem, self.queue_b(), m) {
+            if !self.post(mem, host, self.queue_b(), m) {
                 break;
             }
             if self.log {
@@ -302,42 +302,59 @@ impl HbLink {
         }
         any
     }
+
+    /// Post one message into the queue at `q` as its producer; false when
+    /// every slot is still in use.
+    fn post(&self, mem: &mut dyn Dma, host: &mut dyn Dma, q: u64, m: &Msg) -> bool {
+        let pos = mem.r32(q + 4);
+        let held = mem.r32(q);
+        if !valid_slot(pos) || !valid_slot(held) {
+            return false;
+        }
+        let next = (pos - QUEUE_HEADER) / SLOT + 1;
+        let x = QUEUE_HEADER + (next % SLOTS) * SLOT;
+        if x == held {
+            return false;
+        }
+        let s = q + x as u64;
+        mem.w32(s, 0);
+        let word = match m {
+            Msg::Control(c) => *c as u32,
+            Msg::Data(hdr, payload) => {
+                let hdr = &hdr[..hdr.len().min(MAX_HEADER as usize)];
+                let payload = &payload[..payload.len().min(PAYLOAD as usize)];
+                mem.w32(s + 8, hdr.len() as u32);
+                mem.write(s + 0xc, hdr);
+                self.write_payload(mem, host, s + 0x1000, payload);
+                payload.len() as u32 | if hdr.is_empty() { 0 } else { HAS_HEADER }
+            }
+        };
+        mem.w32(s + 4, word);
+        mem.w32(q + pos as u64, x);
+        mem.w32(q + 4, x);
+        true
+    }
+
+    /// Payloads: their 16-byte-aligned part is in the console's buffer at
+    /// the bus address tma gave (at the same offset as in the BAR), the
+    /// rest in the BAR.
+    fn read_payload(&self, mem: &mut dyn Dma, host: &mut dyn Dma, at: u64, out: &mut [u8]) {
+        let bulk = if self.buf != 0 { out.len() & !0xf } else { 0 };
+        host.read(self.buf + (at - self.base), &mut out[..bulk]);
+        mem.read(at + bulk as u64, &mut out[bulk..]);
+    }
+
+    fn write_payload(&self, mem: &mut dyn Dma, host: &mut dyn Dma, at: u64, data: &[u8]) {
+        mem.write(at, data);
+        if self.buf != 0 {
+            let bulk = data.len() & !0xf;
+            host.write(self.buf + (at - self.base), &data[..bulk]);
+        }
+    }
 }
 
 fn valid_slot(off: u32) -> bool {
     off >= QUEUE_HEADER && off < QUEUE_HEADER + SLOTS * SLOT && (off - QUEUE_HEADER) % SLOT == 0
-}
-
-/// Post one message into the queue at `q` as its producer; false when
-/// every slot is still in use.
-fn post(mem: &mut dyn Dma, q: u64, m: &Msg) -> bool {
-    let pos = mem.r32(q + 4);
-    let held = mem.r32(q);
-    if !valid_slot(pos) || !valid_slot(held) {
-        return false;
-    }
-    let next = (pos - QUEUE_HEADER) / SLOT + 1;
-    let x = QUEUE_HEADER + (next % SLOTS) * SLOT;
-    if x == held {
-        return false;
-    }
-    let s = q + x as u64;
-    mem.w32(s, 0);
-    let word = match m {
-        Msg::Control(c) => *c as u32,
-        Msg::Data(hdr, payload) => {
-            let hdr = &hdr[..hdr.len().min(MAX_HEADER as usize)];
-            let payload = &payload[..payload.len().min(PAYLOAD as usize)];
-            mem.w32(s + 8, hdr.len() as u32);
-            mem.write(s + 0xc, hdr);
-            mem.write(s + 0x1000, payload);
-            payload.len() as u32 | if hdr.is_empty() { 0 } else { HAS_HEADER }
-        }
-    };
-    mem.w32(s + 4, word);
-    mem.w32(q + pos as u64, x);
-    mem.w32(q + 4, x);
-    true
 }
 
 pub fn describe(m: &Msg) -> String {
@@ -474,26 +491,59 @@ mod tests {
     use super::*;
 
     const BUF: u64 = 0x10_0000;
+    /// Bus address of the console's buffer.
+    const HOST: u64 = 0x8000_0000;
 
-    struct Mem(Vec<u8>);
+    /// The BAR (at BUF) or the console's buffer (at HOST).
+    struct Mem(u64, Vec<u8>);
 
     impl Dma for Mem {
         fn read(&mut self, addr: u64, out: &mut [u8]) {
-            let a = (addr - BUF) as usize;
-            out.copy_from_slice(&self.0[a..a + out.len()]);
+            let a = (addr - self.0) as usize;
+            out.copy_from_slice(&self.1[a..a + out.len()]);
         }
 
         fn write(&mut self, addr: u64, data: &[u8]) {
-            let a = (addr - BUF) as usize;
-            self.0[a..a + data.len()].copy_from_slice(data);
+            let a = (addr - self.0) as usize;
+            self.1[a..a + data.len()].copy_from_slice(data);
         }
     }
 
-    fn linked() -> (HbLink, Mem) {
+    struct Both(Mem, Mem);
+
+    impl Both {
+        fn service(&mut self, l: &mut HbLink) -> bool {
+            l.service(&mut self.0, &mut self.1)
+        }
+
+        fn r32(&mut self, a: u64) -> u32 {
+            self.0.r32(a)
+        }
+
+        fn w32(&mut self, a: u64, v: u32) {
+            self.0.w32(a, v)
+        }
+
+        /// A payload as tma lays it out: the aligned part in the console's
+        /// buffer, the rest in the BAR.
+        fn write_payload(&mut self, at: u64, p: &[u8]) {
+            let bulk = p.len() & !0xf;
+            self.1.write(HOST + (at - BUF), &p[..bulk]);
+            self.0.write(at + bulk as u64, &p[bulk..]);
+        }
+
+        fn read_payload(&mut self, at: u64, p: &mut [u8]) {
+            let bulk = p.len() & !0xf;
+            self.1.read(HOST + (at - BUF), &mut p[..bulk]);
+            self.0.read(at + bulk as u64, &mut p[bulk..]);
+        }
+    }
+
+    fn linked() -> (HbLink, Both) {
         let mut l = HbLink::new(true, false);
         l.base = BUF;
-        let mut m = Mem(vec![0; BUF_SIZE as usize]);
-        l.write(REG_BUF_LO, BUF as u32);
+        let mut m = Both(Mem(BUF, vec![0; BUF_SIZE as usize]), Mem(HOST, vec![0; BUF_SIZE as usize]));
+        l.write(REG_BUF_LO, HOST as u32);
         l.write(REG_BUF_HI, 0);
         // tma's sending queue after its reset.
         let qa = BUF + 0x1000;
@@ -504,20 +554,20 @@ mod tests {
         l.write(REG_NONCE, 0x1234);
         assert_eq!(l.read(REG_ACCEPT, 0), Some(0));
         l.write(REG_DOORBELL0, 1);
-        assert!(l.service(&mut m));
+        assert!(m.service(&mut l));
         assert_eq!(l.read(REG_ACCEPT, 0), Some(1));
         (l, m)
     }
 
     /// tma's way of posting: the slot at its position links the new one.
-    fn tma_post(m: &mut Mem, slot: u32, word: u32, hdr: &[u8], payload: &[u8]) {
+    fn tma_post(m: &mut Both, slot: u32, word: u32, hdr: &[u8], payload: &[u8]) {
         let q = BUF + 0x1000;
         let s = q + slot as u64;
         m.w32(s, 0);
-        m.write(s + 0x1000, payload);
+        m.write_payload(s + 0x1000, payload);
         if !hdr.is_empty() {
             m.w32(s + 8, hdr.len() as u32);
-            m.write(s + 0xc, hdr);
+            m.0.write(s + 0xc, hdr);
         }
         m.w32(s + 4, word);
         let pos = m.r32(q + 4);
@@ -526,7 +576,7 @@ mod tests {
     }
 
     /// tma's way of reading: follow the next offsets from its position.
-    fn tma_read(m: &mut Mem, cur: &mut u32) -> Option<(u32, Vec<u8>, Vec<u8>)> {
+    fn tma_read(m: &mut Both, cur: &mut u32) -> Option<(u32, Vec<u8>, Vec<u8>)> {
         let q = BUF + 0x1000 + QUEUE as u64;
         let x = m.r32(q + *cur as u64);
         if x == 0 {
@@ -535,12 +585,27 @@ mod tests {
         let s = q + x as u64;
         let w = m.r32(s + 4);
         let mut hdr = vec![0; if w & HAS_HEADER != 0 { m.r32(s + 8) as usize } else { 0 }];
-        m.read(s + 0xc, &mut hdr);
+        m.0.read(s + 0xc, &mut hdr);
         let mut p = vec![0; if w & CONTROL != 0 { 0 } else { (w & !HAS_HEADER) as usize }];
-        m.read(s + 0x1000, &mut p);
+        m.read_payload(s + 0x1000, &mut p);
         m.w32(q, x);
         *cur = x;
         Some((w, hdr, p))
+    }
+
+    #[test]
+    fn long_payloads_go_through_the_consoles_buffer() {
+        let (mut l, mut m) = linked();
+        let body: Vec<u8> = (0..40u8).collect();
+        let s1 = QUEUE_HEADER + SLOT;
+        tma_post(&mut m, s1, 40 | HAS_HEADER, &[0x30, 0, 0, 0, 1, 0, 8, 0], &body);
+        l.write(REG_DOORBELL0, 1);
+        m.service(&mut l);
+        assert_eq!(l.from_target.pop_front(), Some(Msg::Data(vec![0x30, 0, 0, 0, 1, 0, 8, 0], body.clone())));
+        l.to_target.push_back(Msg::Data(vec![0x30, 0, 0, 0, 1, 0, 8, 0], body.clone()));
+        m.service(&mut l);
+        let mut cur = QUEUE_HEADER;
+        assert_eq!(tma_read(&mut m, &mut cur).unwrap().2, body);
     }
 
     #[test]
@@ -556,7 +621,7 @@ mod tests {
         tma_post(&mut m, s1, 5 | HAS_HEADER, &[1, 2, 3, 4, 1, 0, 8, 0], b"hello");
         tma_post(&mut m, s1 + SLOT, PING as u32, &[], &[]);
         l.write(REG_DOORBELL0, 1);
-        assert!(l.service(&mut m));
+        assert!(m.service(&mut l));
         assert_eq!(l.from_target.pop_front(), Some(Msg::Data(vec![1, 2, 3, 4, 1, 0, 8, 0], b"hello".to_vec())));
         assert!(l.from_target.is_empty());
         // The card moved its position and cleared the length words.
@@ -576,7 +641,7 @@ mod tests {
         for k in 0..20u8 {
             l.to_target.push_back(Msg::Data(vec![0, 0, 0, 0, 0, 1, 8, 0], vec![k; 3]));
         }
-        assert!(l.service(&mut m));
+        assert!(m.service(&mut l));
         // 14 slots, one always held by tma: 13 fit.
         assert_eq!(l.to_target.len(), 7);
         let mut cur = QUEUE_HEADER;
@@ -587,7 +652,7 @@ mod tests {
             assert_eq!(p, vec![k; 3]);
         }
         assert!(tma_read(&mut m, &mut cur).is_none());
-        assert!(l.service(&mut m));
+        assert!(m.service(&mut l));
         assert!(l.to_target.is_empty());
         for k in 13..20u8 {
             assert_eq!(tma_read(&mut m, &mut cur).unwrap().2, vec![k; 3]);
@@ -599,7 +664,7 @@ mod tests {
         let (mut l, mut m) = linked();
         // Some traffic moves the card's producer position.
         l.to_target.push_back(Msg::Control(PONG));
-        assert!(l.service(&mut m));
+        assert!(m.service(&mut l));
         let qb = BUF + 0x1000 + QUEUE as u64;
         assert_ne!(m.r32(qb + 4), QUEUE_HEADER);
         // tma closes, resets its queues and connects again.
@@ -607,22 +672,22 @@ mod tests {
         let pos = m.r32(qa + 4);
         m.w32(qa + pos as u64, 0xfffe_fcf3);
         l.write(REG_DOORBELL0, 1);
-        l.service(&mut m);
+        m.service(&mut l);
         assert_eq!(l.read(REG_ACCEPT, 0), Some(0));
         m.w32(qa, QUEUE_HEADER);
         m.w32(qa + 4, QUEUE_HEADER);
         m.w32(qa + QUEUE_HEADER as u64, 0);
         l.write(REG_NONCE, 0x55);
         l.write(REG_DOORBELL0, 1);
-        assert!(l.service(&mut m));
+        assert!(m.service(&mut l));
         assert_eq!(l.read(REG_ACCEPT, 0), Some(1));
         assert_eq!(m.r32(qb + 4), QUEUE_HEADER, "the receiving queue starts over");
         // And a reconnect without a close in between also starts over.
         l.to_target.push_back(Msg::Control(PONG));
-        l.service(&mut m);
+        m.service(&mut l);
         l.write(REG_NONCE, 0x66);
         l.write(REG_DOORBELL0, 1);
-        assert!(l.service(&mut m));
+        assert!(m.service(&mut l));
         assert_eq!(m.r32(qb + 4), QUEUE_HEADER);
     }
 
@@ -632,7 +697,7 @@ mod tests {
         l.write(REG_DOORBELL0, 3);
         assert_eq!(l.read(REG_ACCEPT, 0), Some(0));
         l.write(REG_DOORBELL0, 1);
-        assert!(!l.service(&mut m), "no nonce since the reset");
+        assert!(!m.service(&mut l), "no nonce since the reset");
     }
 
     #[test]

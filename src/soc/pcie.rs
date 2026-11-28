@@ -145,12 +145,13 @@ impl HostBridge {
     }
 
     /// Serve the link; true when the card raises its interrupt.
-    fn poll(&mut self, _ctx: &mut Ctx) -> bool {
+    fn poll(&mut self, ctx: &mut Ctx) -> bool {
         if let Some(h) = self.host.as_mut() {
             h.poll(&mut self.link);
         }
-        // The queues live in the card's own BAR memory.
-        let irq = self.link.service(&mut BarMem(&mut self.regs));
+        // The queues live in the card's own BAR memory; payloads partly in
+        // the console's buffer (through the SMMU).
+        let irq = self.link.service(&mut BarMem(&mut self.regs), ctx);
         if let Some(h) = self.host.as_mut() {
             h.poll(&mut self.link);
         }
@@ -465,6 +466,19 @@ impl Mmio for Pcie {
 mod tests {
     use super::*;
 
+    /// Memory from a base address (for the console's buffer in tests).
+    struct Below<'a>(u64, &'a mut Vec<u32>);
+
+    impl crate::soc::hb_link::Dma for Below<'_> {
+        fn read(&mut self, addr: u64, out: &mut [u8]) {
+            BarMem(self.1).read(addr - self.0, out)
+        }
+
+        fn write(&mut self, addr: u64, data: &[u8]) {
+            BarMem(self.1).write(addr - self.0, data)
+        }
+    }
+
     /// tma's first connection as logged on an SDEV: its queues are in the
     /// card's BAR; it opens channel 1 and pings.
     #[test]
@@ -482,8 +496,9 @@ mod tests {
         for (off, v) in [(0x1000, 0x1000), (0x1004, 0x1000), (0x2004, 0), (0x10c, 0x7604_023a), (0x3c, 1)] {
             w(&mut h, off, v);
         }
+        let mut host = vec![0u32; 0x1000];
         let mut mem = BarMem(&mut h.regs);
-        assert!(h.link.service(&mut mem));
+        assert!(h.link.service(&mut mem, &mut Below(0x8000_0000, &mut host)));
         assert_eq!(h.read(0x110), 1);
         // The open message on channel 1 and a ping.
         for (off, v) in [
@@ -502,7 +517,7 @@ mod tests {
             w(&mut h, off, v);
         }
         let mut mem = BarMem(&mut h.regs);
-        assert!(h.link.service(&mut mem));
+        assert!(h.link.service(&mut mem, &mut Below(0x8000_0000, &mut host)));
         assert_eq!(h.link.from_target.pop_front(), Some(Msg::Data(vec![0xfd, 0xff, 0xff, 0xff, 1, 0, 8, 0], vec![0])));
         assert_eq!(h.read(0x1000), 0x23000, "the card's position");
         // The pong in queue B (at 0x100000): slot 0 links slot 1.

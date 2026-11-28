@@ -51,7 +51,7 @@ registers (BAR0, 32-bit) through the pcie service.
 | 0x104, 0x108 | written 0xff and 0x88 during set-up |
 | 0x10c | a connection nonce (random ^ 0xbeef, plus 1) |
 | 0x110 | nonzero once the PC accepted the connection |
-| 0x118 (64-bit) | the bus address of a 2 MiB buffer in the console's memory |
+| 0x118 (64-bit) | the bus address of a 2 MiB buffer in the console's memory, a mirror of the BAR for payloads |
 
 Handshake, retried every 100 ms for up to five seconds: write 0 to 0x4;
 wait until the function is acquired; write the buffer address, 0x10001 to
@@ -85,6 +85,9 @@ size the driver uses). Both directions work alike:
   (bit 31: a control slot, the whole word a negative code; bit 29: a
   header follows), u32 +8 the header's length, the header from +0xc, the
   payload from +0x1000.
+* Payloads are split: their 16-byte-aligned part (length & ~0xf) is in
+  the console's buffer (register 0x118) at the same offset as in the
+  BAR, the rest in the BAR. The card writes and reads that part by DMA.
 * The producer fills a slot, writes its offset into the next field of the
   slot at its position and moves its position there. The consumer follows
   the next fields from its position; once done with a slot it clears the
