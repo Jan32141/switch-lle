@@ -363,8 +363,8 @@ fn announce_body(name: &str, channel: u16) -> Vec<u8> {
 }
 
 /// Send a Control message as tma reads it: the 8-byte header in one
-/// bridge message, then (once tma asked for it) the body in another; tma
-/// reads the header first and drops what it did not ask for yet.
+/// bridge message, then the body in another (tma reads the header first,
+/// then exactly the rest; one piece works as well).
 fn send_ctl(c: &mut TcpStream, msg: &[u8]) -> std::io::Result<()> {
     let (head, body) = msg.split_at(8.min(msg.len()));
     c.write_all(&hb_frame(Some(&hb_data_header(1, head.len())), head, 0))?;
