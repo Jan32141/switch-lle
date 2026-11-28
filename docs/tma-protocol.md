@@ -99,9 +99,19 @@ tma's first message after connecting opens channel 1: header
 `fd ff ff ff 01 00 08 00` (kind -3, channel 1, header size 8), one
 payload byte 0.
 
-Messages carry a header of at least 8 bytes: i32 kind (negative: channel
-control, -1/-2 close, -3 open), u16 channel at +4 (tma has two: 1
-"Control" and 0x100 "tma_hb"), then more fields, and the payload.
+Messages carry a header of at least 8 bytes: i32 total size (header and
+payload; negative: channel control, -1/-2 close, -3 open), u16 channel at
++4 (tma has two: 1 "Control" and 0x100 "tma_hb"), u8 header size (8, or
+12 with a u32 argument at +8), 0, and the payload. A channel is up once
+both sides opened it; a second open from the PC makes tma flush the
+channel and open it again.
+
+The Control channel is a byte stream of messages: u32 type, u32 total
+length, body. tma handles types 4-9, 16, 17, 18 and 20 from the PC and
+ignores others (tma packets, as over USB, are not understood there).
+Bodies use fields of a 12-byte descriptor (u32 length first), the data,
+and padding to 4 bytes. tma itself sends type 3 (16 bytes: two u32) and
+type 7 (a u32 and data) requests and expects type 0x12 answers.
 
 The emulator plays the PC with `SL_HB_PORT=<port>`: the card answers the
 handshake and pings itself and passes the messages to a TCP client

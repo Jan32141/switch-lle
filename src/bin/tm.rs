@@ -49,6 +49,9 @@ Start the emulator with SL_TM_PORT=<port> (and the dev kit on USB), then:
     switch-lle-tm [--port N] hb control <code>  send a link control code (e.g. -1 close)
     switch-lle-tm [--port N] hb open [channel]  open a channel (default 1, Control)
     switch-lle-tm [--port N] hb hello           tma's hello packet on channel 1, show replies
+    switch-lle-tm [--port N] hb ctl <type> [body hex]
+                                                a Control message (u32 type, u32 length, body)
+    switch-lle-tm [--port N] hb probe           open channel 1 and try each Control type tma handles
     switch-lle-tm [--port N] [--task T] hb packet <service> [command] [body hex]
                                                 a tma packet on channel 1
 
@@ -329,6 +332,14 @@ fn hb_data_header(channel: u16, payload: usize) -> Vec<u8> {
     h
 }
 
+/// A Control channel message: u32 type, u32 total length, body.
+fn ctl_msg(ty: u32, body: &[u8]) -> Vec<u8> {
+    let mut m = ty.to_le_bytes().to_vec();
+    m.extend(((body.len() + 8) as u32).to_le_bytes());
+    m.extend(body);
+    m
+}
+
 fn parse_num(v: &str) -> Result<u16, String> {
     let r = match v.strip_prefix("0x") {
         Some(h) => u16::from_str_radix(h, 16),
@@ -390,8 +401,10 @@ fn hb_show(c: &mut TcpStream, limit: Option<Duration>) -> std::io::Result<()> {
             println!("console -> PC: {}, payload {} bytes", hb_describe(hdr), payload.len());
             print!("{}", dump(hdr));
             print!("{}", dump(&payload[..payload.len().min(512)]));
-            if payload.len() >= 32 {
-                print!("{}", describe(payload));
+            if hdr.len() >= 6 && hdr[4..6] == [1, 0] && payload.len() >= 8 {
+                let ty = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                let len = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+                println!("  (Control message type {}, length {})", ty, len);
             }
             buf.drain(..n);
         }
@@ -446,6 +459,34 @@ fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
             println!("PC -> console: {}", hb_describe(&hdr));
             c.write_all(&hb_frame(Some(&hdr), &[0], 0)).map_err(io)?;
             hb_show(&mut c, Some(Duration::from_secs(3))).map_err(io)
+        }
+        Some("ctl") => {
+            // A Control channel message: u32 type, u32 total length, body.
+            let ty: u32 = args.get(1).and_then(|v| v.parse().ok()).ok_or("hb ctl needs a type number")?;
+            let body = match args.get(2) {
+                Some(h) => parse_hex(h)?,
+                None => Vec::new(),
+            };
+            let msg = ctl_msg(ty, &body);
+            let hdr = hb_data_header(1, msg.len());
+            println!("PC -> console: Control type {} ({} bytes)", ty, msg.len());
+            c.write_all(&hb_frame(Some(&hdr), &msg, 0)).map_err(io)?;
+            hb_show(&mut c, Some(Duration::from_secs(4))).map_err(io)
+        }
+        Some("probe") => {
+            // Open channel 1, then each Control type tma handles, header only.
+            let mut open = (-3i32).to_le_bytes().to_vec();
+            open.extend([1, 0, 8, 0]);
+            println!("PC -> console: open channel 1");
+            c.write_all(&hb_frame(Some(&open), &[0], 0)).map_err(io)?;
+            hb_show(&mut c, Some(Duration::from_secs(2))).map_err(io)?;
+            for ty in [4u32, 6, 7, 8, 9, 16, 17, 18, 20, 5] {
+                let msg = ctl_msg(ty, &[]);
+                println!("\n=== PC -> console: Control type {} (header only)", ty);
+                c.write_all(&hb_frame(Some(&hb_data_header(1, msg.len())), &msg, 0)).map_err(io)?;
+                hb_show(&mut c, Some(Duration::from_secs(2))).map_err(io)?;
+            }
+            Ok(())
         }
         Some("control") => {
             let code: i32 = args.get(1).and_then(|v| v.parse().ok()).ok_or("hb control needs a number")?;
