@@ -130,7 +130,16 @@ tma starts its `nn.tma.TICS_SESSION` thread, which reads tma packets
 two ids itself: `0x30eb2f3a` is its hello (a u32 body; tma answers with
 its text about the target, connection type "HBX", and marks the session
 connected) and `0xf8da3cd6` a host text (at most 0xffc bytes); every
-other packet goes to the services.
+other packet goes to the services. Seen on an emulated SDEV: the hello's
+answer is the 0x30eb2f3a packet with the text (`Spec: NX`, `TMA:
+12.1.3.0`, `TMIPC: 4`, `Conn: HBX`, `HW`, `SN`, `BCID`, `PS`, `PMS`,
+`FW`, `CD`); right after it tma forwards the console's HTCS requests
+(HTCSService, command 26, a new task id each, body `ff ff ff ff`), as
+over USB.
+
+So a PC brings tma up over the bridge with: open channel 1, Control
+type 9, Control type 16 naming `tma_hb` = 0x100, open channel 0x100,
+then the session hello. `switch-lle-tm hb start` does exactly that.
 This works after a type 9, which installs what creates named channels;
 tma answers type 9 with a type 16 of its own (status 0x80000000, an
 empty list). Type 17 makes tma close the bridge connection (it posts the
