@@ -116,10 +116,12 @@ type 7 (a u32 and data) requests; type 4 answers a type 3 request, type
 
 Type 16 names channels: u32 type 16, u32 length, u32 status (bit 31
 set, or tma ignores it), u32 count, then per entry the 12-byte
-descriptor (u32 name length first), the name padded to 4 bytes, u16
+descriptor (u32 name length first), the name with its zero byte (tma
+copies it as a C string) padded to 4 bytes, u16
 channel, u8 flags (bit 0: on) and 7 more bytes. For the name `tma_hb`
-tma creates its channel 0x100. Type 9 with no body is answered with 16
-zero bytes; type 18 with no body makes tma reopen channel 1 (payload
+tma creates its channel 0x100 (after a type 9, which installs what
+creates named channels). Type 9 with no body is answered with 16 zero
+bytes; type 18 with no body makes tma reopen channel 1 (payload
 `R`).
 
 The emulator plays the PC with `SL_HB_PORT=<port>`: the card answers the

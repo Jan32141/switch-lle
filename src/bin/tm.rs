@@ -343,13 +343,15 @@ fn open_header(channel: u16) -> Vec<u8> {
 
 /// A Control type 16 body naming one channel: u32 status (bit 31 set),
 /// u32 count, then per entry a 12-byte descriptor (u32 length first), the
-/// name padded to 4 bytes, u16 channel, u8 flags (bit 0: on) and 7 bytes.
+/// name (with its zero byte) padded to 4 bytes, u16 channel, u8 flags (bit 0: on) and 7 bytes.
 fn announce_body(name: &str, channel: u16) -> Vec<u8> {
     let mut b = 0x8000_0000u32.to_le_bytes().to_vec();
     b.extend(1u32.to_le_bytes());
-    b.extend((name.len() as u32).to_le_bytes());
+    // tma copies the name as a C string: the zero byte is part of it.
+    b.extend((name.len() as u32 + 1).to_le_bytes());
     b.extend([0; 8]);
     b.extend(name.as_bytes());
+    b.push(0);
     while b.len() % 4 != 0 {
         b.push(0);
     }
@@ -512,6 +514,9 @@ fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
                 hb_show(c, Some(Duration::from_secs(wait))).map_err(io)
             };
             step(&mut c, "open channel 1 (Control)", open_header(1), vec![0], 2)?;
+            // Type 9 sets up what creates named channels.
+            let msg = ctl_msg(9, &[]);
+            step(&mut c, "Control type 9", hb_data_header(1, msg.len()), msg, 2)?;
             let msg = ctl_msg(16, &announce_body("tma_hb", 0x100));
             step(&mut c, "Control type 16: channel \"tma_hb\" is 0x100", hb_data_header(1, msg.len()), msg, 3)?;
             step(&mut c, "open channel 0x100 (tma_hb)", open_header(0x100), vec![0], 3)?;
