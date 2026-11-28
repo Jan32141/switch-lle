@@ -361,6 +361,19 @@ fn announce_body(name: &str, channel: u16) -> Vec<u8> {
     b
 }
 
+/// Send a Control message as tma reads it: the 8-byte header in one
+/// bridge message, then (once tma asked for it) the body in another; tma
+/// reads the header first and drops what it did not ask for yet.
+fn send_ctl(c: &mut TcpStream, msg: &[u8]) -> std::io::Result<()> {
+    let (head, body) = msg.split_at(8.min(msg.len()));
+    c.write_all(&hb_frame(Some(&hb_data_header(1, head.len())), head, 0))?;
+    if !body.is_empty() {
+        std::thread::sleep(Duration::from_millis(300));
+        c.write_all(&hb_frame(Some(&hb_data_header(1, body.len())), body, 0))?;
+    }
+    Ok(())
+}
+
 /// A Control channel message: u32 type, u32 total length, body,
 /// padded to 4 bytes: tma does not take a message of another length.
 fn ctl_msg(ty: u32, body: &[u8]) -> Vec<u8> {
@@ -503,9 +516,8 @@ fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
                 None => Vec::new(),
             };
             let msg = ctl_msg(ty, &body);
-            let hdr = hb_data_header(1, msg.len());
             println!("PC -> console: Control type {} ({} bytes)", ty, msg.len());
-            c.write_all(&hb_frame(Some(&hdr), &msg, 0)).map_err(io)?;
+            send_ctl(&mut c, &msg).map_err(io)?;
             hb_show(&mut c, Some(Duration::from_secs(4))).map_err(io)
         }
         Some("start") => {
@@ -521,7 +533,9 @@ fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
             let msg = ctl_msg(9, &[]);
             step(&mut c, "Control type 9", hb_data_header(1, msg.len()), msg, 2)?;
             let msg = ctl_msg(16, &announce_body("tma_hb", 0x100));
-            step(&mut c, "Control type 16: channel \"tma_hb\" is 0x100", hb_data_header(1, msg.len()), msg, 3)?;
+            println!("\n=== PC -> console: Control type 16: channel \"tma_hb\" is 0x100 (header, then body)");
+            send_ctl(&mut c, &msg).map_err(io)?;
+            hb_show(&mut c, Some(Duration::from_secs(3))).map_err(io)?;
             step(&mut c, "open channel 0x100 (tma_hb)", open_header(0x100), vec![0], 3)?;
             let pkt = tma_packet(0xcd5e_d1b8, 0, 0, &[]);
             step(&mut c, "hello on channel 0x100", hb_data_header(0x100, pkt.len()), pkt, 5)

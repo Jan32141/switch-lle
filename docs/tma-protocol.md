@@ -107,8 +107,10 @@ both sides opened it; a second open from the PC makes tma flush the
 channel and open it again.
 
 The Control channel is a byte stream of messages: u32 type, u32 total
-length, body, padded to a multiple of 4 (a 46-byte message was never
-dispatched). tma handles types 4-9, 16, 17, 18 and 20 from the PC and
+length, body, padded to a multiple of 4. tma reads it in two steps: the 8-byte
+header, then a read of exactly the rest; bytes that arrive while no
+read is posted are dropped, so a PC sends the header and the body in
+separate bridge messages. tma handles types 4-9, 16, 17, 18 and 20 from the PC and
 ignores others (tma packets, as over USB, are not understood there).
 Bodies use fields of a 12-byte descriptor (u32 length first), the data,
 and padding to 4 bytes. tma itself sends type 3 (16 bytes: two u32) and
