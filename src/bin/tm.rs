@@ -52,6 +52,7 @@ Start the emulator with SL_TM_PORT=<port> (and the dev kit on USB), then:
     switch-lle-tm [--port N] hb ctl <type> [body hex]
                                                 a Control message (u32 type, u32 length, body)
     switch-lle-tm [--port N] hb probe           open channel 1 and try each Control type tma handles
+    switch-lle-tm [--port N] hb start           open Control, announce channel 0x100 (tma_hb), open it, say hello
     switch-lle-tm [--port N] [--task T] hb packet <service> [command] [body hex]
                                                 a tma packet on channel 1
 
@@ -332,6 +333,32 @@ fn hb_data_header(channel: u16, payload: usize) -> Vec<u8> {
     h
 }
 
+/// The header that opens a channel (kind -3).
+fn open_header(channel: u16) -> Vec<u8> {
+    let mut h = (-3i32).to_le_bytes().to_vec();
+    h.extend(channel.to_le_bytes());
+    h.extend([8, 0]);
+    h
+}
+
+/// A Control type 16 body naming one channel: u32 status (bit 31 set),
+/// u32 count, then per entry a 12-byte descriptor (u32 length first), the
+/// name padded to 4 bytes, u16 channel, u8 flags (bit 0: on) and 7 bytes.
+fn announce_body(name: &str, channel: u16) -> Vec<u8> {
+    let mut b = 0x8000_0000u32.to_le_bytes().to_vec();
+    b.extend(1u32.to_le_bytes());
+    b.extend((name.len() as u32).to_le_bytes());
+    b.extend([0; 8]);
+    b.extend(name.as_bytes());
+    while b.len() % 4 != 0 {
+        b.push(0);
+    }
+    b.extend(channel.to_le_bytes());
+    b.push(1);
+    b.extend([0; 7]);
+    b
+}
+
 /// A Control channel message: u32 type, u32 total length, body.
 fn ctl_msg(ty: u32, body: &[u8]) -> Vec<u8> {
     let mut m = ty.to_le_bytes().to_vec();
@@ -401,6 +428,9 @@ fn hb_show(c: &mut TcpStream, limit: Option<Duration>) -> std::io::Result<()> {
             println!("console -> PC: {}, payload {} bytes", hb_describe(hdr), payload.len());
             print!("{}", dump(hdr));
             print!("{}", dump(&payload[..payload.len().min(512)]));
+            if hdr.len() >= 6 && hdr[4..6] == [0, 1] && payload.len() >= 32 {
+                print!("{}", describe(payload));
+            }
             if hdr.len() >= 6 && hdr[4..6] == [1, 0] && payload.len() >= 8 {
                 let ty = u32::from_le_bytes(payload[0..4].try_into().unwrap());
                 let len = u32::from_le_bytes(payload[4..8].try_into().unwrap());
@@ -472,6 +502,21 @@ fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
             println!("PC -> console: Control type {} ({} bytes)", ty, msg.len());
             c.write_all(&hb_frame(Some(&hdr), &msg, 0)).map_err(io)?;
             hb_show(&mut c, Some(Duration::from_secs(4))).map_err(io)
+        }
+        Some("start") => {
+            // Open Control, announce the "tma_hb" channel (0x100) with a
+            // type 16 message, open it, then say hello on it.
+            let step = |c: &mut TcpStream, what: &str, hdr: Vec<u8>, payload: Vec<u8>, wait: u64| -> Result<(), String> {
+                println!("\n=== PC -> console: {}", what);
+                c.write_all(&hb_frame(Some(&hdr), &payload, 0)).map_err(io)?;
+                hb_show(c, Some(Duration::from_secs(wait))).map_err(io)
+            };
+            step(&mut c, "open channel 1 (Control)", open_header(1), vec![0], 2)?;
+            let msg = ctl_msg(16, &announce_body("tma_hb", 0x100));
+            step(&mut c, "Control type 16: channel \"tma_hb\" is 0x100", hb_data_header(1, msg.len()), msg, 3)?;
+            step(&mut c, "open channel 0x100 (tma_hb)", open_header(0x100), vec![0], 3)?;
+            let pkt = tma_packet(0xcd5e_d1b8, 0, 0, &[]);
+            step(&mut c, "hello on channel 0x100", hb_data_header(0x100, pkt.len()), pkt, 5)
         }
         Some("probe") => {
             // Open channel 1, then each Control type tma handles, header only.

@@ -111,7 +111,16 @@ length, body. tma handles types 4-9, 16, 17, 18 and 20 from the PC and
 ignores others (tma packets, as over USB, are not understood there).
 Bodies use fields of a 12-byte descriptor (u32 length first), the data,
 and padding to 4 bytes. tma itself sends type 3 (16 bytes: two u32) and
-type 7 (a u32 and data) requests and expects type 0x12 answers.
+type 7 (a u32 and data) requests; type 4 answers a type 3 request, type
+18 (0x12) a type 7 one.
+
+Type 16 names channels: u32 type 16, u32 length, u32 status (bit 31
+set, or tma ignores it), u32 count, then per entry the 12-byte
+descriptor (u32 name length first), the name padded to 4 bytes, u16
+channel, u8 flags (bit 0: on) and 7 more bytes. For the name `tma_hb`
+tma creates its channel 0x100. Type 9 with no body is answered with 16
+zero bytes; type 18 with no body makes tma reopen channel 1 (payload
+`R`).
 
 The emulator plays the PC with `SL_HB_PORT=<port>`: the card answers the
 handshake and pings itself and passes the messages to a TCP client
