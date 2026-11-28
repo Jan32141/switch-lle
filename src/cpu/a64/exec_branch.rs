@@ -332,6 +332,19 @@ impl Core {
                                 extra += &format!("({})", n);
                             }
                         }
+                        if imm == 0x18 && self.x[3] == u64::MAX {
+                            // Waits for good: who waits (frame chain).
+                            extra += &format!(" lr {:#x} bt", self.x[30]);
+                            let mut fp = self.x[29];
+                            for _ in 0..12 {
+                                let f = self.read_el0_bytes(bus, fp, 16);
+                                if f.len() < 16 || fp == 0 {
+                                    break;
+                                }
+                                extra += &format!(" {:#x}", u64::from_le_bytes(f[8..16].try_into().unwrap()));
+                                fp = u64::from_le_bytes(f[0..8].try_into().unwrap());
+                            }
+                        }
                         if imm == 0x43 {
                             let t = self.read_el0_bytes(bus, self.tpidrro_el0, 0x40);
                             extra += " tls";
