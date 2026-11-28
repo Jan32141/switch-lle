@@ -48,13 +48,14 @@ Start the emulator with SL_TM_PORT=<port> (and the dev kit on USB), then:
                                                 send a message to tma, show replies
     switch-lle-tm [--port N] hb control <code>  send a link control code (e.g. -1 close)
     switch-lle-tm [--port N] hb open [channel]  open a channel (default 1, Control)
-    switch-lle-tm [--port N] hb hello           tma's hello packet on channel 1, show replies
+    switch-lle-tm [--port N] hb hello           tma's USB hello packet on channel 0x100, show replies
     switch-lle-tm [--port N] hb ctl <type> [body hex]
                                                 a Control message (u32 type, u32 length, body)
     switch-lle-tm [--port N] hb probe           open channel 1 and try each Control type tma handles
-    switch-lle-tm [--port N] hb start           open Control, announce channel 0x100 (tma_hb), open it, say hello
+    switch-lle-tm [--port N] hb start           open Control, announce channel 0x100 (tma_hb), open it,
+                                                ask TMADiagnosticsService (command 69) there
     switch-lle-tm [--port N] [--task T] hb packet <service> [command] [body hex]
-                                                a tma packet on channel 1
+                                                a tma packet on channel 0x100 (after hb start)
 
 The default port is 20180 (20181 for hb).";
 
@@ -493,7 +494,8 @@ fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
                 };
                 tma_packet(service, task, command, &body)
             };
-            let hdr = hb_data_header(1, pkt.len());
+            // tma's packets go on channel 0x100 (tma_hb, see hb start).
+            let hdr = hb_data_header(0x100, pkt.len());
             println!("PC -> console: {}, payload {} bytes", hb_describe(&hdr), pkt.len());
             print!("{}", dump(&pkt));
             c.write_all(&hb_frame(Some(&hdr), &pkt, 0)).map_err(io)?;
@@ -537,8 +539,9 @@ fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
             send_ctl(&mut c, &msg).map_err(io)?;
             hb_show(&mut c, Some(Duration::from_secs(3))).map_err(io)?;
             step(&mut c, "open channel 0x100 (tma_hb)", open_header(0x100), vec![0], 3)?;
-            let pkt = tma_packet(0xcd5e_d1b8, 0, 0, &[]);
-            step(&mut c, "hello on channel 0x100", hb_data_header(0x100, pkt.len()), pkt, 5)
+            // Packets on 0x100 go straight to tma's services (no hello).
+            let pkt = tma_packet(service_id("TMADiagnosticsService"), 1, 69, &[0, 0, 0, 0]);
+            step(&mut c, "TMADiagnosticsService command 69 on channel 0x100", hb_data_header(0x100, pkt.len()), pkt, 5)
         }
         Some("probe") => {
             // Open channel 1, then each Control type tma handles, header only.
