@@ -159,7 +159,16 @@ impl HbLink {
         match reg {
             REG_BUF_LO => self.buf = (self.buf & !0xffff_ffff) | val as u64,
             REG_BUF_HI => self.buf = (self.buf & 0xffff_ffff) | (val as u64) << 32,
-            REG_NONCE => self.nonce = true,
+            // A new connection: whatever was queued belongs to the old one
+            // (tma reset its queues already).
+            REG_NONCE => {
+                if self.connected {
+                    crate::info!("host bridge: tma reconnects");
+                    self.connected = false;
+                    self.to_target.clear();
+                }
+                self.nonce = true;
+            }
             REG_DOORBELL0 => match val {
                 1 => self.doorbell = true,
                 3 => self.reset(),
@@ -234,9 +243,10 @@ impl HbLink {
                 break;
             }
             if x > MARKER {
-                if self.log {
-                    crate::info!("host bridge: tma closed its sending queue ({:#x})", x);
-                }
+                crate::info!("host bridge: tma closed the connection ({:#x})", x);
+                self.connected = false;
+                self.nonce = false;
+                self.to_target.clear();
                 break;
             }
             if !valid_slot(x) {
@@ -582,6 +592,38 @@ mod tests {
         for k in 13..20u8 {
             assert_eq!(tma_read(&mut m, &mut cur).unwrap().2, vec![k; 3]);
         }
+    }
+
+    #[test]
+    fn a_new_nonce_starts_a_new_connection() {
+        let (mut l, mut m) = linked();
+        // Some traffic moves the card's producer position.
+        l.to_target.push_back(Msg::Control(PONG));
+        assert!(l.service(&mut m));
+        let qb = BUF + 0x1000 + QUEUE as u64;
+        assert_ne!(m.r32(qb + 4), QUEUE_HEADER);
+        // tma closes, resets its queues and connects again.
+        let qa = BUF + 0x1000;
+        let pos = m.r32(qa + 4);
+        m.w32(qa + pos as u64, 0xfffe_fcf3);
+        l.write(REG_DOORBELL0, 1);
+        l.service(&mut m);
+        assert_eq!(l.read(REG_ACCEPT, 0), Some(0));
+        m.w32(qa, QUEUE_HEADER);
+        m.w32(qa + 4, QUEUE_HEADER);
+        m.w32(qa + QUEUE_HEADER as u64, 0);
+        l.write(REG_NONCE, 0x55);
+        l.write(REG_DOORBELL0, 1);
+        assert!(l.service(&mut m));
+        assert_eq!(l.read(REG_ACCEPT, 0), Some(1));
+        assert_eq!(m.r32(qb + 4), QUEUE_HEADER, "the receiving queue starts over");
+        // And a reconnect without a close in between also starts over.
+        l.to_target.push_back(Msg::Control(PONG));
+        l.service(&mut m);
+        l.write(REG_NONCE, 0x66);
+        l.write(REG_DOORBELL0, 1);
+        assert!(l.service(&mut m));
+        assert_eq!(m.r32(qb + 4), QUEUE_HEADER);
     }
 
     #[test]

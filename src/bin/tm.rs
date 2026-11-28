@@ -530,7 +530,7 @@ fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
             println!("PC -> console: open channel 1");
             c.write_all(&hb_frame(Some(&open), &[0], 0)).map_err(io)?;
             hb_show(&mut c, Some(Duration::from_secs(2))).map_err(io)?;
-            for ty in [4u32, 6, 7, 8, 9, 16, 17, 18, 20, 5] {
+            for ty in [4u32, 6, 7, 8, 9, 16, 20, 5] {
                 let msg = ctl_msg(ty, &[]);
                 println!("\n=== PC -> console: Control type {} (header only)", ty);
                 c.write_all(&hb_frame(Some(&hb_data_header(1, msg.len())), &msg, 0)).map_err(io)?;

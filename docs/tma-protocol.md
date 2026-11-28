@@ -120,7 +120,9 @@ descriptor (u32 name length first), the name with its zero byte (tma
 copies it as a C string) padded to 4 bytes, u16
 channel, u8 flags (bit 0: on) and 7 more bytes. For the name `tma_hb`
 tma creates its channel 0x100 (after a type 9, which installs what
-creates named channels). Type 9 with no body is answered with 16 zero
+creates named channels). Type 17 makes tma close the bridge connection (it posts the end
+marker 0xfffefcf3 and connects again). Type 9 with no body is answered
+with 16 zero
 bytes; type 18 with no body makes tma reopen channel 1 (payload
 `R`).
 
