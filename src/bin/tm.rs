@@ -361,11 +361,14 @@ fn announce_body(name: &str, channel: u16) -> Vec<u8> {
     b
 }
 
-/// A Control channel message: u32 type, u32 total length, body.
+/// A Control channel message: u32 type, u32 total length, body,
+/// padded to 4 bytes: tma does not take a message of another length.
 fn ctl_msg(ty: u32, body: &[u8]) -> Vec<u8> {
+    let n = (body.len() + 8 + 3) & !3;
     let mut m = ty.to_le_bytes().to_vec();
-    m.extend(((body.len() + 8) as u32).to_le_bytes());
+    m.extend((n as u32).to_le_bytes());
     m.extend(body);
+    m.resize(n, 0);
     m
 }
 
