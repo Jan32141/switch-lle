@@ -14,12 +14,13 @@
 //! | 0x104, 0x108 | written 0xff, 0x88 while setting up |
 //! | 0x10c | a connection nonce tma writes before it rings the doorbell |
 //! | 0x110 | nonzero once the PC accepted the connection |
-//! | 0x118/0x11c | bus address of tma's 2 MiB DMA buffer |
+//! | 0x118/0x11c | a bus address of a 2 MiB buffer in the console's memory |
 //!
 //! The card raises MSI vector 0 for channel 0 (tma waits on it, five
 //! seconds at a time; on a timeout it pings).
 //!
-//! The DMA buffer: a control page, then two queues of equal size, the
+//! The card's 2 MiB BAR: the registers (a 4 KiB control page), then two
+//! queues of equal size, which tma reads and writes directly; the
 //! first tma's sending queue (A), the second its receiving one (B). A queue
 //! is a 4 KiB header and 14 slots of 4 KiB + 64 KiB. Header: u32 +0 the
 //! consumer's position, u32 +4 the producer's (offsets from the queue's
@@ -115,6 +116,9 @@ pub enum Msg {
 pub struct HbLink {
     /// Bus address of the DMA buffer.
     pub buf: u64,
+    /// Where the queues' memory starts in the `Dma` address space: the
+    /// card's own BAR (offset 0, the control page being its registers).
+    pub base: u64,
     /// A PC is there (answers the handshake).
     pub pc: bool,
     pub connected: bool,
@@ -133,11 +137,11 @@ impl HbLink {
     }
 
     fn queue_a(&self) -> u64 {
-        self.buf + 0x1000
+        self.base + 0x1000
     }
 
     fn queue_b(&self) -> u64 {
-        self.buf + 0x1000 + QUEUE as u64
+        self.base + 0x1000 + QUEUE as u64
     }
 
     /// A register read: Some(value) where the card answers itself.
@@ -185,7 +189,7 @@ impl HbLink {
     /// Do what the doorbell and the queues ask; true when the card should
     /// raise its interrupt.
     pub fn service(&mut self, mem: &mut dyn Dma) -> bool {
-        if !self.pc || self.buf == 0 {
+        if !self.pc {
             self.doorbell = false;
             return false;
         }
@@ -213,7 +217,7 @@ impl HbLink {
         mem.w32(b, QUEUE_HEADER);
         mem.w32(b + 4, QUEUE_HEADER);
         self.connected = true;
-        crate::info!("host bridge: tma connected (DMA buffer at {:#x})", self.buf);
+        crate::info!("host bridge: tma connected (bus address {:#x})", self.buf);
     }
 
     /// Take what tma posted in its sending queue.
@@ -477,6 +481,7 @@ mod tests {
 
     fn linked() -> (HbLink, Mem) {
         let mut l = HbLink::new(true, false);
+        l.base = BUF;
         let mut m = Mem(vec![0; BUF_SIZE as usize]);
         l.write(REG_BUF_LO, BUF as u32);
         l.write(REG_BUF_HI, 0);

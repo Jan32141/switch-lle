@@ -51,7 +51,7 @@ registers (BAR0, 32-bit) through the pcie service.
 | 0x104, 0x108 | written 0xff and 0x88 during set-up |
 | 0x10c | a connection nonce (random ^ 0xbeef, plus 1) |
 | 0x110 | nonzero once the PC accepted the connection |
-| 0x118 (64-bit) | the DMA buffer's bus address |
+| 0x118 (64-bit) | the bus address of a 2 MiB buffer in the console's memory |
 
 Handshake, retried every 100 ms for up to five seconds: write 0 to 0x4;
 wait until the function is acquired; write the buffer address, 0x10001 to
@@ -66,10 +66,11 @@ it posts or frees, and waits for MSI vector 0, five seconds at a time. On
 a timeout it posts a ping; without an answer by the next timeout it
 drops the link. On a failure it writes 3 to 0x3c.
 
-The buffer is laid out as:
+The queues are in the card's own 2 MiB BAR (tma reads and writes them
+there directly), laid out as:
 
 ```
-0x0000 .. 0x1000        control page
+0x0000 .. 0x1000        control page (the registers)
 0x1000 .. 0x1000+S/2    queue A (tma sends)
 0x1000+S/2 .. 0x1000+S  queue B (tma receives)        S = (2 MiB - 4 KiB) & ~0x1fff
 ```
@@ -93,6 +94,10 @@ size the driver uses). Both directions work alike:
 
 Control codes: -2 ping (answered with -4), -4 pong, -1 close, -3 reset,
 -5 the peer went away.
+
+tma's first message after connecting opens channel 1: header
+`fd ff ff ff 01 00 08 00` (kind -3, channel 1, header size 8), one
+payload byte 0.
 
 Messages carry a header of at least 8 bytes: i32 kind (negative: channel
 control, -1/-2 close, -3 open), u16 channel at +4 (tma has two: 1

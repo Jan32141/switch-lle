@@ -124,7 +124,7 @@ impl HostBridge {
         self.note(8, format_args!("first register access (read {:#x})", off));
         let stored = self.regs.get(off as usize / 4).copied().unwrap_or(0);
         let v = self.link.read(off, stored).unwrap_or(stored);
-        if crate::log::flag("SL_HB_LOG", false) {
+        if off < 0x1000 && crate::log::flag("SL_HB_LOG", false) {
             crate::info!("hostbridge: read {:#x} -> {:#x}", off, v);
         }
         v
@@ -132,7 +132,7 @@ impl HostBridge {
 
     fn write(&mut self, off: u32, val: u32) {
         self.note(8, format_args!("first register access (write {:#x} <- {:#x})", off, val));
-        if crate::log::flag("SL_HB_LOG", false) {
+        if off < 0x1000 && crate::log::flag("SL_HB_LOG", false) {
             crate::info!("hostbridge: write {:#x} <- {:#x}", off, val);
         }
         let v = self.link.write(off, val);
@@ -145,11 +145,12 @@ impl HostBridge {
     }
 
     /// Serve the link; true when the card raises its interrupt.
-    fn poll(&mut self, ctx: &mut Ctx) -> bool {
+    fn poll(&mut self, _ctx: &mut Ctx) -> bool {
         if let Some(h) = self.host.as_mut() {
             h.poll(&mut self.link);
         }
-        let irq = self.link.service(ctx);
+        // The queues live in the card's own BAR memory.
+        let irq = self.link.service(&mut BarMem(&mut self.regs));
         if let Some(h) = self.host.as_mut() {
             h.poll(&mut self.link);
         }
@@ -158,6 +159,28 @@ impl HostBridge {
 
     fn msi_data(&self) -> Option<u32> {
         (self.ep.read(MSI_CTRL) & MSI_ENABLE != 0).then(|| self.ep.read(MSI_DATA))
+    }
+}
+
+/// The host bridge's BAR as memory for its link (byte addresses).
+struct BarMem<'a>(&'a mut Vec<u32>);
+
+impl super::hb_link::Dma for BarMem<'_> {
+    fn read(&mut self, addr: u64, out: &mut [u8]) {
+        for (k, b) in out.iter_mut().enumerate() {
+            let a = addr as usize + k;
+            *b = self.0.get(a / 4).map_or(0, |w| (w >> (8 * (a % 4))) as u8);
+        }
+    }
+
+    fn write(&mut self, addr: u64, data: &[u8]) {
+        for (k, &b) in data.iter().enumerate() {
+            let a = addr as usize + k;
+            if let Some(w) = self.0.get_mut(a / 4) {
+                let sh = 8 * (a % 4);
+                *w = (*w & !(0xff << sh)) | (b as u32) << sh;
+            }
+        }
     }
 }
 
@@ -441,6 +464,52 @@ impl Mmio for Pcie {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// tma's first connection as logged on an SDEV: its queues are in the
+    /// card's BAR; it opens channel 1 and pings.
+    #[test]
+    fn the_card_reads_tmas_queues_in_its_bar() {
+        use crate::soc::hb_link::Msg;
+        let mut h = HostBridge::new();
+        h.link.pc = true;
+        let w = |h: &mut HostBridge, off: u32, v: u32| h.write(off, v);
+        for (off, v) in [(0x4, 0), (0x118, 0x8000_0000), (0x11c, 0), (0xc, 0x10001), (0x0, 0xabcd_abcd)] {
+            w(&mut h, off, v);
+        }
+        assert_eq!(h.read(0x0), 0xabcd_abcd);
+        assert_eq!(h.read(0x4), 0xef05_ef05);
+        assert_eq!(h.read(0x14) >> 16, 1);
+        for (off, v) in [(0x1000, 0x1000), (0x1004, 0x1000), (0x2004, 0), (0x10c, 0x7604_023a), (0x3c, 1)] {
+            w(&mut h, off, v);
+        }
+        let mut mem = BarMem(&mut h.regs);
+        assert!(h.link.service(&mut mem));
+        assert_eq!(h.read(0x110), 1);
+        // The open message on channel 1 and a ping.
+        for (off, v) in [
+            (0x1300c, 0xffff_fffd),
+            (0x13010, 0x0008_0001),
+            (0x13008, 8),
+            (0x13004, 0x2000_0001),
+            (0x2000, 0x12000),
+            (0x1004, 0x12000),
+            (0x3c, 1),
+            (0x24004, 0xffff_fffe),
+            (0x13000, 0x23000),
+            (0x1004, 0x23000),
+            (0x3c, 1),
+        ] {
+            w(&mut h, off, v);
+        }
+        let mut mem = BarMem(&mut h.regs);
+        assert!(h.link.service(&mut mem));
+        assert_eq!(h.link.from_target.pop_front(), Some(Msg::Data(vec![0xfd, 0xff, 0xff, 0xff, 1, 0, 8, 0], vec![0])));
+        assert_eq!(h.read(0x1000), 0x23000, "the card's position");
+        // The pong in queue B (at 0x100000): slot 0 links slot 1.
+        assert_eq!(h.read(0x10_1000), 0x12000);
+        assert_eq!(h.read(0x10_0000 + 0x12000 + 4) as i32, -4);
+        assert_eq!(h.read(0x10_0004), 0x12000);
+    }
 
     #[test]
     fn port_1_links_up() {
