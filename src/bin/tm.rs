@@ -516,12 +516,22 @@ fn hb_settings_reply(c: &mut TcpStream, limit: Duration) -> std::io::Result<()> 
             let ok = body[4] != 0;
             println!("SettingsService: op {} {}", op, if ok { "ok" } else { "FAILED (unknown setting, or not allowed)" });
             if body.len() > 5 {
+                // tma fills the 64-byte buffer with 'Y' (0x59) beyond the
+                // value; its size is not sent.
                 let v = &body[5..];
-                let end = v.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-                println!("value (64 bytes, {} used):", end);
-                print!("{}", dump(&v[..end.max(1)]));
-                if end >= 4 {
-                    println!("  as u32: {}", u32::from_le_bytes(v[0..4].try_into().unwrap()));
+                let end = v.iter().rposition(|&b| b != b'Y').map_or(0, |i| i + 1);
+                if !ok {
+                    return Ok(());
+                }
+                println!("value ({} bytes before tma's 'Y' fill):", end);
+                print!("{}", dump(&v[..end]));
+                match end {
+                    1 => println!("  = {} (u8/bool)", v[0]),
+                    4 => println!("  = {} (u32)", u32::from_le_bytes(v[0..4].try_into().unwrap())),
+                    _ if v[..end].ends_with(&[0]) && v[..end - 1].iter().all(|c| (0x20..0x7f).contains(c)) => {
+                        println!("  = \"{}\" (string)", String::from_utf8_lossy(&v[..end - 1]))
+                    }
+                    _ => {}
                 }
             }
             return Ok(());
