@@ -130,13 +130,11 @@ tma starts its `nn.tma.TICS_SESSION` thread, which reads tma packets
 (the 32-byte header and body, as over USB) from it. There is no hello:
 `0xf8da3cd6` (a text, at most 0xffc bytes) and `0x30eb2f3a` (a u32) are
 handled by the session itself, every other packet goes to the services.
-tma's answer to type 9 is a type 16 with its own (empty) list. Channel
-0x100 (after a type 9, which installs what
-creates named channels). Type 17 makes tma close the bridge connection (it posts the end
-marker 0xfffefcf3 and connects again). Type 9 with no body is answered
-with 16 zero
-bytes; type 18 with no body makes tma reopen channel 1 (payload
-`R`).
+This works after a type 9, which installs what creates named channels;
+tma answers type 9 with a type 16 of its own (status 0x80000000, an
+empty list). Type 17 makes tma close the bridge connection (it posts the
+end marker 0xfffefcf3 and connects again); type 18 with no body makes
+tma reopen channel 1 (payload `R`).
 
 The emulator plays the PC with `SL_HB_PORT=<port>`: the card answers the
 handshake and pings itself and passes the messages to a TCP client
