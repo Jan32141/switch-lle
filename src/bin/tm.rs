@@ -11,7 +11,8 @@
 //!
 //! The dev kits' own (older) tma, as found on 12.x firmware, frames every
 //! packet with a 32-byte header: u32 service id (a hash of the service),
-//! u32 task id, s16 command, u8, u32 body size at 0x0c (at most 0xe000),
+//! u32 task id, s16 command, u8 (1: a new request, 0: an answer), u32
+//! body size at 0x0c (at most 0xe000),
 //! then the body. Service 0xcd5ed1b8 is the connection hello: tma sends
 //! the packet back with a text about itself in the body.
 //!
@@ -128,6 +129,15 @@ fn tma_packet(service: u32, task: u32, command: i16, body: &[u8]) -> Vec<u8> {
     p[8..10].copy_from_slice(&command.to_le_bytes());
     p[12..16].copy_from_slice(&(body.len() as u32).to_le_bytes());
     p.extend_from_slice(body);
+    p
+}
+
+/// A request to a service: header byte 0x0a set. tma starts a task only
+/// for such packets; with 0 a packet is taken as the answer to one of its
+/// own tasks (and dropped when there is none).
+fn request_packet(service: u32, task: u32, command: i16, body: &[u8]) -> Vec<u8> {
+    let mut p = tma_packet(service, task, command, body);
+    p[10] = 1;
     p
 }
 
@@ -274,7 +284,7 @@ fn run() -> Result<(), String> {
                     Some(h) => parse_hex(h)?,
                     None => Vec::new(),
                 };
-                tma_packet(service, task, command, &body)
+                request_packet(service, task, command, &body)
             } else if cmd == "beacon" {
                 ctrl_packet(28, version()?)
             } else if cmd == "connect" {
@@ -553,7 +563,7 @@ fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
                     Some(h) => parse_hex(h)?,
                     None => Vec::new(),
                 };
-                tma_packet(service, task, command, &body)
+                request_packet(service, task, command, &body)
             };
             // tma's packets go on channel 0x100 (tma_hb, see hb start).
             let hdr = hb_data_header(0x100, pkt.len());
@@ -595,7 +605,7 @@ fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
                 v64.resize(64, 0);
                 body.extend(v64);
             }
-            let pkt = tma_packet(service_id("SettingsService"), 1, 0, &body);
+            let pkt = request_packet(service_id("SettingsService"), task, 0, &body);
             println!("PC -> console: SettingsService {} {}!{}", if set { "set" } else { "get" }, name, key);
             c.write_all(&hb_frame(Some(&hb_data_header(0x100, pkt.len())), &pkt, 0)).map_err(io)?;
             hb_settings_reply(&mut c, Duration::from_secs(5)).map_err(io)
@@ -633,7 +643,7 @@ fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
             // hello) and from then on serves.
             let pkt = tma_packet(HB_HELLO, 0, 0, &[0; 4]);
             step(&mut c, "hello (0x30eb2f3a) on channel 0x100", hb_data_header(0x100, pkt.len()), pkt, 4)?;
-            let pkt = tma_packet(service_id("TMADiagnosticsService"), 1, 69, &[0, 0, 0, 0]);
+            let pkt = request_packet(service_id("TMADiagnosticsService"), 1, 69, &[0, 0, 0, 0]);
             step(&mut c, "TMADiagnosticsService command 69 on channel 0x100", hb_data_header(0x100, pkt.len()), pkt, 5)
         }
         Some("probe") => {

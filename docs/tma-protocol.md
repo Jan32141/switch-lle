@@ -161,7 +161,7 @@ Every packet is a 32-byte header and a body:
 | 0x00 | u32 | service id |
 | 0x04 | u32 | task id |
 | 0x08 | s16 | command |
-| 0x0a | u8 | (flags) |
+| 0x0a | u8 | 1: a request (tma starts a task for it), 0: an answer to a task |
 | 0x0c | u32 | body size (at most 0xe000) |
 | 0x10 | 16 | (rest) |
 
