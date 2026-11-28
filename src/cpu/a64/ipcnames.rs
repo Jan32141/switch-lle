@@ -113,9 +113,26 @@ pub fn pending_label(asid: u64, tls_addr: u64) -> Option<String> {
 /// answers for these settings, whatever the console has (or lacks).
 /// Values: `u8!0x1`, `u16!..`, `u32!..`, `u64!..` (little endian) or
 /// `str!text` / plain text (NUL terminated).
+///
+/// Unless SL_GAME_RECORDING=1, `am.debug!force_disable_continuous_recording`
+/// is answered 1 as well: the video encoder is a stub, and grc's recording
+/// worker waits for frames that stop coming once an application goes to
+/// the background, so closing it from HOME hung (am waits for grc for
+/// good). SL_SETTING's own values come first.
 pub fn setting_overrides() -> &'static [(String, String, Vec<u8>)] {
     static V: std::sync::OnceLock<Vec<(String, String, Vec<u8>)>> = std::sync::OnceLock::new();
-    V.get_or_init(|| std::env::var("SL_SETTING").map(|v| parse_setting_overrides(&v)).unwrap_or_default())
+    V.get_or_init(|| {
+        let mut v = std::env::var("SL_SETTING").map(|v| parse_setting_overrides(&v)).unwrap_or_default();
+        if !crate::log::flag("SL_GAME_RECORDING", false) {
+            v.extend(default_setting_overrides());
+        }
+        v
+    })
+}
+
+/// Settings the emulator answers by default (see `setting_overrides`).
+fn default_setting_overrides() -> Vec<(String, String, Vec<u8>)> {
+    vec![("am.debug".into(), "force_disable_continuous_recording".into(), vec![1])]
 }
 
 fn parse_setting_overrides(spec: &str) -> Vec<(String, String, Vec<u8>)> {
@@ -460,6 +477,12 @@ pub fn fatal_context(asid: u64, handle: u32, tls: &[u8]) -> Vec<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn continuous_recording_is_off_by_default() {
+        let d = super::default_setting_overrides();
+        assert_eq!(d, vec![("am.debug".to_string(), "force_disable_continuous_recording".to_string(), vec![1])]);
+    }
+
     #[test]
     fn a_cmif_get_service_names_the_session() {
         // HIPC header (type 4, 8 raw words), padding to 16 bytes, SFCI, cmd 1.
