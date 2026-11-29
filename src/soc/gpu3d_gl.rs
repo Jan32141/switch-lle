@@ -459,7 +459,7 @@ impl GlRenderer {
             match d.blend {
                 Some(b) => {
                     (gl.enable)(GL_BLEND);
-                    let (ca, aa) = ((b[1], b[2], b[3]), if b[0] == 0 { (b[1], b[2], b[3]) } else { (b[4], b[5], b[6]) });
+                    let (ca, aa) = ((b[1], b[2], b[3]), super::alpha_blend(&b));
                     (gl.blend_equation_separate)(gl_equation(ca.0), gl_equation(aa.0));
                     (gl.blend_func_separate)(gl_factor(ca.1), gl_factor(ca.2), gl_factor(aa.1), gl_factor(aa.2));
                 }

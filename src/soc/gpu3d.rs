@@ -1145,6 +1145,20 @@ fn fetch_attr(data: &[u8], size: u32, ty: u32) -> [f32; 4] {
     out
 }
 
+/// The alpha channel's blend (equation, source and destination factor) of
+/// blend state `b` = [separate alpha, colour op, src, dst, alpha op, src,
+/// dst]. The hardware uses the alpha fields even with "separate alpha"
+/// off: HOME clears alpha with colour (ZERO, ONE) and alpha (ZERO, ZERO)
+/// and the flag 0, then colours its titles by destination alpha. Fields
+/// never filled in (zero) fall back to the colour's.
+pub(crate) fn alpha_blend(b: &[u32; 7]) -> (u32, u32, u32) {
+    if b[0] != 0 || (b[4] != 0 && b[5] != 0 && b[6] != 0) {
+        (b[4], b[5], b[6])
+    } else {
+        (b[1], b[2], b[3])
+    }
+}
+
 /// Blend factor (D3D and GL encodings).
 fn factor(f: u32, src: [f32; 4], dst: [f32; 4], c: usize) -> f32 {
     match f {
@@ -2129,7 +2143,7 @@ impl Renderer {
                         let dst = read_pixel(rt.format, px);
                         let v = if blend_on {
                             std::array::from_fn(|c| {
-                                let (op, sf, df) = if c < 3 || b[0] == 0 { (b[1], b[2], b[3]) } else { (b[4], b[5], b[6]) };
+                                let (op, sf, df) = if c < 3 { (b[1], b[2], b[3]) } else { alpha_blend(&b) };
                                 // A zero factor contributes zero even for
                                 // NaN/inf inputs, as the hardware blender
                                 // does (shaders divide by alpha 0 there).
@@ -2401,6 +2415,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn alpha_uses_its_own_factors_when_they_are_set() {
+        // HOME's "clear alpha" draw: colour (ADD, ZERO, ONE), alpha (ADD,
+        // ZERO, ZERO), separate alpha off.
+        assert_eq!(alpha_blend(&[0, 1, 1, 2, 1, 1, 1]), (1, 1, 1));
+        // Never filled in: the colour's.
+        assert_eq!(alpha_blend(&[0, 1, 5, 6, 0, 0, 0]), (1, 5, 6));
+        assert_eq!(alpha_blend(&[1, 1, 5, 6, 1, 2, 1]), (1, 2, 1));
+    }
 
     #[test]
     fn an_empty_texture_header_samples_transparent() {
