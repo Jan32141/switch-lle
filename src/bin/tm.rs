@@ -27,6 +27,8 @@
 
 #[path = "tm/hostio.rs"]
 mod hostio;
+#[path = "tm/npdm.rs"]
+mod npdm;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -36,6 +38,7 @@ const USAGE: &str = "\
 switch-lle-tm - talk to a development unit's tma over the emulator's USB bridge
 
 Start the emulator with SL_TM_PORT=<port> (and the dev kit on USB), then:
+    switch-lle-tm npdm <file.nsp> <keys>        a program's debug permissions (main.npdm)
     switch-lle-tm [--port N] watch              show what the console sends
     switch-lle-tm [--port N] send <hex> [...]   send bytes (e.g. 01020304), show replies
     switch-lle-tm [--port N] file <path>        send a file's bytes, show replies
@@ -265,6 +268,11 @@ fn run() -> Result<(), String> {
         }
         println!("  0xcd5ed1b8  (the connection hello)");
         return Ok(());
+    }
+    if cmd == "npdm" {
+        let path = args.get(1).ok_or("npdm needs an NSP path")?;
+        let keys = args.get(2).ok_or("npdm needs a key file")?;
+        return npdm::run(path, keys);
     }
     if cmd == "hb" {
         return hb(&args[1..], port.unwrap_or(20181), task);
