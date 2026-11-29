@@ -95,6 +95,13 @@ pub fn add_tracepoint(addr: u64) {
     MOD_TP_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Drop a tracepoint `add_tracepoint` placed (for tests: the list is
+/// shared by every machine in the process).
+pub fn remove_tracepoint(addr: u64) {
+    MOD_TP.lock().unwrap().0.retain(|&a| a != addr);
+    MOD_TP_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
 /// The SL_LOG_MOD tracepoints resolved so far.
 pub fn mod_tracepoint_list() -> Vec<u64> {
     MOD_TP.lock().unwrap().0.clone()

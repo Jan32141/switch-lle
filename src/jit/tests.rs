@@ -833,7 +833,9 @@ fn a_tracepoint_placed_later_fires_in_translated_code() {
     use crate::machine::Machine;
     // loop: add x0, x0, #1; add x1, x1, #1; b loop
     let prog: [u32; 3] = [0x9100_0400, 0x9100_0421, 0x17ff_fffe];
-    let base = 0x8000_0000u64;
+    // Away from the other tests' code: the tracepoint list is shared by
+    // every machine in the process.
+    let base = 0x8370_0000u64;
     let mut m = Machine::new(false, 64 << 20);
     let bytes: Vec<u8> = prog.iter().flat_map(|w| w.to_le_bytes()).collect();
     m.bus.load(base, &bytes);
@@ -847,5 +849,6 @@ fn a_tracepoint_placed_later_fires_in_translated_code() {
     assert_eq!(m.cores[0].tracepoint_hits, 0);
     crate::cpu::a64::svcstate::add_tracepoint(base + 4);
     m.run(Some(4_000_000));
+    crate::cpu::a64::svcstate::remove_tracepoint(base + 4);
     assert!(m.cores[0].tracepoint_hits > 0, "the tracepoint never fired");
 }
