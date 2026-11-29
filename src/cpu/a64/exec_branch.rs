@@ -228,17 +228,18 @@ impl Core {
                     // SL_PROGRAM_ARGS: give the loader these arguments instead.
                     if imm == 0x21 && !super::ipcnames::program_args().is_empty() {
                         let label = super::ipcnames::pending_label(asid, self.tpidrro_el0).unwrap_or_default();
-                        if let Some((at, desc, id, args)) = super::ipcnames::program_args_rewrite(&label, &full) {
+                        if let Some((desc, id, args)) = super::ipcnames::program_args_rewrite(&label, &full) {
                             let old = u32::from_le_bytes(full[desc * 4 + 8..desc * 4 + 12].try_into().unwrap());
                             let mut text = args.as_bytes().to_vec();
                             text.push(0);
-                            let d = super::ipcnames::a_descriptor(msg + at as u64, text.len() as u64, old);
-                            let mut patch = vec![(at, text)];
-                            patch.push((desc * 4, d.iter().flat_map(|v| v.to_le_bytes()).collect()));
+                            // Below the sender's stack pointer: free while it waits.
+                            let at = (self.sp_el[0] - 0x400 - text.len() as u64) & !0xf;
+                            let d = super::ipcnames::a_descriptor(at, text.len() as u64, old);
+                            let patch = [(at, text), (msg + desc as u64 * 4, d.iter().flat_map(|v| v.to_le_bytes()).collect())];
                             let mut ok = true;
-                            for (o, bytes) in &patch {
+                            for (a, bytes) in &patch {
                                 for (i, &byte) in bytes.iter().enumerate() {
-                                    match self.translate_raw(bus, msg + (*o + i) as u64, super::mmu::Access::Write, 0) {
+                                    match self.translate_raw(bus, a + i as u64, super::mmu::Access::Write, 0) {
                                         Ok(pa) => ok &= bus.mem.write_bytes(pa, &[byte]),
                                         Err(_) => ok = false,
                                     }

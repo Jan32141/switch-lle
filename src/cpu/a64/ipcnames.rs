@@ -151,11 +151,12 @@ fn parse_program_args(spec: &str) -> Vec<(u64, String)> {
         .collect()
 }
 
-/// Where in the message to put the replacement arguments (byte offset) and
-/// the request's first A descriptor (word index): for a SetProgramArgument
-/// request (command 0) naming a program in SL_PROGRAM_ARGS, whose message
-/// leaves room for the text in its second half.
-pub fn program_args_rewrite(label: &str, msg: &[u8]) -> Option<(usize, usize, u64, &'static str)> {
+/// The request's A descriptor (word index), program id and replacement
+/// arguments: for a SetProgramArgument request (command 0) naming a
+/// program in SL_PROGRAM_ARGS. (The text goes on the sender's stack, below
+/// its stack pointer: the kernel refuses IPC buffers in thread local
+/// storage.)
+pub fn program_args_rewrite(label: &str, msg: &[u8]) -> Option<(usize, u64, &'static str)> {
     let head = label.split(' ').next().unwrap_or("");
     if !head.starts_with("ldr:") || !head.ends_with("#0") {
         return None;
@@ -171,10 +172,7 @@ pub fn program_args_rewrite(label: &str, msg: &[u8]) -> Option<(usize, usize, u6
     if na != 1 || w[1] >> 31 != 0 {
         return None;
     }
-    let desc = 2 + 2 * nx as usize;
-    let end = (2 + 2 * nx as usize + 3 + (w[1] & 0x3ff) as usize) * 4;
-    const AT: usize = 0x80;
-    (end <= AT && args.len() < 0x100 - AT).then_some((AT, desc, id, args.as_str()))
+    Some((2 + 2 * nx as usize, id, args.as_str()))
 }
 
 /// An A descriptor for `size` bytes at `addr`, keeping `old`'s flags.
