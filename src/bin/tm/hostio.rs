@@ -19,6 +19,8 @@ const PATH_NOT_FOUND: u32 = 0x202;
 /// A generic failure for what is not served.
 const NOT_SUPPORTED: u32 = 0x1_0002;
 const INVALID_HANDLE: u32 = 0x1_0602;
+/// Data per read answer: a packet's 0xe000 bytes less the 8-byte header.
+const READ_CHUNK: u64 = 0xdff8;
 
 pub struct HostIo {
     files: HashMap<u64, (File, String)>,
@@ -62,7 +64,16 @@ impl HostIo {
 
     /// Answer the body of a HostIO request (`command`); also a line saying
     /// what was asked and answered.
-    pub fn handle(&mut self, command: i16, body: &[u8]) -> (Vec<u8>, String) {
+    /// The answer packets' bodies (a read takes several).
+    pub fn handle(&mut self, command: i16, body: &[u8]) -> (Vec<Vec<u8>>, String) {
+        if command == 6 {
+            return self.read(body);
+        }
+        let (a, what) = self.single(command, body);
+        (vec![a], what)
+    }
+
+    fn single(&mut self, command: i16, body: &[u8]) -> (Vec<u8>, String) {
         let mut b = Body(body, 0);
         match command {
             // Entry type: u64, path -> u64, result, type (0 directory, 1 file).
@@ -76,7 +87,28 @@ impl HostIo {
                 };
                 (std_answer(x, r, t), format!("entry type of {:?} ({:#x}): {}", path, x, what))
             }
-            // Open a file: u64 (mode), path -> u64, result, handle.
+            // Open a file: u64 (-1), path, u32 mode (1 read, 2 write, 4
+            // append), u32 1 -> u64 handle, u32 result, u64 (size); tma
+            // reads more only when more follows.
+            1 | 0x4d => {
+                let _ = b.u64();
+                let path = b.string();
+                let mode = b.u64() as u32;
+                if mode & 0x6 != 0 {
+                    return (std_answer(0, NOT_SUPPORTED, 0), format!("open {:?} mode {:#x}: refused (writing)", path, mode));
+                }
+                match File::open(&path) {
+                    Ok(f) => {
+                        let size = f.metadata().map_or(0, |m| m.len());
+                        let h = self.next;
+                        self.next += 1;
+                        self.files.insert(h, (f, path.clone()));
+                        (std_answer(h, 0, size), format!("open {:?} mode {:#x}: handle {}, {} bytes", path, mode, h, size))
+                    }
+                    Err(e) => (std_answer(0, PATH_NOT_FOUND, 0), format!("open {:?} mode {:#x}: {}", path, mode, e)),
+                }
+            }
+            // Another open-like command: u64, path -> u64, result, u64.
             5 | 0x49 => {
                 let mode = b.u64();
                 let path = b.string();
@@ -101,23 +133,6 @@ impl HostIo {
                     None => (std_answer(h, INVALID_HANDLE, 0), format!("size of handle {}: no such handle", h)),
                 }
             }
-            // Read: handle, offset, size -> u32 length, u32 result, data.
-            6 => {
-                let (h, off, size) = (b.u64(), b.u64(), b.u64());
-                let mut out = Vec::new();
-                let Some((f, path)) = self.files.get_mut(&h) else {
-                    out.extend(0u32.to_le_bytes());
-                    out.extend(INVALID_HANDLE.to_le_bytes());
-                    return (out, format!("read handle {}: no such handle", h));
-                };
-                let mut data = vec![0u8; size.min(0xd000) as usize];
-                let n = f.seek(SeekFrom::Start(off)).and_then(|_| read_full(f, &mut data)).unwrap_or(0);
-                data.truncate(n);
-                out.extend((n as u32).to_le_bytes());
-                out.extend(0u32.to_le_bytes());
-                out.extend(&data);
-                (out, format!("read {:?} at {:#x}, {:#x} bytes: {:#x}", path, off, size, n))
-            }
             // Close, flush and the like: handle -> u64, result, u64.
             2 | 8 | 0xb => {
                 let h = b.u64();
@@ -138,6 +153,34 @@ impl HostIo {
     }
 }
 
+impl HostIo {
+    /// Read: handle, offset, size. tma takes size / 0xdff8 + 1 answers,
+    /// each u32 length, u32 status, then that much data.
+    fn read(&mut self, body: &[u8]) -> (Vec<Vec<u8>>, String) {
+        let mut b = Body(body, 0);
+        let (h, off, size) = (b.u64(), b.u64(), b.u64());
+        let parts = (size / READ_CHUNK + 1) as usize;
+        let Some((f, path)) = self.files.get_mut(&h) else {
+            let mut a = 0u32.to_le_bytes().to_vec();
+            a.extend(INVALID_HANDLE.to_le_bytes());
+            return (vec![a; parts], format!("read handle {}: no such handle", h));
+        };
+        let mut data = vec![0u8; size.min(64 << 20) as usize];
+        let n = f.seek(SeekFrom::Start(off)).and_then(|_| read_full(f, &mut data)).unwrap_or(0);
+        data.truncate(n);
+        let mut answers = Vec::with_capacity(parts);
+        for k in 0..parts {
+            let lo = (k * READ_CHUNK as usize).min(n);
+            let hi = ((k + 1) * READ_CHUNK as usize).min(n);
+            let mut a = ((hi - lo) as u32).to_le_bytes().to_vec();
+            a.extend(0u32.to_le_bytes());
+            a.extend(&data[lo..hi]);
+            answers.push(a);
+        }
+        (answers, format!("read {:?} at {:#x}, {:#x} bytes: {:#x} in {} packets", path, off, size, n, parts))
+    }
+}
+
 fn read_full(f: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
@@ -153,6 +196,13 @@ fn read_full(f: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
 mod tests {
     use super::*;
 
+    impl HostIo {
+        fn handle1(&mut self, command: i16, body: &[u8]) -> (Vec<u8>, String) {
+            let (mut a, w) = self.handle(command, body);
+            (a.remove(0), w)
+        }
+    }
+
     fn req(parts: &[&[u8]]) -> Vec<u8> {
         parts.concat()
     }
@@ -165,17 +215,27 @@ mod tests {
         std::fs::write(&p, b"hello world").unwrap();
         let path = p.to_string_lossy().to_string();
         let mut h = HostIo::new();
-        let (a, _) = h.handle(15, &req(&[&u64::MAX.to_le_bytes(), path.as_bytes(), &[0]]));
+        let (a, _) = h.handle1(15, &req(&[&u64::MAX.to_le_bytes(), path.as_bytes(), &[0]]));
         assert_eq!(&a[8..12], &[0; 4]);
         assert_eq!(&a[12..20], &1u64.to_le_bytes());
-        let (a, _) = h.handle(5, &req(&[&1u64.to_le_bytes(), path.as_bytes(), &[0]]));
-        let handle = u64::from_le_bytes(a[12..20].try_into().unwrap());
-        let (a, _) = h.handle(3, &handle.to_le_bytes());
+        let (a, _) = h.handle1(1, &req(&[&u64::MAX.to_le_bytes(), path.as_bytes(), &[0], &1u32.to_le_bytes(), &1u32.to_le_bytes()]));
+        assert_eq!(&a[8..12], &[0; 4]);
         assert_eq!(u64::from_le_bytes(a[12..20].try_into().unwrap()), 11);
-        let (a, _) = h.handle(6, &req(&[&handle.to_le_bytes(), &6u64.to_le_bytes(), &100u64.to_le_bytes()]));
+        let handle = u64::from_le_bytes(a[0..8].try_into().unwrap());
+        let (a, _) = h.handle1(3, &handle.to_le_bytes());
+        assert_eq!(u64::from_le_bytes(a[12..20].try_into().unwrap()), 11);
+        let (a, _) = h.handle1(6, &req(&[&handle.to_le_bytes(), &6u64.to_le_bytes(), &100u64.to_le_bytes()]));
         assert_eq!(&a[0..4], &5u32.to_le_bytes());
         assert_eq!(&a[8..], b"world");
-        let (a, _) = h.handle(15, &req(&[&u64::MAX.to_le_bytes(), b"/no/such/file\0"]));
+        // A read of more than a packet holds comes in parts (and one more).
+        std::fs::write(&p, vec![7u8; 0x1e000]).unwrap();
+        let (a, _) = h.handle1(1, &req(&[&u64::MAX.to_le_bytes(), path.as_bytes(), &[0], &1u32.to_le_bytes(), &1u32.to_le_bytes()]));
+        let h2 = u64::from_le_bytes(a[0..8].try_into().unwrap());
+        let (parts, _) = h.handle(6, &req(&[&h2.to_le_bytes(), &0u64.to_le_bytes(), &0x1e000u64.to_le_bytes()]));
+        assert_eq!(parts.len(), 3);
+        let lens: Vec<u32> = parts.iter().map(|p| u32::from_le_bytes(p[0..4].try_into().unwrap())).collect();
+        assert_eq!(lens, vec![0xdff8, 0xdff8, 0x1e000 - 2 * 0xdff8]);
+        let (a, _) = h.handle1(15, &req(&[&u64::MAX.to_le_bytes(), b"/no/such/file\0"]));
         assert_eq!(&a[8..12], &PATH_NOT_FOUND.to_le_bytes());
         let _ = std::fs::remove_dir_all(&dir);
     }

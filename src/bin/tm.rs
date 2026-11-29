@@ -587,11 +587,13 @@ fn hb_serve(c: &mut TcpStream, limit: Duration) -> std::io::Result<()> {
                 let size = u32::from_le_bytes(payload[12..16].try_into().unwrap()) as usize;
                 let body = &payload[32..(32 + size).min(payload.len())];
                 if sid == hostio::SERVICE && payload[10] != 0 {
-                    let (answer, what) = hio.handle(cmd, body);
+                    let (answers, what) = hio.handle(cmd, body);
                     println!("HostIO task {:#x}: {}", task, what);
-                    let mut pkt = tma_packet(sid, task, cmd, &answer);
-                    pkt[10] = 0;
-                    c.write_all(&hb_frame(Some(&hb_data_header(0x100, pkt.len())), &pkt, 0))?;
+                    for answer in answers {
+                        let mut pkt = tma_packet(sid, task, cmd, &answer);
+                        pkt[10] = 0;
+                        c.write_all(&hb_frame(Some(&hb_data_header(0x100, pkt.len())), &pkt, 0))?;
+                    }
                     continue;
                 }
                 if sid == service_id("HTCSService") {
