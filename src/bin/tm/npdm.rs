@@ -32,10 +32,20 @@ fn nsp_entries(f: &mut File) -> Result<Vec<(String, u64, u64)>, String> {
     Ok(out)
 }
 
-/// The DebugFlags kernel capability in a list of capability words:
-/// (allow debug, force debug).
-fn debug_flags(caps: &[u8]) -> Option<(bool, bool)> {
-    caps.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).find(|&v| v & 0x1ffff == 0xffff).map(|v| (v >> 17 & 1 != 0, v >> 18 & 1 != 0))
+/// The DebugFlags kernel capability word in a list of capability words.
+fn debug_flags(caps: &[u8]) -> Option<u32> {
+    caps.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).find(|&v| v & 0x1ffff == 0xffff)
+}
+
+/// The bits of a DebugFlags word: bit 17 AllowDebug, bit 18 ForceDebug
+/// (ForceDebugProd from 16.0.0 on), bit 19 ForceDebug (16.0.0 on).
+fn flag_names(v: u32) -> String {
+    let names: Vec<&str> = [(17, "AllowDebug"), (18, "ForceDebug (16.0+: ForceDebugProd)"), (19, "ForceDebug (16.0+)")]
+        .iter()
+        .filter(|(b, _)| v >> b & 1 != 0)
+        .map(|(_, n)| *n)
+        .collect();
+    if names.is_empty() { "none".into() } else { names.join(", ") }
 }
 
 /// Describe an NPDM's debug permissions.
@@ -48,7 +58,7 @@ pub fn describe_npdm(npdm: &[u8]) -> Result<String, String> {
     let (aci, aci_size, acid, acid_size) = (u32_at(0x70), u32_at(0x74), u32_at(0x78), u32_at(0x7c));
     let mut out = format!("NPDM name {:?}\n", name);
     let show = |what: &str, caps: Option<&[u8]>| match caps.and_then(debug_flags) {
-        Some((allow, force)) => format!("  {}: allow debug {}, force debug {}\n", what, allow, force),
+        Some(v) => format!("  {}: DebugFlags {:#010x}: {}\n", what, v, flag_names(v)),
         None => format!("  {}: no DebugFlags capability (no debugging allowed)\n", what),
     };
     if aci + 0x40 <= npdm.len() && aci_size >= 0x40 && &npdm[aci..aci + 4] == b"ACI0" {
@@ -130,9 +140,52 @@ mod tests {
     fn debug_flags_capability() {
         // Kernel flags (0b111), then DebugFlags with allow debug set.
         let caps: Vec<u8> = [0x0000_0007u32, 0x0002_ffff].iter().flat_map(|w| w.to_le_bytes()).collect();
-        assert_eq!(super::debug_flags(&caps), Some((true, false)));
+        assert_eq!(super::debug_flags(&caps), Some(0x0002_ffff));
+        assert_eq!(super::flag_names(0x0002_ffff), "AllowDebug");
         let caps: Vec<u8> = 0x0004_ffffu32.to_le_bytes().to_vec();
-        assert_eq!(super::debug_flags(&caps), Some((false, true)));
+        assert_eq!(super::debug_flags(&caps), Some(0x0004_ffff));
         assert_eq!(super::debug_flags(&0x0000_0007u32.to_le_bytes()), None);
     }
+}
+
+/// Describe the debug permissions of the installed system programs in the
+/// SYSTEM partition of a raw NAND image (read only): dmnt (0x0d) and tma
+/// (0x1001) by default, or the given program ids.
+pub fn run_nand(path: &str, keys_path: &str, ids: &[u64]) -> Result<(), String> {
+    let text = std::fs::read_to_string(keys_path).map_err(|e| format!("{}: {}", keys_path, e))?;
+    let map = switch_lle::loader::parse_key_file(&text);
+    let bis = map.get("bis_key_02").filter(|k| k.len() == 32).ok_or("bis_key_02 missing from the key file")?;
+    let mut keys = Keys::new(&map, None);
+    let mut fat = super::nandfs::Fat::open(super::nandfs::Part::open(path, "SYSTEM", bis)?)?;
+    let contents = fat.find(0, "Contents")?;
+    let registered = fat.find(contents.1, "registered")?;
+    let mut left: Vec<u64> = ids.to_vec();
+    for e in fat.list(registered.1)? {
+        if left.is_empty() {
+            break;
+        }
+        if !e.0.ends_with(".nca") {
+            continue;
+        }
+        let parts = fat.nca_parts(&e)?;
+        let head = fat.read_nca(&parts, Some(0xc00))?;
+        let Ok(probe) = Nca::open(head, &keys) else { continue };
+        if probe.content_type != 0 || !left.contains(&probe.program_id) {
+            continue;
+        }
+        left.retain(|&i| i != probe.program_id);
+        let nca = Nca::open(fat.read_nca(&parts, None)?, &keys)?;
+        println!("{}: program {:016x}", e.0, nca.program_id);
+        match nca.pfs0_files(&mut keys) {
+            Ok(files) => match files.iter().find(|(n, _)| n == "main.npdm") {
+                Some((_, npdm)) => print!("{}", describe_npdm(npdm)?),
+                None => println!("  no main.npdm in its ExeFS"),
+            },
+            Err(err) => println!("  cannot read its ExeFS: {}", err),
+        }
+    }
+    for id in left {
+        println!("{:016x}: no program NCA found", id);
+    }
+    Ok(())
 }

@@ -27,6 +27,8 @@
 
 #[path = "tm/hostio.rs"]
 mod hostio;
+#[path = "tm/nandfs.rs"]
+mod nandfs;
 #[path = "tm/npdm.rs"]
 mod npdm;
 
@@ -40,6 +42,8 @@ switch-lle-tm - talk to a development unit's tma over the emulator's USB bridge
 Start the emulator with SL_TM_PORT=<port> (and the dev kit on USB), then:
     switch-lle-tm npdm <file.nsp> <keys> [dir]  a program's debug permissions (main.npdm);
                                                 with dir, also save its ExeFS files there
+    switch-lle-tm nand-npdm <rawnand> <keys> [id..]  the same for installed system
+                                                programs (default dmnt and tma), read only
     switch-lle-tm [--port N] watch              show what the console sends
     switch-lle-tm [--port N] send <hex> [...]   send bytes (e.g. 01020304), show replies
     switch-lle-tm [--port N] file <path>        send a file's bytes, show replies
@@ -274,6 +278,18 @@ fn run() -> Result<(), String> {
         let path = args.get(1).ok_or("npdm needs an NSP path")?;
         let keys = args.get(2).ok_or("npdm needs a key file")?;
         return npdm::run_with(path, keys, args.get(3).map(|s| s.as_str()));
+    }
+    if cmd == "nand-npdm" {
+        let path = args.get(1).ok_or("nand-npdm needs the rawnand path")?;
+        let keys = args.get(2).ok_or("nand-npdm needs a key file")?;
+        let mut ids = Vec::new();
+        for a in &args[3..] {
+            ids.push(u64::from_str_radix(a.trim_start_matches("0x"), 16).map_err(|_| format!("not a program id: {:?}", a))?);
+        }
+        if ids.is_empty() {
+            ids = vec![0x0100_0000_0000_000d, 0x0100_0000_0000_1001];
+        }
+        return npdm::run_nand(path, keys, &ids);
     }
     if cmd == "hb" {
         return hb(&args[1..], port.unwrap_or(20181), task);
