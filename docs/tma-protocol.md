@@ -202,10 +202,11 @@ builds and parses them (meanings partly inferred):
 | 15 (0x4f) | u64, path | u64, u32 result, u64 | entry type |
 | 1 (0x4d) | u64 -1, path, u32 mode (1 read), u32 1 | u64 handle, u32 result, u64 (more optional) | open file |
 | 5 (0x49) | u64, path | u64, u32 result, u64 | open |
-| 3 | handle | u64, u32 result, u64 | size |
+| 2 | handle | u64, u32 result, u64 size | size (asked right after open) |
 | 6 | handle, u64 offset, u64 size | size / 0xdff8 + 1 answers: u32 length, u32 status, data | read |
 | 7 | handle, u64, u32, u8, data | u32, u32 | write |
-| 2, 8, 0xb | handle | u64, u32 result, u64 | close, flush, ... |
+| 0xb | handle | u64, u32 result, u64 | close |
+| 3, 8 | handle | u64, u32 result, u64 | |
 | 9 | handle, u32 | u64, u32, u64 | |
 | 0xa | handle | u64, u32, 3 x u64 | |
 | 0xc, 0xd, 0x2b | u64, path | u64, u32, u64 | |

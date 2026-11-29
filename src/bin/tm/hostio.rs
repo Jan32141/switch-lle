@@ -125,19 +125,21 @@ impl HostIo {
                     Err(e) => (std_answer(mode, PATH_NOT_FOUND, 0), format!("open {:?} mode {:#x}: {}", path, mode, e)),
                 }
             }
-            // File size: handle -> u64, result, size.
-            3 => {
+            // File size: handle -> u64, result, size (dmnt asks right
+            // after opening).
+            2 | 3 => {
                 let h = b.u64();
                 match self.files.get(&h).and_then(|(f, _)| f.metadata().ok()) {
                     Some(m) => (std_answer(h, 0, m.len()), format!("size of handle {}: {}", h, m.len())),
                     None => (std_answer(h, INVALID_HANDLE, 0), format!("size of handle {}: no such handle", h)),
                 }
             }
-            // Close, flush and the like: handle -> u64, result, u64.
-            2 | 8 | 0xb => {
+            // Close (0xb, after dmnt is done), flush and the like: handle ->
+            // u64, result, u64.
+            8 | 0xb => {
                 let h = b.u64();
                 let known = self.files.contains_key(&h);
-                if command == 2 {
+                if command == 0xb {
                     self.files.remove(&h);
                 }
                 (std_answer(h, 0, 0), format!("command {} on handle {}{}", command, h, if known { "" } else { " (unknown handle)" }))

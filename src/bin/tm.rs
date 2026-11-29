@@ -603,6 +603,7 @@ fn hb_serve(c: &mut TcpStream, limit: Duration) -> std::io::Result<()> {
             println!("console -> PC: {}, payload {} bytes", hb_describe(&hdr), payload.len());
             if payload.len() >= 32 {
                 print!("{}", describe(&payload));
+                print!("{}", dump(&payload[32..payload.len().min(32 + 256)]));
             } else {
                 print!("{}", dump(&payload));
             }
