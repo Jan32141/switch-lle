@@ -69,7 +69,7 @@ pub fn describe_npdm(npdm: &[u8]) -> Result<String, String> {
     }
     if acid + 0x240 <= npdm.len() && acid_size >= 0x240 && &npdm[acid + 0x200..acid + 0x204] == b"ACID" {
         let flags = u32_at(acid + 0x20c);
-        let (ko, ks) = (u32_at(acid + 0x218), u32_at(acid + 0x21c));
+        let (ko, ks) = (u32_at(acid + 0x230), u32_at(acid + 0x234));
         out += &format!("  ACID flags {:#x} (bit 0: production signed)\n", flags);
         out += &show("ACID (what it is allowed)", npdm.get(acid + ko..acid + ko + ks));
     }
