@@ -68,7 +68,9 @@ pub fn describe_npdm(npdm: &[u8]) -> Result<String, String> {
 
 /// Open the NSP at `path` with the key file at `keys_path` and describe the
 /// debug permissions of every program NCA's main.npdm.
-pub fn run(path: &str, keys_path: &str) -> Result<(), String> {
+/// With `out`, also save every ExeFS file of the program NCAs into that
+/// folder (main, main.npdm, ...), for looking at locally.
+pub fn run_with(path: &str, keys_path: &str, out: Option<&str>) -> Result<(), String> {
     let text = std::fs::read_to_string(keys_path).map_err(|e| format!("{}: {}", keys_path, e))?;
     let map = switch_lle::loader::parse_key_file(&text);
     let mut keys = Keys::new(&map, None);
@@ -96,13 +98,23 @@ pub fn run(path: &str, keys_path: &str) -> Result<(), String> {
         let nca = Nca::open(data, &keys)?;
         println!("{}: program NCA, program id {:016x}", name, nca.program_id);
         match nca.pfs0_files(&mut keys) {
-            Ok(files) => match files.iter().find(|(n, _)| n == "main.npdm") {
+            Ok(files) => {
+                if let Some(dir) = out {
+                    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir, e))?;
+                    for (n, d) in &files {
+                        let p = std::path::Path::new(dir).join(n);
+                        std::fs::write(&p, d).map_err(|e| format!("{}: {}", p.display(), e))?;
+                        println!("  saved {} ({} bytes)", p.display(), d.len());
+                    }
+                }
+                match files.iter().find(|(n, _)| n == "main.npdm") {
                 Some((_, npdm)) => {
                     print!("{}", describe_npdm(npdm)?);
                     found = true;
                 }
                 None => println!("  no main.npdm in its ExeFS"),
-            },
+                }
+            }
             Err(e) => println!("  cannot read its ExeFS: {}", e),
         }
     }

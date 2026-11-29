@@ -38,7 +38,8 @@ const USAGE: &str = "\
 switch-lle-tm - talk to a development unit's tma over the emulator's USB bridge
 
 Start the emulator with SL_TM_PORT=<port> (and the dev kit on USB), then:
-    switch-lle-tm npdm <file.nsp> <keys>        a program's debug permissions (main.npdm)
+    switch-lle-tm npdm <file.nsp> <keys> [dir]  a program's debug permissions (main.npdm);
+                                                with dir, also save its ExeFS files there
     switch-lle-tm [--port N] watch              show what the console sends
     switch-lle-tm [--port N] send <hex> [...]   send bytes (e.g. 01020304), show replies
     switch-lle-tm [--port N] file <path>        send a file's bytes, show replies
@@ -272,7 +273,7 @@ fn run() -> Result<(), String> {
     if cmd == "npdm" {
         let path = args.get(1).ok_or("npdm needs an NSP path")?;
         let keys = args.get(2).ok_or("npdm needs a key file")?;
-        return npdm::run(path, keys);
+        return npdm::run_with(path, keys, args.get(3).map(|s| s.as_str()));
     }
     if cmd == "hb" {
         return hb(&args[1..], port.unwrap_or(20181), task);
