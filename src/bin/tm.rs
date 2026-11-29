@@ -25,6 +25,9 @@
 //! 0x78825637, sequence id, reserved, body size, version (s16), packet type
 //! (u16: 16 ConnectFromHost, 28 BeaconQuery), channel (u32), share (u64).
 
+#[path = "tm/hostio.rs"]
+mod hostio;
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -56,7 +59,8 @@ Start the emulator with SL_TM_PORT=<port> (and the dev kit on USB), then:
     switch-lle-tm [--port N] hb set <name> <key> <hex>
                                                 write one (as a 64-byte value; careful: it is saved)
     switch-lle-tm [--port N] hb launch <path> [args]
-                                                have tma load a program from the PC (DebugService LoadExe)
+                                                have tma load a program from this PC (DebugService LoadExe),
+                                                answering its HostIO file requests (read only)
     switch-lle-tm [--port N] hb probe           open channel 1 and try each Control type tma handles
     switch-lle-tm [--port N] hb start           open Control, announce channel 0x100 (tma_hb), open it,
                                                 say hello there, ask TMADiagnosticsService (command 69)
@@ -543,6 +547,68 @@ fn hb_settings_reply(c: &mut TcpStream, limit: Duration) -> std::io::Result<()> 
     Ok(())
 }
 
+/// Answer tma's HostIO requests (files on this PC, read only) and show
+/// everything else it sends, for `limit`.
+fn hb_serve(c: &mut TcpStream, limit: Duration) -> std::io::Result<()> {
+    let mut hio = hostio::HostIo::new();
+    let start = Instant::now();
+    c.set_read_timeout(Some(Duration::from_millis(200)))?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 65536];
+    while start.elapsed() < limit {
+        match c.read(&mut chunk) {
+            Ok(0) => {
+                println!("(the emulator closed the connection)");
+                return Ok(());
+            }
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(e) => return Err(e),
+        }
+        while buf.len() >= 8 {
+            let h = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+            let p = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+            if h == u32::MAX {
+                buf.drain(..8);
+                continue;
+            }
+            let n = 8 + h as usize + p as usize;
+            if buf.len() < n {
+                break;
+            }
+            let hdr = buf[8..8 + h as usize].to_vec();
+            let payload = buf[8 + h as usize..n].to_vec();
+            buf.drain(..n);
+            let on_session = hdr.len() >= 6 && hdr[4..6] == [0, 1];
+            if on_session && payload.len() >= 32 {
+                let sid = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                let task = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+                let cmd = i16::from_le_bytes(payload[8..10].try_into().unwrap());
+                let size = u32::from_le_bytes(payload[12..16].try_into().unwrap()) as usize;
+                let body = &payload[32..(32 + size).min(payload.len())];
+                if sid == hostio::SERVICE && payload[10] != 0 {
+                    let (answer, what) = hio.handle(cmd, body);
+                    println!("HostIO task {:#x}: {}", task, what);
+                    let mut pkt = tma_packet(sid, task, cmd, &answer);
+                    pkt[10] = 0;
+                    c.write_all(&hb_frame(Some(&hb_data_header(0x100, pkt.len())), &pkt, 0))?;
+                    continue;
+                }
+                if sid == service_id("HTCSService") {
+                    continue;
+                }
+            }
+            println!("console -> PC: {}, payload {} bytes", hb_describe(&hdr), payload.len());
+            if payload.len() >= 32 {
+                print!("{}", describe(&payload));
+            } else {
+                print!("{}", dump(&payload));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     let mut c = TcpStream::connect(("127.0.0.1", port))
@@ -639,9 +705,9 @@ fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
             body.extend(argv.as_bytes());
             body.push(0);
             let pkt = request_packet(service_id("DebugService"), task, 1, &body);
-            println!("PC -> console: DebugService LoadExe {:?} {:?}; showing what tma sends for 30 s", path, argv);
+            println!("PC -> console: DebugService LoadExe {:?} {:?}; serving HostIO (Ctrl+C to stop)", path, argv);
             c.write_all(&hb_frame(Some(&hb_data_header(0x100, pkt.len())), &pkt, 0)).map_err(io)?;
-            hb_show(&mut c, Some(Duration::from_secs(30))).map_err(io)
+            hb_serve(&mut c, Duration::from_secs(600)).map_err(io)
         }
         Some("ctl") => {
             // A Control channel message: u32 type, u32 total length, body.

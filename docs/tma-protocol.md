@@ -190,6 +190,32 @@ and has the debug monitor (`dmnt:-`) load it; the answer (u32 7, ...)
 carries the new process id. Op 0x20 is a variant answering 16 bytes,
 op 0x1a attaches to a process when it starts.
 
+HostIOService works the other way round: tma asks the PC, one task per
+operation (header byte 0x0a 1), and the PC answers with the same
+service id, task id and command (byte 0x0a 0). Fields are u64/u32 little
+endian and zero-terminated paths. Seen first when dmnt loads a program
+from the PC: command 15 with u64 -1 and the path `C:\`. Layouts as tma
+builds and parses them (meanings partly inferred):
+
+| cmd | request | answer | |
+|---|---|---|---|
+| 15 (0x4f) | u64, path | u64, u32 result, u64 | entry type |
+| 5 (0x49) | u64, path | u64, u32 result, u64 | open |
+| 3 | handle | u64, u32 result, u64 | size |
+| 6 | handle, u64 offset, u64 size | u32 length, u32 result, data | read |
+| 7 | handle, u64, u32, u8, data | u32, u32 | write |
+| 2, 8, 0xb | handle | u64, u32 result, u64 | close, flush, ... |
+| 9 | handle, u32 | u64, u32, u64 | |
+| 0xa | handle | u64, u32, 3 x u64 | |
+| 0xc, 0xd, 0x2b | u64, path | u64, u32, u64 | |
+| 0xe | u64, path, path | u64, u32, u64 | |
+| 0x59 | path | u32, string | |
+
+Result 0x202 is the file system's "path not found", which tma checks.
+The number in brackets is used instead when the PC side declares support
+for it. `switch-lle-tm hb launch` answers these from the PC's files, read
+only.
+
 TMADiagnosticsService takes command 69 only, with a 4-byte sub-command in
 the body, and answers with a 4-byte result.
 
