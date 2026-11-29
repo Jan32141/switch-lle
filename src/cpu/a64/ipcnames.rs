@@ -18,7 +18,7 @@ static ERR_WATCH: Mutex<Option<HashMap<(u64, u64), String>>> = Mutex::new(None);
 /// SL_SVC_STATE=1 for process and service names).
 pub fn err_watch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::log::flag("SL_IPC_ERR", false) || quest_override().is_some() || lm_log() || !setting_overrides().is_empty())
+    *ON.get_or_init(|| crate::log::flag("SL_IPC_ERR", false) || quest_override().is_some() || lm_log() || !setting_overrides().is_empty() || !program_args().is_empty())
 }
 
 /// SL_LM_LOG=1: print what programs send to the log service (lm), as a
@@ -130,6 +130,58 @@ pub fn setting_overrides() -> &'static [(String, String, Vec<u8>)] {
     })
 }
 
+/// SL_PROGRAM_ARGS=<program id hex>=<arguments>[;...]: whenever a process
+/// gives the loader arguments for that program (ldr:shel / ldr:dmnt
+/// SetProgramArgument), the loader gets these instead. This stands in for
+/// a PC tool that launches a program with arguments through tma: dmnt sets
+/// them, and when it cannot attach (the program does not allow debugging)
+/// it sets them again, empty, before giving up, so a later normal launch
+/// would get none. Example: 01000000000020d4=DevKitUpdater --spmariobootpc
+pub fn program_args() -> &'static [(u64, String)] {
+    static V: std::sync::OnceLock<Vec<(u64, String)>> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("SL_PROGRAM_ARGS").map(|v| parse_program_args(&v)).unwrap_or_default())
+}
+
+fn parse_program_args(spec: &str) -> Vec<(u64, String)> {
+    spec.split(';')
+        .filter_map(|item| {
+            let (id, args) = item.trim().split_once('=')?;
+            Some((u64::from_str_radix(id.trim().trim_start_matches("0x"), 16).ok()?, args.to_string()))
+        })
+        .collect()
+}
+
+/// Where in the message to put the replacement arguments (byte offset) and
+/// the request's first A descriptor (word index): for a SetProgramArgument
+/// request (command 0) naming a program in SL_PROGRAM_ARGS, whose message
+/// leaves room for the text in its second half.
+pub fn program_args_rewrite(label: &str, msg: &[u8]) -> Option<(usize, usize, u64, &'static str)> {
+    let head = label.split(' ').next().unwrap_or("");
+    if !head.starts_with("ldr:") || !head.ends_with("#0") {
+        return None;
+    }
+    let w = words(msg);
+    let i = w.iter().position(|&v| v == 0x4943_4653)?;
+    if *w.get(i + 2)? != 0 {
+        return None;
+    }
+    let id = *w.get(i + 4)? as u64 | (*w.get(i + 5)? as u64) << 32;
+    let (_, args) = program_args().iter().find(|(p, _)| *p == id)?;
+    let (nx, na) = ((w[0] >> 16) & 0xf, (w[0] >> 20) & 0xf);
+    if na != 1 || w[1] >> 31 != 0 {
+        return None;
+    }
+    let desc = 2 + 2 * nx as usize;
+    let end = (2 + 2 * nx as usize + 3 + (w[1] & 0x3ff) as usize) * 4;
+    const AT: usize = 0x80;
+    (end <= AT && args.len() < 0x100 - AT).then_some((AT, desc, id, args.as_str()))
+}
+
+/// An A descriptor for `size` bytes at `addr`, keeping `old`'s flags.
+pub fn a_descriptor(addr: u64, size: u64, old: u32) -> [u32; 3] {
+    [size as u32, addr as u32, (old & 3) | ((addr >> 36 & 7) as u32) << 2 | ((size >> 32 & 0xf) as u32) << 24 | ((addr >> 32 & 0xf) as u32) << 28]
+}
+
 /// Settings the emulator answers by default (see `setting_overrides`).
 fn default_setting_overrides() -> Vec<(String, String, Vec<u8>)> {
     vec![("am.debug".into(), "force_disable_continuous_recording".into(), vec![1])]
@@ -210,6 +262,7 @@ pub fn err_watch_request(asid: u64, tls_addr: u64, handle: u32, tls: &[u8]) -> V
     let session = name_of(asid, handle).unwrap_or_else(|| format!("handle {:x}", handle));
     let fs = session.starts_with("fsp-");
     let settings = session.starts_with("set");
+    let ldr = session.starts_with("ldr:");
     let cmd = cmif_command(&w);
     // ILogger (the session lm's OpenLogger returns) command 0: Log.
     let lm = lm_log() && session == "lm#0" && cmd == Some(0);
@@ -227,8 +280,15 @@ pub fn err_watch_request(asid: u64, tls_addr: u64, handle: u32, tls: &[u8]) -> V
         (None, Some(c)) => format!("{}#{}", session, c),
         (None, None) => session,
     };
+    let ins: Vec<(u64, u64)> = buffers(&w).0.into_iter().filter(|b| b.1 != 0).collect();
+    // The loader's SetProgramArgument: show the argument's size (and its
+    // text below), which tells a set argument from a cleared one.
+    let label = if ldr { format!("{} in {:x?}", label, ins.iter().map(|b| b.1).collect::<Vec<_>>()) } else { label };
     ERR_WATCH.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert((asid, tls_addr), label);
-    let ins = buffers(&w).0.into_iter().filter(|b| b.1 != 0);
+    let ins = ins.into_iter();
+    if ldr {
+        return ins.take(1).collect();
+    }
     if lm {
         return ins.take(1).map(|(a, n)| (a | 1 << 63, n)).collect();
     }
@@ -481,6 +541,20 @@ mod tests {
     fn continuous_recording_is_off_by_default() {
         let d = super::default_setting_overrides();
         assert_eq!(d, vec![("am.debug".to_string(), "force_disable_continuous_recording".to_string(), vec![1])]);
+    }
+
+    #[test]
+    fn program_arguments_are_replaced() {
+        assert_eq!(super::parse_program_args("01000000000020d4=A --b; 0x10=x"), vec![(0x0100_0000_0000_20d4, "A --b".to_string()), (0x10, "x".to_string())]);
+        // ldr:dmnt SetProgramArgument as dmnt sends it: one A descriptor
+        // (empty, address 0x4c10bfe450), then SFCI, command 0, program id.
+        let w: [u32; 16] = [0x0010_0006, 0xa, 0, 0x10bf_e450, 0xc000_0010, 0, 0, 0, 0x4943_4653, 1, 0, 0, 0x20d4, 0x0100_0000, 0, 0];
+        let d = super::a_descriptor(0x4c_10bf_e450, 0, w[4]);
+        assert_eq!(d, [0, 0x10bf_e450, 0xc000_0010]);
+        let msg: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let words = super::words(&msg);
+        let i = words.iter().position(|&v| v == 0x4943_4653).unwrap();
+        assert_eq!((words[i + 4], words[i + 5]), (0x20d4, 0x0100_0000));
     }
 
     #[test]
