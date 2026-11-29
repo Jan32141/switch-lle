@@ -134,8 +134,10 @@ Known problems:
 * Closing an application with X and confirming loops without closing it.
 * The HOME menu's title bar text was missing (possibly fixed by the 2D
   engine; not checked yet).
-* DevKitUpdater refuses to run ("card boot"): it only works when launched
-  from the PC over the host connection, which is not emulated.
+* DevKitUpdater (Sdev) refuses to run from HOME ("card boot"): it wants
+  the arguments a PC launch gives it. With `SL_PROGRAM_ARGS` and one
+  `switch-lle-tm hb launch` first it runs the update (see
+  docs/tma-protocol.md).
 
 ### Console data and saved writes
 

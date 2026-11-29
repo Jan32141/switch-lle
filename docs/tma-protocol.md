@@ -190,6 +190,22 @@ and has the debug monitor (`dmnt:-`) load it; the answer (u32 7, ...)
 carries the new process id. Op 0x20 is a variant answering 16 bytes,
 op 0x1a attaches to a process when it starts.
 
+LoadExe goes through dmnt: it gives the loader the arguments
+(ldr:dmnt SetProgramArgument), launches the program through ns:dev and
+attaches with svcDebugActiveProcess. The kernel only allows that when the
+program's DebugFlags capability has AllowDebug or the debugger's has
+ForceDebug; DevKitUpdater and dmnt have neither, so the attach fails
+(0xfa01, InvalidState), dmnt terminates the program, sets its arguments
+again (empty) and answers result 0x71 (2013-0002, from 0x40d).
+
+DevKitUpdater (Sdev) decides by its arguments: exactly two, the second
+`--spmariobootpc`, is "PC boot" (no user interface, updates from its own
+content and does not reboot); anything else is "card boot", which the
+Sdev variant refuses. `SL_PROGRAM_ARGS=01000000000020d4=DevKitUpdater
+--spmariobootpc` makes the loader keep those arguments through dmnt's
+attempt above, so starting the installed updater from HOME afterwards
+runs the update.
+
 HostIOService works the other way round: tma asks the PC, one task per
 operation (header byte 0x0a 1), and the PC answers with the same
 service id, task id and command (byte 0x0a 0). Fields are u64/u32 little
