@@ -6,7 +6,9 @@
 //!   0x014 TIMERUS_USEC_CFG     – oscillator divider (stored only)
 //!   0x03C TIMERUS_CNTR_FREEZE
 //!   TMR n: PTV (+0) and PCR (+4) at 0x000,0x008 (TMR0/1), 0x050,0x058 (TMR2/3),
-//!          0x060.. (TMR4..9, 8 bytes apart)
+//!          0x060.. (TMR4..13, 8 bytes apart). TMR0..9 count microseconds,
+//!          TMR10..13 (Linux' per-CPU clock event timers) the 19.2 MHz
+//!          oscillator. Their interrupts are the GIC SPIs in `SPI`.
 //!   0x100.. watchdogs (stored only; a fired watchdog is reported, not acted on)
 
 use super::{Ctx, Mmio, RegFile};
@@ -21,9 +23,19 @@ struct LegacyTimer {
     pending: bool,
 }
 
+const TIMERS: usize = 14;
+
+/// The Tegra interrupt (GIC SPI) of each timer (Linux' tegra210.dtsi).
+pub const SPI: [usize; TIMERS] = [0, 1, 41, 42, 121, 122, 152, 153, 154, 155, 176, 177, 178, 179];
+
+/// Whether timer `n` counts the oscillator (19.2 MHz) instead of microseconds.
+fn counts_osc(n: usize) -> bool {
+    n >= 10
+}
+
 pub struct Timer {
     regs: RegFile,
-    timers: [LegacyTimer; 10],
+    timers: [LegacyTimer; TIMERS],
 }
 
 /// Byte offset of TMRn's PTV register.
@@ -38,7 +50,7 @@ fn timer_offset(n: usize) -> u32 {
 }
 
 fn timer_index(off: u32) -> Option<(usize, bool)> {
-    (0..10).find_map(|n| {
+    (0..TIMERS).find_map(|n| {
         let b = timer_offset(n);
         if off == b {
             Some((n, false))
@@ -58,11 +70,22 @@ impl Timer {
     pub fn new() -> Timer {
         let mut regs = RegFile::default();
         regs.set(TIMERUS_USEC_CFG, 0x000b); // 12 MHz / (11 + 1)
-        Timer { regs, timers: [LegacyTimer::default(); 10] }
+        Timer { regs, timers: [LegacyTimer::default(); TIMERS] }
     }
 
-    fn update(&mut self, now: u64) {
-        for t in self.timers.iter_mut() {
+    /// Timer `n`'s count now: microseconds or oscillator ticks.
+    fn now(n: usize, clock: &super::Clock) -> u64 {
+        if counts_osc(n) { clock.cntpct() } else { clock.us() }
+    }
+
+    fn update_all(&mut self, clock: &super::Clock) {
+        let (us, osc) = (clock.us(), clock.cntpct());
+        self.update(us, osc);
+    }
+
+    fn update(&mut self, now_us: u64, now_osc: u64) {
+        for (n, t) in self.timers.iter_mut().enumerate() {
+            let now = if counts_osc(n) { now_osc } else { now_us };
             if t.ptv & PTV_EN == 0 {
                 continue;
             }
@@ -78,10 +101,27 @@ impl Timer {
         }
     }
 
-    /// Whether any legacy timer has an interrupt pending (bit n = TMRn).
-    pub fn pending_mask(&mut self, now: u64) -> u32 {
-        self.update(now);
+    /// Whether each timer has an interrupt pending (bit n = TMRn).
+    pub fn pending_mask(&mut self, clock: &super::Clock) -> u32 {
+        self.update_all(clock);
         self.timers.iter().enumerate().fold(0, |m, (i, t)| m | ((t.pending as u32) << i))
+    }
+
+    /// Clock ticks until the next enabled timer expires.
+    pub fn next_expiry(&self, clock: &super::Clock) -> Option<u64> {
+        self.timers
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.ptv & PTV_EN != 0 && !t.pending)
+            .map(|(n, t)| {
+                let end = t.start_us + (t.ptv & 0x1fff_ffff) as u64 + 1;
+                if counts_osc(n) {
+                    clock.ticks_until_cnt(end)
+                } else {
+                    (end * clock.ticks_per_us).saturating_sub(clock.ticks)
+                }
+            })
+            .min()
     }
 }
 
@@ -93,12 +133,12 @@ impl Default for Timer {
 
 impl Mmio for Timer {
     fn read(&mut self, off: u32, ctx: &mut Ctx) -> u32 {
-        let now = ctx.clock.us();
         if off == TIMERUS_CNTR_1US {
-            return now as u32;
+            return ctx.clock.us() as u32;
         }
         if let Some((n, is_pcr)) = timer_index(off) {
-            self.update(now);
+            self.update_all(ctx.clock);
+            let now = Self::now(n, ctx.clock);
             let t = &self.timers[n];
             let period = (t.ptv & 0x1fff_ffff) as u64 + 1;
             let elapsed = now.saturating_sub(t.start_us);
@@ -117,7 +157,7 @@ impl Mmio for Timer {
                 }
             } else {
                 t.ptv = val;
-                t.start_us = ctx.clock.us();
+                t.start_us = Self::now(n, ctx.clock);
             }
             return;
         }
@@ -132,5 +172,25 @@ impl Mmio for Timer {
             return self.timers[n].ptv;
         }
         self.regs.get(off)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_cpu_timers_count_the_oscillator() {
+        let mut t = Timer::new();
+        let mut clock = crate::soc::Clock { ticks: 0, ticks_per_us: 100 };
+        // TMR10 at 0x90: periodic, 19200 oscillator ticks (1 ms).
+        assert_eq!(timer_index(0x90), Some((10, false)));
+        t.timers[10] = LegacyTimer { ptv: PTV_EN | PTV_PER | 19199, start_us: Timer::now(10, &clock), pending: false };
+        assert_eq!(t.pending_mask(&clock), 0);
+        let wait = t.next_expiry(&clock).unwrap();
+        assert!((99_000..=101_000).contains(&wait), "{}", wait);
+        clock.ticks += wait;
+        assert_eq!(t.pending_mask(&clock), 1 << 10);
+        assert_eq!(SPI[10], 176);
     }
 }

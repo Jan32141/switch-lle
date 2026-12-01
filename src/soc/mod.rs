@@ -102,6 +102,9 @@ pub struct Signals {
     pub bpmp_reset_released: bool,
     /// BPMP halted by the flow controller (until an event / reset).
     pub bpmp_halted: bool,
+    /// A timed flow controller halt (HALT_USEC / HALT_MSEC count) ends at
+    /// this clock tick.
+    pub bpmp_wake_tick: Option<u64>,
     /// Flow controller halt requests for CCPLEX cores (CPUn_EVENTS).
     pub ccplex_halted: [bool; 4],
     /// A core's exclusive monitor was cleared by another agent's write,

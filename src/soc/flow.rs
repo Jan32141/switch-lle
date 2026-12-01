@@ -7,6 +7,8 @@
 //!   before power-up, completes at once here)
 //! HALT_*_EVENTS bits 31:29 select the mode; 0 = running, 2 = wait for
 //! event (WAITEVENT), 4 = wait for interrupt, other = stop until reset.
+//! With bit 25 (µs) or bit 24 (ms) set, the low 8 bits count the time
+//! after which the halt ends by itself (bpmp_usleep / bpmp_msleep).
 
 use super::{Ctx, Mmio, RegFile};
 
@@ -15,6 +17,20 @@ const HALT_CPU_EVENTS: [u32; 4] = [0x000, 0x014, 0x01c, 0x024];
 const RAM_REPAIR: u32 = 0x040;
 const RAM_REPAIR_REQ: u32 = 1 << 0;
 const RAM_REPAIR_STS: u32 = 1 << 1;
+const HALT_MSEC: u32 = 1 << 24;
+const HALT_USEC: u32 = 1 << 25;
+
+/// The microseconds a timed halt lasts (None: until an event).
+fn halt_us(val: u32) -> Option<u64> {
+    let count = (val & 0xff) as u64;
+    if val & HALT_USEC != 0 {
+        Some(count)
+    } else if val & HALT_MSEC != 0 {
+        Some(count * 1000)
+    } else {
+        None
+    }
+}
 
 pub struct Flow {
     regs: RegFile,
@@ -47,7 +63,10 @@ impl Mmio for Flow {
         let mode = val >> 29;
         if off == HALT_COP_EVENTS {
             let halt = mode != 0;
-            if halt != ctx.sig.bpmp_halted {
+            let timed = if halt { halt_us(val) } else { None };
+            ctx.sig.bpmp_wake_tick = timed.map(|us| ctx.clock.ticks + us.max(1) * ctx.clock.ticks_per_us);
+            // Short timed sleeps come and go all the time: not worth a line.
+            if halt != ctx.sig.bpmp_halted && timed.is_none() {
                 crate::info!(
                     "FLOW: BPMP {} (HALT_COP_EVENTS = {:#010x})",
                     if halt { "halted" } else { "resumed" },
@@ -64,5 +83,15 @@ impl Mmio for Flow {
 
     fn peek(&self, off: u32) -> u32 {
         self.regs.get(off)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn timed_halts() {
+        assert_eq!(super::halt_us(0x420000ff), Some(255));
+        assert_eq!(super::halt_us(0x41000002), Some(2000));
+        assert_eq!(super::halt_us(0x50000000), None);
     }
 }

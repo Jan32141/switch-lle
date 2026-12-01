@@ -192,6 +192,10 @@ impl Machine {
             self.bpmp.reset(pc);
             self.bpmp_started = true;
         }
+        if self.bus.sig.bpmp_wake_tick.is_some_and(|t| self.bus.clock.ticks >= t) {
+            self.bus.sig.bpmp_wake_tick = None;
+            self.bus.sig.bpmp_halted = false;
+        }
         self.bpmp.halted = !self.bpmp_started || self.bus.sig.bpmp_in_reset || self.bus.sig.bpmp_halted;
         if std::mem::take(&mut self.bus.sig.adsp_reset_released) {
             let pc = self.bus.sig.adsp_reset_pc;
@@ -243,6 +247,11 @@ impl Machine {
         if now >= self.next_vblank_us {
             self.next_vblank_us = now + vblank_period_us();
             self.bus.dev.vblank();
+        }
+        // The TMR timers' interrupts (Linux' per-CPU clock events among them).
+        let tmr = self.bus.dev.timer.pending_mask(&self.bus.clock);
+        for (n, &spi) in crate::soc::timer::SPI.iter().enumerate() {
+            self.bus.dev.gic.set_spi(spi, tmr >> n & 1 != 0);
         }
         let count = self.bus.clock.cntpct();
         for (i, core) in self.cores.iter().enumerate() {
@@ -531,7 +540,12 @@ impl Machine {
         let storage = storage.map(|t| t.saturating_sub(self.bus.clock.ticks));
         let adsp = self.bus.dev.ape.lock().next_timer_tick(&self.bus.clock);
         let adsp = adsp.map(|t| t.saturating_sub(self.bus.clock.ticks));
-        match [timer, storage, adsp].into_iter().flatten().min() {
+        // A TMR timer expiring (its interrupt may wake a core).
+        let tmr = self.bus.dev.timer.next_expiry(&self.bus.clock);
+        let timer = [timer, tmr].into_iter().flatten().min();
+        // A timed BPMP halt ending.
+        let bpmp = self.bus.sig.bpmp_wake_tick.filter(|_| self.bus.sig.bpmp_halted).map(|t| t.saturating_sub(self.bus.clock.ticks));
+        match [timer, storage, adsp, bpmp].into_iter().flatten().min() {
             Some(wait) => {
                 self.bus.clock.ticks += wait.max(1);
                 true

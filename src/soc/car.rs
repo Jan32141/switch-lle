@@ -51,6 +51,9 @@ const UTMIP_PLL_CFG1: u32 = 0x484;
 /// dividers and parents, PLL misc/output controls) that drivers read back
 /// before changing them.
 const RESET_VALUES: &[(u32, u32)] = &[
+    // Super clock burst policies come out of reset in the IDLE state (Linux'
+    // clk-super BUGs on any state but IDLE or RUN).
+    (0x028, 0x1000_0000), // SCLK_BURST_POLICY
     // PLL bases: dividers as they come out of reset (lock bits are synthesised).
     (0x080, 0x0010_8002), // PLLC_BASE
     (0x0a0, 0x0011_5408), // PLLP_BASE
@@ -100,6 +103,7 @@ const RESET_VALUES: &[(u32, u32)] = &[
     (0x1cc, 0xc000_0000), // CLK_SOURCE_OWR
     (0x1d8, 0xd000_0000), // CLK_SOURCE_I2S1
     (0x368, 0x1000_0000), // CCLKG_BURST_POLICY
+    (0x370, 0x1000_0000), // CCLKLP_BURST_POLICY
     (0x388, 0x0700_0200), // CPU_SOFTRST_CTRL2
     (0x3b4, 0xc000_0000), // CLK_SOURCE_MSELECT
     (0x3bc, 0xd000_0000), // CLK_SOURCE_I2S4
