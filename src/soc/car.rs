@@ -44,6 +44,12 @@ const PLL_BASES: [u32; 14] =
 const PLL_LOCK: u32 = 1 << 27;
 const PLLE_MISC: u32 = 0x0ec;
 const PLLE_MISC_LOCK: u32 = 1 << 11;
+/// PLLC2 / PLLC3 (PLLCX) report their lock in bit 26 of the base.
+const PLLCX_BASES: [u32; 2] = [0x4e8, 0x4fc];
+const PLLCX_LOCK: u32 = 1 << 26;
+/// PLLRE reports its lock in bit 27 of MISC0 (Linux' clk-tegra210).
+const PLLRE_MISC0: u32 = 0x4c8;
+const PLLRE_MISC_LOCK: u32 = 1 << 27;
 const PLLE_BASE: u32 = 0x0e8;
 const UTMIP_PLL_CFG1: u32 = 0x484;
 
@@ -261,7 +267,9 @@ impl Mmio for Car {
             PLLE_BASE => v | (1 << 31),
             PLLE_MISC => v | PLLE_MISC_LOCK,
             UTMIP_PLL_CFG1 => v,
+            o if PLLCX_BASES.contains(&o) => v | PLL_LOCK | PLLCX_LOCK,
             o if PLL_BASES.contains(&o) => v | PLL_LOCK,
+            PLLRE_MISC0 => v | PLLRE_MISC_LOCK,
             _ => v,
         }
     }

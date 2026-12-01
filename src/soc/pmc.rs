@@ -14,6 +14,12 @@ pub const PMC_CNTRL: u32 = 0x000;
 pub const PWRGATE_TOGGLE: u32 = 0x030;
 pub const PWRGATE_STATUS: u32 = 0x038;
 pub const RST_STATUS: u32 = 0x1b4;
+/// IO_DPD_REQ / IO_DPD2_REQ: [31:30] code (1 = pads out of deep power
+/// down, 2 = into it), [29:0] pads; IO_DPD_STATUS / IO_DPD2_STATUS (the
+/// next word) show which pads are in deep power down.
+const IO_DPD_REQ: [u32; 2] = [0x1b8, 0x1c0];
+const DPD_CODE_OFF: u32 = 1;
+const DPD_CODE_ON: u32 = 2;
 const CNTRL_MAIN_RST: u32 = 1 << 4;
 const TOGGLE_START: u32 = 1 << 8;
 
@@ -114,6 +120,17 @@ impl Mmio for Pmc {
                         if self.pwrgate_status & (1 << id) != 0 { "on" } else { "off" }
                     );
                 }
+            }
+            o if IO_DPD_REQ.contains(&o) => {
+                // Deep power down takes effect at once.
+                let pads = val & 0x3fff_ffff;
+                let status = self.regs.get(o + 4);
+                match val >> 30 {
+                    DPD_CODE_ON => self.regs.set(o + 4, status | pads),
+                    DPD_CODE_OFF => self.regs.set(o + 4, status & !pads),
+                    _ => {}
+                }
+                self.regs.set(o, val);
             }
             PMC_CNTRL => {
                 if val & CNTRL_MAIN_RST != 0 {

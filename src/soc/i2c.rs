@@ -11,7 +11,8 @@
 //!   0x88 BUS_CLEAR_STATUS: [0] done
 //!   0x64 INTERRUPT_MASK / 0x68 INTERRUPT_STATUS: [0] RX FIFO data request,
 //!        [1] TX FIFO data request (never raised: packets are consumed at
-//!        once), [3] no ack, [7] packet done, [8] all packets done; the
+//!        once), [3] no ack, [6] all packets done (also [8], as before),
+//!        [7] packet done; the
 //!        controller's interrupt line is STATUS & MASK
 //!   0x70 INTERRUPT_SOURCE: STATUS & MASK; 0x74 INTERRUPT_SET: sets latched bits
 
@@ -43,7 +44,10 @@ const INT_RFIFO_DATA_REQ: u32 = 1 << 0;
 const INT_TFIFO_DATA_REQ: u32 = 1 << 1;
 const INT_NOACK: u32 = 1 << 3;
 const INT_PACKET_XFER_COMPLETE: u32 = 1 << 7;
-const INT_ALL_PACKETS_XFER_COMPLETE: u32 = 1 << 8;
+const INT_ALL_PACKETS_XFER_COMPLETE: u32 = 1 << 6;
+/// Bit 8 was set for "all packets done" before; kept alongside bit 6 so
+/// nothing changes for Horizon, which was run against it.
+const INT_ALL_PACKETS_LEGACY: u32 = 1 << 8;
 const HDR_READ: u32 = 1 << 19;
 const FIFO_DEPTH_WORDS: usize = 8;
 
@@ -438,7 +442,7 @@ impl I2c {
                 }
             }
             self.pkt_status = status;
-            self.int_status |= INT_PACKET_XFER_COMPLETE | INT_ALL_PACKETS_XFER_COMPLETE;
+            self.int_status |= INT_PACKET_XFER_COMPLETE | INT_ALL_PACKETS_XFER_COMPLETE | INT_ALL_PACKETS_LEGACY;
         }
     }
 

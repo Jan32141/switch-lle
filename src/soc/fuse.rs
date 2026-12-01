@@ -41,6 +41,22 @@ pub const FUSE_RESERVED_ODM7: u32 = 0x1e4;
 /// Burnt anti-downgrade fuses of the emulated console: those of a recent
 /// firmware.
 const BURNT_FUSES: u32 = 20;
+
+/// Plausible characterisation fuses of an Erista (cache offsets): CPU
+/// speedo 0..2 (2 is the GPU's), SoC speedo 0 and 2, CPU / SoC / GPU
+/// IDDQ, and spare bits 2 and 3 (speedo fusing revision 3).
+const SPEEDO_DEFAULTS: [(u32, u32); 10] = [
+    (0x114, 2000), // CPU_SPEEDO_0
+    (0x12c, 2000), // CPU_SPEEDO_1
+    (0x130, 2000), // CPU_SPEEDO_2 (GPU)
+    (0x134, 2000), // SOC_SPEEDO_0
+    (0x13c, 2000), // SOC_SPEEDO_2
+    (0x118, 300),  // CPU_IDDQ (x4 mA)
+    (0x140, 200),  // SOC_IDDQ (x4 mA)
+    (0x228, 300),  // GPU_IDDQ (x5 mA)
+    (0x388, 1),    // SPARE_BIT_2
+    (0x38c, 1),    // SPARE_BIT_3
+];
 /// Chip id (ECID) parts that the device id is derived from.
 pub const FUSE_OPT_FAB_CODE: u32 = 0x204;
 pub const FUSE_OPT_LOT_CODE_0: u32 = 0x208;
@@ -80,6 +96,12 @@ impl Fuse {
         f.set_cache(FUSE_PRODUCTION_MODE, 1);
         f.set_cache(FUSE_SKU_INFO, 0x83);
         f.set_cache(FUSE_SOC_SPEEDO_1_CALIB, 0x7f);
+        // Speedo / IDDQ characterisation (Linux picks its DVFS tables
+        // from these and BUGs without them): speedo fusing revision 3
+        // (spare bits 2 and 3), so the values below are used as they are.
+        for (off, v) in SPEEDO_DEFAULTS {
+            f.set_cache(off, v);
+        }
         f.set_cache(FUSE_SECURITY_MODE, 1);
         f.set_cache(FUSE_RESERVED_ODM4, (1 << 9) | (1 << 2));
         f.set_cache(FUSE_RESERVED_ODM7, (1 << BURNT_FUSES) - 1);
