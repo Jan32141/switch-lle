@@ -1,8 +1,8 @@
 //! A sampling profiler for the emulator itself (SL_HOST_PROFILE=1): a
 //! CPU-time timer signal records the interrupted instruction address; at
-//! exit the samples are written as offsets into the executable (for
-//! `llvm-symbolizer`), with everything outside it (generated code, other
-//! libraries) counted separately.
+//! exit the samples are written as the executable's virtual addresses (as
+//! `llvm-symbolizer --obj=<exe>` takes them), with everything outside it
+//! (generated code, other libraries) counted separately.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -105,7 +105,7 @@ pub fn start() {
     }
 }
 
-/// Stop sampling and write hostprof.txt: "<offset in executable> <count>"
+/// Stop sampling and write hostprof.txt: "<virtual address in executable> <count>"
 /// per address, most frequent first, plus a line for samples elsewhere.
 pub fn finish() {
     let n = COUNT.load(Ordering::Relaxed).min(MAX_SAMPLES);
@@ -132,6 +132,10 @@ pub fn finish() {
             Some((usize::from_str_radix(a, 16).ok()?, usize::from_str_radix(b, 16).ok()?, off))
         })
         .collect();
+    // Where the executable is loaded: its mapping at file offset 0. A
+    // sample's address minus this is the address in the ELF file (file
+    // offsets differ from those where segments are not page aligned).
+    let base = ranges.iter().filter(|r| r.2 == 0).map(|r| r.0).min();
     // Every mapping, named by its file ("generated code" when anonymous).
     let all: Vec<(usize, usize, String, usize)> = maps
         .lines()
@@ -153,7 +157,7 @@ pub fn finish() {
     for s in SAMPLES.iter().take(n) {
         let rip = s.load(Ordering::Relaxed);
         match ranges.iter().find(|r| (r.0..r.1).contains(&rip)) {
-            Some(r) => *hist.entry(rip - r.0 + r.2).or_default() += 1,
+            Some(r) => *hist.entry(base.map_or(rip - r.0 + r.2, |b| rip - b)).or_default() += 1,
             None => {
                 elsewhere += 1;
                 let named = REGIONS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|r| (r.0..r.1).contains(&rip)).map(|r| r.2);

@@ -53,6 +53,11 @@ pub struct Gic {
     /// How often each interrupt was acknowledged (all CPUs): the stop
     /// report lists the busiest, which shows an interrupt storm.
     pub ack_counts: Vec<u64>,
+    /// Enabled interrupts as bit masks (bit = GIC id): the banked 0..31 per
+    /// CPU, and the shared ones in `spi_enabled` (bits 32..). Only enabled
+    /// interrupts can be pending for a CPU, so the scan looks at these.
+    banked_enabled: [u32; NUM_CPUS],
+    spi_enabled: [u64; NUM_IRQS.div_ceil(64)],
     /// Cached `highest_pending` per CPU (None = recompute); every state
     /// change clears it.
     hp_cache: [std::cell::Cell<Option<Option<(u32, u8, bool)>>>; NUM_CPUS],
@@ -81,6 +86,8 @@ impl Gic {
             ns: [false; NUM_CPUS],
             sgi_log: Vec::new(),
             ack_counts: vec![0; NUM_IRQS],
+            banked_enabled: [0; NUM_CPUS],
+            spi_enabled: [0; NUM_IRQS.div_ceil(64)],
             hp_cache: Default::default(),
             changes: Default::default(),
         }
@@ -159,7 +166,19 @@ impl Gic {
             return None;
         }
         let mut best: Option<(u32, u8, bool)> = None;
-        for id in 0..NUM_IRQS {
+        let mut words = self.spi_enabled;
+        words[0] = (words[0] & !0xffff_ffff) | self.banked_enabled[cpu] as u64;
+        // Enabled interrupts in id order (ties keep the lowest id).
+        let ids = words.into_iter().enumerate().flat_map(|(w, mut bits)| {
+            std::iter::from_fn(move || {
+                (bits != 0).then(|| {
+                    let b = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    w * 64 + b
+                })
+            })
+        });
+        for id in ids {
             let s = self.st_ref(cpu, id);
             if !s.enabled || s.active || !Self::is_pending(s) {
                 continue;
@@ -296,6 +315,23 @@ impl Gic {
         })
     }
 
+    /// Bring the enabled masks up to date for the 32 interrupts from
+    /// `base_id` (after a write to an enable register).
+    fn update_enabled(&mut self, cpu: usize, base_id: usize) {
+        if base_id == 0 {
+            self.banked_enabled[cpu] = (0..32).fold(0, |m, id| m | ((self.banked[cpu][id].enabled as u32) << id));
+            return;
+        }
+        for id in base_id..(base_id + 32).min(NUM_IRQS) {
+            let bit = 1u64 << (id % 64);
+            if self.spis[id - 32].enabled {
+                self.spi_enabled[id / 64] |= bit;
+            } else {
+                self.spi_enabled[id / 64] &= !bit;
+            }
+        }
+    }
+
     fn write_bits(&mut self, cpu: usize, base_id: usize, val: u32, f: impl Fn(&mut IrqState, bool)) {
         for b in 0..32 {
             let id = base_id + b;
@@ -362,8 +398,14 @@ impl Gic {
             0x000 => self.dist_ctlr = val & 3,
             0x080..=0x0fc if self.ns[cpu] => {}
             0x080..=0x0fc => self.write_bits(cpu, (o - 0x080) * 8, val, |s, b| s.group1 = b),
-            0x100..=0x17c => self.write_bits(cpu, (o - 0x100) * 8, val, |s, b| s.enabled |= b),
-            0x180..=0x1fc => self.write_bits(cpu, (o - 0x180) * 8, val, |s, b| s.enabled &= !b),
+            0x100..=0x17c => {
+                self.write_bits(cpu, (o - 0x100) * 8, val, |s, b| s.enabled |= b);
+                self.update_enabled(cpu, (o - 0x100) * 8);
+            }
+            0x180..=0x1fc => {
+                self.write_bits(cpu, (o - 0x180) * 8, val, |s, b| s.enabled &= !b);
+                self.update_enabled(cpu, (o - 0x180) * 8);
+            }
             0x200..=0x27c => self.write_bits(cpu, (o - 0x200) * 8, val, |s, b| s.pending |= b),
             0x280..=0x2fc => self.write_bits(cpu, (o - 0x280) * 8, val, |s, b| s.pending &= !b),
             0x300..=0x37c => self.write_bits(cpu, (o - 0x300) * 8, val, |s, b| s.active |= b),
@@ -509,6 +551,29 @@ mod tests {
         assert_eq!(g.outputs(1), (false, false));
         g.cpu_write(1, 0x10, iar);
         assert_eq!(g.cpu_read(1, 0x0c), SPURIOUS);
+    }
+
+    #[test]
+    fn the_scan_sees_only_enabled_interrupts_up_to_the_last() {
+        let mut g = Gic::new();
+        g.dist_write(0, 0x000, 1);
+        g.cpu_write(0, 0x00, 1);
+        g.cpu_write(0, 0x04, 0xff);
+        // SPI 179 (id 211, TMR13) and SPI 0 (id 32), both at priority 0.
+        g.set_spi(179, true);
+        g.set_spi(0, true);
+        assert_eq!(g.outputs(0), (false, false), "nothing enabled yet");
+        g.dist_write(0, 0x100 + 211 / 32 * 4, 1 << (211 % 32));
+        assert_eq!(g.cpu_read(0, 0x0c), 211);
+        g.cpu_write(0, 0x10, 211);
+        // Both enabled: the lower id wins a priority tie.
+        g.dist_write(0, 0x104, 1);
+        assert_eq!(g.cpu_read(0, 0x0c), 32);
+        g.cpu_write(0, 0x10, 32);
+        // Disabled again: no longer offered.
+        g.dist_write(0, 0x180 + 211 / 32 * 4, 1 << (211 % 32));
+        g.dist_write(0, 0x184, 1);
+        assert_eq!(g.cpu_read(0, 0x0c), SPURIOUS);
     }
 
     #[test]
