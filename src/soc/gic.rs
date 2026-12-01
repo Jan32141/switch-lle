@@ -50,6 +50,9 @@ pub struct Gic {
     /// SL_SGI_LOG=1: SGIs sent since the machine last looked, as (sending
     /// cpu, SGI number, target cpus mask).
     pub sgi_log: Vec<(usize, u32, u32)>,
+    /// How often each interrupt was acknowledged (all CPUs): the stop
+    /// report lists the busiest, which shows an interrupt storm.
+    pub ack_counts: Vec<u64>,
     /// Cached `highest_pending` per CPU (None = recompute); every state
     /// change clears it.
     hp_cache: [std::cell::Cell<Option<Option<(u32, u8, bool)>>>; NUM_CPUS],
@@ -77,6 +80,7 @@ impl Gic {
             active_stack: Default::default(),
             ns: [false; NUM_CPUS],
             sgi_log: Vec::new(),
+            ack_counts: vec![0; NUM_IRQS],
             hp_cache: Default::default(),
             changes: Default::default(),
         }
@@ -210,6 +214,7 @@ impl Gic {
                 s.active = true;
                 let src = s.sgi_source as u32;
                 self.active_stack[cpu].push((id, prio));
+                self.ack_counts[id as usize] += 1;
                 if id < 16 {
                     id | (src << 10)
                 } else {
@@ -218,6 +223,14 @@ impl Gic {
             }
             _ => SPURIOUS,
         }
+    }
+
+    /// The most acknowledged interrupts: (GIC id, count), busiest first.
+    pub fn busiest(&self, n: usize) -> Vec<(usize, u64)> {
+        let mut v: Vec<(usize, u64)> = self.ack_counts.iter().copied().enumerate().filter(|&(_, c)| c > 0).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.truncate(n);
+        v
     }
 
     fn end_of_interrupt(&mut self, cpu: usize, val: u32) {

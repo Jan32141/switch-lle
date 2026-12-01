@@ -1744,6 +1744,15 @@ fn real_main() -> ExitCode {
             }
         }
     }
+    // The busiest interrupts (an interrupt storm shows here).
+    let busy = m.bus.dev.gic.busiest(6);
+    if !busy.is_empty() {
+        let list: Vec<String> = busy
+            .iter()
+            .map(|(id, c)| if *id >= 32 { format!("SPI {} ({}): {}", id - 32, id, c) } else { format!("{}: {}", id, c) })
+            .collect();
+        eprintln!("     interrupts acknowledged most: {}", list.join(", "));
+    }
     eprintln!("     SE operations: {}, MMIO accesses: {}", m.bus.dev.se.ops, m.bus.mmio_accesses);
     #[cfg(target_arch = "x86_64")]
     if let Some(j) = &m.a9_jit {
