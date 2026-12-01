@@ -1,43 +1,97 @@
 /* lleix user library. */
 #include "ulib.h"
 
-static long sys6(long n, long a, long b, long c)
+extern char **environ;
+
+static long sys6(long n, long a, long b, long c, long d, long e)
 {
     register long x8 __asm__("x8") = n;
     register long x0 __asm__("x0") = a;
     register long x1 __asm__("x1") = b;
     register long x2 __asm__("x2") = c;
-    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4) : "memory");
     return x0;
 }
+#define sys(n, a, b, c) sys6(n, (long)(a), (long)(b), (long)(c), 0, 0)
+/* -1 for a failed call (the kernel returns -errno) */
+static long ok(long r)
+{
+    return r < 0 ? -1 : r;
+}
+#define AT_FDCWD (-100)
 
 void exit(int status)
 {
-    sys6(SYS_exit, status, 0, 0);
+    sys(94, status, 0, 0);
     for (;;)
         ;
 }
-int fork(void) { return (int)sys6(SYS_fork, 0, 0, 0); }
-int wait(int *status) { return (int)sys6(SYS_wait, (long)status, 0, 0); }
-int exec(const char *path, char *const argv[]) { return (int)sys6(SYS_exec, (long)path, (long)argv, 0); }
-long read(int fd, void *buf, long n) { return sys6(SYS_read, fd, (long)buf, n); }
-long write(int fd, const void *buf, long n) { return sys6(SYS_write, fd, (long)buf, n); }
-int open(const char *path, int flags) { return (int)sys6(SYS_open, (long)path, flags, 0); }
-int close(int fd) { return (int)sys6(SYS_close, fd, 0, 0); }
-int getpid(void) { return (int)sys6(SYS_getpid, 0, 0, 0); }
-void *sbrk(long n) { return (void *)sys6(SYS_sbrk, n, 0, 0); }
-int dup(int fd) { return (int)sys6(SYS_dup, fd, 0, 0); }
-int pipe(int fds[2]) { return (int)sys6(SYS_pipe, (long)fds, 0, 0); }
-int chdir(const char *path) { return (int)sys6(SYS_chdir, (long)path, 0, 0); }
-int getcwd(char *buf, unsigned long n) { return (int)sys6(SYS_getcwd, (long)buf, (long)n, 0); }
-long uptime(void) { return sys6(SYS_uptime, 0, 0, 0); }
-int sleep_ticks(long ticks) { return (int)sys6(SYS_sleep, ticks, 0, 0); }
-int kill(int pid) { return (int)sys6(SYS_kill, pid, 0, 0); }
-int unlink(const char *path) { return (int)sys6(SYS_unlink, (long)path, 0, 0); }
-int ps(struct procinfo *buf, int max) { return (int)sys6(SYS_ps, (long)buf, max, 0); }
-long meminfo(void) { return sys6(SYS_meminfo, 0, 0, 0); }
-int poweroff(int mode) { return (int)sys6(SYS_poweroff, mode, 0, 0); }
-int stat(const char *path, struct stat *st) { return (int)sys6(SYS_stat, (long)path, (long)st, 0); }
+int fork(void) { return (int)ok(sys(220, 17 /* SIGCHLD */, 0, 0)); }
+int wait(int *status) { return (int)ok(sys6(260, -1, (long)status, 0, 0, 0)); }
+int exec(const char *path, char *const argv[]) { return (int)ok(sys(221, path, argv, environ)); }
+long read(int fd, void *buf, long n) { return ok(sys(63, fd, buf, n)); }
+long write(int fd, const void *buf, long n) { return ok(sys(64, fd, buf, n)); }
+int open(const char *path, int flags) { return (int)ok(sys6(56, AT_FDCWD, (long)path, flags, 0644, 0)); }
+int close(int fd) { return (int)ok(sys(57, fd, 0, 0)); }
+int getpid(void) { return (int)sys(172, 0, 0, 0); }
+void *sbrk(long n)
+{
+    static long cur;
+    if (!cur)
+        cur = sys(214, 0, 0, 0);
+    long old = cur, want = cur + n;
+    if (sys(214, want, 0, 0) != want)
+        return (void *)-1;
+    cur = want;
+    return (void *)old;
+}
+int dup(int fd) { return (int)ok(sys(23, fd, 0, 0)); }
+int pipe(int fds[2]) { return (int)ok(sys(59, fds, 0, 0)); }
+int chdir(const char *path) { return (int)ok(sys(49, path, 0, 0)); }
+int getcwd(char *buf, unsigned long n) { return sys(17, buf, n, 0) < 0 ? -1 : 0; }
+long uptime(void)
+{
+    long ts[2];
+    sys(113, 1 /* CLOCK_MONOTONIC */, ts, 0);
+    return ts[0] * 100 + ts[1] / 10000000;
+}
+int sleep_ticks(long ticks)
+{
+    long ts[2] = {ticks / 100, (ticks % 100) * 10000000};
+    return (int)ok(sys(101, ts, 0, 0));
+}
+int kill(int pid) { return (int)ok(sys(129, pid, 15 /* SIGTERM */, 0)); }
+int unlink(const char *path) { return (int)ok(sys(35, AT_FDCWD, path, 0)); }
+int ps(struct procinfo *buf, int max) { return (int)ok(sys(SYS_lleix_procs, buf, max, 0)); }
+long meminfo(void)
+{
+    unsigned long si[14];
+    sys(179, si, 0, 0);
+    return (long)si[5];
+}
+int poweroff(int mode)
+{
+    return (int)ok(sys6(142, 0xfee1dead, 672274793, mode == REBOOT ? 0x01234567 : 0x4321fedc, 0, 0));
+}
+int stat(const char *path, struct stat *st)
+{
+    unsigned long k[16];
+    if (sys6(79, AT_FDCWD, (long)path, (long)k, 0, 0) < 0)
+        return -1;
+    st->size = k[6];
+    st->isdir = (((unsigned)k[2]) & 0170000) == 0040000;
+    return 0;
+}
+int getdents(int fd, void *buf, long n) { return (int)ok(sys(61, fd, buf, n)); }
+int sigaction_simple(int sig, void (*handler)(int))
+{
+    extern void sig_restorer(void);
+    unsigned long act[4] = {(unsigned long)handler, 0x04000000 /* SA_RESTORER */, (unsigned long)sig_restorer, 0};
+    return (int)ok(sys6(134, sig, (long)act, 0, 8, 0));
+}
+__asm__(".global sig_restorer\nsig_restorer:\n mov x8, #139\n svc #0\n");
 
 /* ------------------------------------------------------------ strings */
 

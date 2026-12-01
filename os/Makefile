@@ -11,7 +11,7 @@ COMMON := -O2 -ffreestanding -fno-builtin -nostdlib -Wall -Wextra -std=c11 -fno-
 A64    := --target=aarch64-none-elf -march=armv8-a -mgeneral-regs-only -mstrict-align $(COMMON)
 BPMP   := --target=armv4t-none-eabi -marm -mfloat-abi=soft -Os -ffreestanding -fno-builtin -nostdlib -Wall -std=c11
 
-KOBJS := start main mm klib proc exec trap console fs file syscall
+KOBJS := start main mm klib proc exec trap console fs file syscall procfs
 UPROGS := init sh echo cat ls wc ps misc
 MISC := uname uptime free pwd rm sleep kill poweroff reboot touch
 
@@ -58,7 +58,15 @@ $(B)/lleix.bin: $(B)/boot-start.o $(B)/boot-loader.o $(B)/boot-lib.o ../fw/bpmp/
 	$(LD) -T ../fw/bpmp/link.ld -o $(B)/lleix.elf $(filter %.o,$^)
 	$(OBJCOPY) -O binary $(B)/lleix.elf $@
 
+# A second archive with BusyBox (a static AArch64 binary you provide):
+#   make busybox BUSYBOX=/path/to/busybox
+#   switch-lle rcm build/lleix.bin --load build/busybox.img@0xa0000000 --serial
+busybox: $(B)/busybox.img
+$(B)/busybox.img: tools/mkbusybox.py $(BUSYBOX) | $(B)
+	@test -n "$(BUSYBOX)" || { echo "set BUSYBOX=/path/to/a/static/aarch64/busybox"; exit 1; }
+	python3 tools/mkbusybox.py $(BUSYBOX) $@
+
 clean:
 	rm -rf $(B)
 
-.PHONY: all clean
+.PHONY: all clean busybox

@@ -4,6 +4,7 @@
  * The vectors save a full frame (struct trapframe) on the current
  * process's kernel stack.
  */
+    .arch armv8-a+fp+simd
     .section .text.start, "ax"
     .global _start
 _start:
@@ -14,7 +15,8 @@ _start:
     mov sp, x1
     msr sp_el1, x1
     msr cptr_el3, xzr
-    msr cpacr_el1, xzr              // no FP/SIMD anywhere (general registers only)
+    mov x2, #(3 << 20)              // FP/SIMD for user space (the kernel uses none)
+    msr cpacr_el1, x2
     mov x2, #(1 << 10)              // SCR_EL3.RW: EL1 is AArch64
     msr scr_el3, x2
     ldr x2, =0x30d00800             // SCTLR_EL1 RES1 bits, MMU off
@@ -63,8 +65,55 @@ swtch:
     mov sp, x9
     ret
 
+    /* fp_save(struct fpstate *) / fp_load(const struct fpstate *) */
+    .global fp_save, fp_load
+fp_save:
+    stp q0, q1, [x0, #0]
+    stp q2, q3, [x0, #32]
+    stp q4, q5, [x0, #64]
+    stp q6, q7, [x0, #96]
+    stp q8, q9, [x0, #128]
+    stp q10, q11, [x0, #160]
+    stp q12, q13, [x0, #192]
+    stp q14, q15, [x0, #224]
+    stp q16, q17, [x0, #256]
+    stp q18, q19, [x0, #288]
+    stp q20, q21, [x0, #320]
+    stp q22, q23, [x0, #352]
+    stp q24, q25, [x0, #384]
+    stp q26, q27, [x0, #416]
+    stp q28, q29, [x0, #448]
+    stp q30, q31, [x0, #480]
+    mrs x1, fpcr
+    mrs x2, fpsr
+    add x0, x0, #512
+    stp x1, x2, [x0]
+    ret
+fp_load:
+    ldp q0, q1, [x0, #0]
+    ldp q2, q3, [x0, #32]
+    ldp q4, q5, [x0, #64]
+    ldp q6, q7, [x0, #96]
+    ldp q8, q9, [x0, #128]
+    ldp q10, q11, [x0, #160]
+    ldp q12, q13, [x0, #192]
+    ldp q14, q15, [x0, #224]
+    ldp q16, q17, [x0, #256]
+    ldp q18, q19, [x0, #288]
+    ldp q20, q21, [x0, #320]
+    ldp q22, q23, [x0, #352]
+    ldp q24, q25, [x0, #384]
+    ldp q26, q27, [x0, #416]
+    ldp q28, q29, [x0, #448]
+    ldp q30, q31, [x0, #480]
+    add x0, x0, #512
+    ldp x1, x2, [x0]
+    msr fpcr, x1
+    msr fpsr, x2
+    ret
+
     .macro SAVE
-    sub sp, sp, #(34 * 8)
+    sub sp, sp, #(36 * 8)
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
@@ -85,11 +134,15 @@ swtch:
     mrs x10, spsr_el1
     mrs x11, sp_el0
     stp x10, x11, [sp, #256]
+    mrs x12, tpidr_el0
+    str x12, [sp, #272]
     .endm
 
     /* Return from a trap: sp points at the frame. */
     .global trapret
 trapret:
+    ldr x12, [sp, #272]
+    msr tpidr_el0, x12
     ldp x10, x11, [sp, #256]
     msr spsr_el1, x10
     msr sp_el0, x11
@@ -110,7 +163,7 @@ trapret:
     ldp x24, x25, [sp, #192]
     ldp x26, x27, [sp, #208]
     ldp x28, x29, [sp, #224]
-    add sp, sp, #(34 * 8)
+    add sp, sp, #(36 * 8)
     eret
 
     .macro VECTOR handler

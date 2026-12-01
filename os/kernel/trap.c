@@ -3,7 +3,6 @@
 
 volatile u64 ticks;
 
-#define TICK_HZ 100
 #define CNT_HZ 19200000ul
 
 void gic_enable(int irq)
@@ -81,24 +80,22 @@ void user_trap(struct trapframe *tf)
     u64 esr, far;
     __asm__ volatile("mrs %0, esr_el1; mrs %1, far_el1" : "=r"(esr), "=r"(far));
     struct proc *p = myproc();
-    if ((esr >> 26) == 0x15) {
-        if (p->killed)
-            exit(-1);
+    u64 ec = esr >> 26;
+    if (ec == 0x15) {
         syscall(tf);
     } else {
-        printf("%s[%d]: %s at pc %lx (address %lx): killed\n", p->name, p->pid, ec_name(esr >> 26), tf->elr, far);
-        p->killed = 1;
+        int sig = ec == 0x00 ? 4 /* SIGILL */ : (ec == 0x22 || ec == 0x26) ? 7 /* SIGBUS */ : SIGSEGV;
+        if (p->sigact[sig].handler <= SIG_IGN)
+            printf("%s[%d]: %s at pc %lx (address %lx)\n", p->name, p->pid, ec_name(ec), tf->elr, far);
+        p->sigpending |= SIGBIT(sig);
+        p->sigmask &= ~SIGBIT(sig); /* a fault cannot be blocked */
     }
-    if (p->killed)
-        exit(-1);
+    deliver_signals(tf);
 }
 
 void user_irq(struct trapframe *tf)
 {
-    (void)tf;
-    struct proc *p = myproc();
     if (irq_dispatch())
         yield();
-    if (p->killed)
-        exit(-1);
+    deliver_signals(tf);
 }

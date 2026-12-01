@@ -19,10 +19,16 @@ static void help(void)
 {
     printf("Built in: cd <dir>, exit, help\n"
            "Programs in /bin: ");
-    int fd = open("/bin", O_RDONLY);
-    struct dirent d;
-    while (fd >= 0 && read(fd, &d, sizeof(d)) == sizeof(d))
-        printf("%s ", d.name);
+    int fd = open("/bin", O_RDONLY | O_DIRECTORY);
+    static char buf[4096];
+    int n;
+    while (fd >= 0 && (n = getdents(fd, buf, sizeof(buf))) > 0)
+        for (int o = 0; o < n;) {
+            struct dirent64 *d = (struct dirent64 *)(buf + o);
+            o += d->reclen;
+            if (d->name[0] != '.')
+                printf("%s ", d->name);
+        }
     if (fd >= 0)
         close(fd);
     printf("\nPipes (ls | wc), redirection (echo hi > /tmp/f, cat < f, >> appends),\n"

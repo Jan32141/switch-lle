@@ -9,7 +9,7 @@ struct run {
     struct run *next;
 };
 static struct run *freelist;
-static u64 nfree;
+static u64 nfree, ntotal;
 
 void kfree(void *p)
 {
@@ -35,12 +35,18 @@ u64 free_pages(void)
     return nfree;
 }
 
+u64 total_pages(void)
+{
+    return ntotal;
+}
+
 void kinit(void)
 {
     u64 start = (u64)__kernel_end;
     /* Hand out low addresses first (kfree pushes on the front). */
     for (u64 a = start + POOL_SIZE - PAGE; a >= start; a -= PAGE)
         kfree((void *)a);
+    ntotal = nfree;
     printf("lleix: %lu MiB of memory for pages at %lx\n", POOL_SIZE >> 20, start);
 }
 
@@ -53,8 +59,9 @@ void kinit(void)
 
 static u64 kl1[512] __attribute__((aligned(4096)));
 
-/* Level 1 entries 0..3: the first 4 GiB identity mapped, kernel only:
- * registers (device memory) below 2 GiB, DRAM above. */
+/* Level 1 entries 1..3: [1 GiB, 4 GiB) identity mapped, kernel only:
+ * registers and IRAM (device memory) below 2 GiB, DRAM above. Entry 0
+ * and 4.. belong to user space. */
 u64 *kernel_l1_template(void)
 {
     return kl1;
@@ -62,7 +69,6 @@ u64 *kernel_l1_template(void)
 
 void mmu_init(void)
 {
-    kl1[0] = 0x00000000ul | 1 | AF | PXN | UXN;
     kl1[1] = 0x40000000ul | 1 | AF | PXN | UXN;
     kl1[2] = 0x80000000ul | 1 | AF | SH | NORMAL | UXN;
     kl1[3] = 0xc0000000ul | 1 | AF | SH | NORMAL | PXN | UXN;
@@ -81,6 +87,9 @@ void mmu_init(void)
                      "orr x9, x9, #(1 << 0)\n"  /* M */
                      "orr x9, x9, #(1 << 2)\n"  /* C */
                      "orr x9, x9, #(1 << 12)\n" /* I */
+                     "orr x9, x9, #(1 << 14)\n" /* DZE: DC ZVA at EL0 */
+                     "orr x9, x9, #(1 << 15)\n" /* UCT: CTR_EL0 at EL0 */
+                     "orr x9, x9, #(1 << 26)\n" /* UCI: cache maintenance at EL0 */
                      "msr sctlr_el1, x9\n"
                      "isb\n" ::"r"(mair),
                      "r"(tcr), "r"((u64)kl1)

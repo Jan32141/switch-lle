@@ -27,12 +27,17 @@ long meminfo(void);
 int poweroff(int mode);
 int stat(const char *path, struct stat *st);
 
-struct dirent {
-    char name[56];
-    unsigned long size;
-    unsigned isdir;
-    unsigned pad;
+/* Linux getdents64 records */
+struct dirent64 {
+    unsigned long ino;
+    long off;
+    unsigned short reclen;
+    unsigned char type; /* 4 directory, 8 file, 2 device */
+    char name[];
 };
+int getdents(int fd, void *buf, long n);
+int sigaction_simple(int sig, void (*handler)(int));
+extern char **environ;
 
 size_t strlen(const char *s);
 int strcmp(const char *a, const char *b);
