@@ -121,6 +121,9 @@ DEBUG OUTPUT:
     --dump-iram <file>             write IRAM contents on exit
     --dump-mem <addr>+<len>=<file> write a physical memory range on exit
     --quiet-uart                   do not echo UART output
+    --serial                       UART-A is this terminal: keys typed go to it, its
+                                   output appears as is (for a shell on the serial
+                                   console; Ctrl+C stops the emulator)
 ";
 
 fn parse_num(s: &str) -> Result<u64, String> {
@@ -177,6 +180,7 @@ struct Options {
     dump_emmc: Option<PathBuf>,
     dump_mem: Vec<(u64, usize, PathBuf)>,
     quiet_uart: bool,
+    serial: bool,
     break_bpmp: Vec<u32>,
     break_a64: Vec<u64>,
     watch_a64: Vec<(u64, u64)>,
@@ -223,6 +227,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         dump_emmc: None,
         dump_mem: vec![],
         quiet_uart: false,
+        serial: false,
         break_bpmp: vec![],
         break_a64: vec![],
         watch_a64: vec![],
@@ -350,6 +355,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--dump-iram" => o.dump_iram = Some(next(&mut it, &a)?.into()),
             "--dump-emmc" => o.dump_emmc = Some(next(&mut it, &a)?.into()),
             "--quiet-uart" => o.quiet_uart = true,
+            "--serial" => o.serial = true,
             "--log" => {
                 let l = match next(&mut it, &a)?.as_str() {
                     "error" => Level::Error,
@@ -601,8 +607,82 @@ fn configure(m: &mut switch_lle::machine::Machine, o: &Options) {
     for u in m.bus.dev.uart.iter_mut() {
         u.echo = !o.quiet_uart;
     }
+    if o.serial && m.serial_in.is_none() {
+        m.bus.dev.uart[0].raw = true;
+        m.serial_in = Some(serial_input());
+    }
 
 }
+
+/// --serial: read the terminal key by key (no line editing or local
+/// echo; the guest echoes) on a thread, handing what arrives to the machine.
+fn serial_input() -> std::sync::mpsc::Receiver<Vec<u8>> {
+    terminal_raw(true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = [0u8; 256];
+        let mut stdin = std::io::stdin();
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    rx
+}
+
+/// Switch the terminal to key-by-key input without local echo (on) or back.
+#[cfg(unix)]
+fn terminal_raw(on: bool) {
+    use std::process::{Command, Stdio};
+    static SAVED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+    if on {
+        let g = Command::new("stty").arg("-g").stdin(Stdio::inherit()).output();
+        if let Some(g) = g.ok().filter(|g| g.status.success()) {
+            *saved = Some(String::from_utf8_lossy(&g.stdout).trim().to_string());
+            let _ = Command::new("stty").args(["-icanon", "-echo", "min", "1"]).stdin(Stdio::inherit()).status();
+        }
+    } else if let Some(g) = saved.take() {
+        let _ = Command::new("stty").arg(g).stdin(Stdio::inherit()).status();
+    }
+}
+
+#[cfg(windows)]
+fn terminal_raw(on: bool) {
+    extern "system" {
+        fn GetStdHandle(n: u32) -> isize;
+        fn GetConsoleMode(h: isize, mode: *mut u32) -> i32;
+        fn SetConsoleMode(h: isize, mode: u32) -> i32;
+    }
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    const ENABLE_LINE_INPUT: u32 = 0x2;
+    const ENABLE_ECHO_INPUT: u32 = 0x4;
+    static SAVED: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+    let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: plain console API calls on this process's own input handle.
+    unsafe {
+        let h = GetStdHandle(STD_INPUT_HANDLE);
+        let mut mode = 0;
+        if on {
+            if GetConsoleMode(h, &mut mode) != 0 {
+                *saved = Some(mode);
+                SetConsoleMode(h, mode & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT));
+            }
+        } else if let Some(m) = saved.take() {
+            SetConsoleMode(h, m);
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn terminal_raw(_on: bool) {}
 
 /// The console rebooted: start again from the RCM payload with a fresh
 /// machine, keeping the SD card and eMMC contents (as with a modchip or an
@@ -1483,6 +1563,10 @@ fn real_main() -> ExitCode {
         None if o.fb_every_ms > 0 || o.window || !o.taps.is_empty() => run_with_snapshots(&mut m, &o),
         None => m.run(o.max_instr),
     };
+    if o.serial {
+        terminal_raw(false);
+        println!();
+    }
     save_storage(&mut m);
     switch_lle::hostprof::finish();
     let elapsed = t0.elapsed();

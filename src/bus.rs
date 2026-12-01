@@ -416,7 +416,7 @@ impl Bus {
         use crate::soc::apbdma::{CSR_DIR, IRQ_BASE, NUM_CHANNELS};
         let now = self.clock.us();
         for u in self.dev.uart.iter_mut() {
-            if u.attached() {
+            if u.interrupts_modelled() {
                 u.tick(now);
             }
         }

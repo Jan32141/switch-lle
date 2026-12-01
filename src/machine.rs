@@ -75,6 +75,9 @@ pub struct Machine {
     adsp_worker: Option<crate::adsp_worker::AdspWorker>,
     /// Slices left in the DSP worker's current quantum (0 = not running).
     adsp_left: u64,
+    /// --serial: bytes typed on the host for UART-A. While set, a machine
+    /// with nothing to do waits for them instead of stopping.
+    pub serial_in: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
 }
 
 /// SL_GPIO_AT=<ms>:<port><pin>=<0|1>,...: set GPIO inputs at those
@@ -130,7 +133,36 @@ impl Machine {
             adsp_worker: None,
             gpio_script: gpio_script(),
             adsp_left: 0,
+            serial_in: None,
         }
+    }
+
+    /// Hand bytes typed on the host to UART-A; with `wait`, block (in real
+    /// time) until some arrive. False when the input has ended.
+    fn take_serial_input(&mut self, wait: bool) -> bool {
+        let Some(rx) = self.serial_in.as_ref() else { return false };
+        let first = if wait {
+            loop {
+                if STOP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
+                    return true;
+                }
+                match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                    Ok(b) => break Some(b),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
+                }
+            }
+        } else {
+            None
+        };
+        let mut data: Vec<u8> = first.unwrap_or_default();
+        while let Ok(b) = rx.try_recv() {
+            data.extend(b);
+        }
+        if !data.is_empty() {
+            self.bus.dev.uart[0].feed(&data);
+        }
+        true
     }
 
     /// Translate BPMP code to host code instead of interpreting it.
@@ -543,6 +575,10 @@ impl Machine {
         // A TMR timer expiring (its interrupt may wake a core).
         let tmr = self.bus.dev.timer.next_expiry(&self.bus.clock);
         let timer = [timer, tmr].into_iter().flatten().min();
+        // A byte arriving on a serial line.
+        let rx = self.bus.dev.uart.iter().filter_map(|u| u.next_rx_us()).min();
+        let rx = rx.map(|t| (t * self.bus.clock.ticks_per_us).saturating_sub(self.bus.clock.ticks));
+        let timer = [timer, rx].into_iter().flatten().min();
         // A timed BPMP halt ending.
         let bpmp = self.bus.sig.bpmp_wake_tick.filter(|_| self.bus.sig.bpmp_halted).map(|t| t.saturating_sub(self.bus.clock.ticks));
         match [timer, storage, adsp, bpmp].into_iter().flatten().min() {
@@ -576,6 +612,9 @@ impl Machine {
                 if self.total_instructions() >= max {
                     return StopReason::InstructionLimit;
                 }
+            }
+            if self.serial_in.is_some() {
+                self.take_serial_input(false);
             }
             let slice_start = self.bus.clock.us();
             let ran = self.run_slice();
@@ -621,6 +660,10 @@ impl Machine {
                     continue;
                 }
                 if !self.fast_forward() {
+                    // Waiting for someone to type?
+                    if self.serial_in.is_some() && self.take_serial_input(true) {
+                        continue;
+                    }
                     return StopReason::Idle;
                 }
             }

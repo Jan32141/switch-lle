@@ -366,6 +366,17 @@ fw/              demo firmware in C (BPMP payload + A57 image), built with clang
 tests/           end-to-end test booting the demo firmware
 ```
 
+## lleix: a Unix-like system of our own
+
+`os/` holds lleix, a small Unix-like operating system for the Tegra X1
+(kernel, shell and tools, see `os/README.md`). It boots as an RCM payload;
+`--serial` makes UART-A this terminal, so you can use its shell:
+
+```
+make -C os
+switch-lle rcm os/build/lleix.bin --serial
+```
+
 ## Tests
 
 ```

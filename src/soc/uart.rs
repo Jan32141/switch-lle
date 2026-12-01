@@ -41,6 +41,9 @@ pub struct Uart {
     pub output: Vec<u8>,
     pub rx: VecDeque<u8>,
     pub echo: bool,
+    /// --serial: what the port sends goes straight to the host's stdout
+    /// (no "[uartA]" prefix, no line buffering, so prompts show).
+    pub raw: bool,
     /// A Joy-Con on this port's rail: transmitted bytes go to it and its
     /// replies come back as received data.
     pub joycon: Option<super::joycon::JoyCon>,
@@ -79,6 +82,7 @@ impl Uart {
             output: Vec::new(),
             rx: VecDeque::new(),
             echo: true,
+            raw: false,
             joycon: None,
             bt: None,
             eord: false,
@@ -221,8 +225,29 @@ impl Uart {
         self.iir_id() != 0x01
     }
 
+    /// Bytes arriving on the receive line (typed on the host), one
+    /// character time apart after anything already on its way.
+    pub fn feed(&mut self, data: &[u8]) {
+        let mut t = self.rx_sched.back().map_or(self.now_us, |b| b.0.max(self.now_us));
+        for &b in data {
+            t += BYTE_US;
+            self.rx_sched.push_back((t, b));
+        }
+    }
+
+    /// When the next byte on the receive line arrives (µs), if any.
+    pub fn next_rx_us(&self) -> Option<u64> {
+        self.rx_sched.front().map(|b| b.0)
+    }
+
     fn tx(&mut self, b: u8) {
         self.output.push(b);
+        if self.raw {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(&[b]);
+            let _ = out.flush();
+            return;
+        }
         if b == b'\n' {
             self.flush_line();
         } else if b != b'\r' {
