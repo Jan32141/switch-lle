@@ -23,8 +23,11 @@ const DPD_CODE_ON: u32 = 2;
 const CNTRL_MAIN_RST: u32 = 1 << 4;
 const TOGGLE_START: u32 = 1 << 8;
 
-/// Partitions powered on after the BootROM: CRAIL (0) is the CPU rail.
-const DEFAULT_POWERED: u32 = (1 << 0) | (1 << 14) | (1 << 15);
+/// Partitions powered on after the BootROM: CRAIL (0) is the CPU rail;
+/// DISA (18) and DISB (19), the display controllers, come up powered (boot
+/// loaders draw without powering them, and Linux' tegradc ignores - and
+/// so never clears - interrupts of a display it believes unpowered).
+const DEFAULT_POWERED: u32 = (1 << 0) | (1 << 14) | (1 << 15) | (1 << 18) | (1 << 19);
 
 pub struct Pmc {
     regs: RegFile,

@@ -97,6 +97,13 @@ impl Uart {
         self.joycon.is_some() || self.bt.is_some()
     }
 
+    /// Whether this port's interrupts are modelled: ports with something
+    /// attached, and UART-A, the debug console (Linux' serial driver sends
+    /// from its transmit-empty interrupt; Horizon leaves UART-A alone).
+    pub fn interrupts_modelled(&self) -> bool {
+        self.attached() || self.port == 'A'
+    }
+
     /// Advance the rail's line timing to `now` (microseconds).
     pub fn tick(&mut self, now: u64) {
         self.now_us = now;
@@ -186,8 +193,9 @@ impl Uart {
 
     /// The interrupt identification: the highest priority pending source.
     fn iir_id(&self) -> u32 {
-        // Interrupts are only modelled where something is attached.
-        if !self.attached() {
+        // Interrupts are only modelled where something is attached (and on
+        // the console).
+        if !self.interrupts_modelled() {
             return 0x01;
         }
         // Receive data at the FIFO trigger level (FCR [7:6]: 1, 4, 8, 16

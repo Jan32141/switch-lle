@@ -496,9 +496,10 @@ impl Bus {
         for n in 0..NUM_CHANNELS {
             self.dev.gic.set_spi(IRQ_BASE + n, self.dev.apbdma.irq(n));
         }
-        // Only ports with something attached have modelled interrupts.
+        // Only ports with something attached (and the console) have
+        // modelled interrupts.
         for (u, irq) in UART_IRQS.iter().enumerate() {
-            if self.dev.uart[u].attached() {
+            if self.dev.uart[u].interrupts_modelled() {
                 self.dev.gic.set_spi(*irq, self.dev.uart[u].interrupt_line());
             }
         }
@@ -792,6 +793,14 @@ impl Bus {
             }
             if (0x6000_d000..0x6000_e000).contains(&addr) {
                 self.dev.update_gpio_irqs();
+            }
+            // A display controller's interrupt drops as soon as its status
+            // is cleared (not only at the next frame: Linux' tegradc would
+            // take it again and again until then).
+            for (i, base) in [0x5420_0000u64, 0x5424_0000].into_iter().enumerate() {
+                if (base..base + 0x4_0000).contains(&addr) {
+                    self.dev.gic.set_spi(display::DC_IRQS[i], self.dev.display[i].interrupt_line());
+                }
             }
             // CAR RST_DEV_Y_CLR bit 7 releases the audio DSP.
             if addr == CAR_BASE + 0x2ac && val & 0x80 != 0 {
