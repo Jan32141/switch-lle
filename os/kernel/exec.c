@@ -24,6 +24,7 @@ struct proghdr {
 #define EM_AARCH64 183
 #define MAXARG 64
 #define PIE_BASE 0x1000000000ul
+#define INTERP_BASE 0x2000000000ul
 
 enum {
     AT_NULL = 0, AT_PHDR = 3, AT_PHENT = 4, AT_PHNUM = 5, AT_PAGESZ = 6, AT_BASE = 7, AT_FLAGS = 8,
@@ -46,6 +47,44 @@ static int push(u64 *l1, u64 *sp, const void *src, u64 n)
 {
     *sp -= n;
     return copyout(l1, *sp, src, n);
+}
+
+/* Map and fill the PT_LOAD segments of an ELF file at bias; note the end,
+ * where the program headers are, and a PT_INTERP path if there is one. */
+static int load_segments(u64 *l1, struct inode *ip, struct elfhdr *eh, u64 bias, u64 *end, u64 *phdr, char *interp)
+{
+    for (int i = 0; i < eh->phnum; i++) {
+        struct proghdr ph;
+        if (fs_read(ip, eh->phoff + i * sizeof(ph), (char *)&ph, sizeof(ph)) != sizeof(ph))
+            return -ENOEXEC;
+        if (ph.type == PT_INTERP) {
+            if (ph.filesz >= PATHMAX || fs_read(ip, ph.off, interp, (int)ph.filesz) != (int)ph.filesz)
+                return -ENOEXEC;
+            interp[ph.filesz] = 0;
+            continue;
+        }
+        if (ph.type == PT_PHDR)
+            *phdr = ph.vaddr + bias;
+        if (ph.type != PT_LOAD || ph.memsz == 0)
+            continue;
+        u64 va = ph.vaddr + bias;
+        if (!user_va(va) || !user_va(va + ph.memsz - 1) || va + ph.memsz > STACK_TOP - STACK_PAGES * PAGE ||
+            ph.filesz > ph.memsz)
+            return -ENOEXEC;
+        if (!*phdr && eh->phoff >= ph.off && eh->phoff < ph.off + ph.filesz)
+            *phdr = va + (eh->phoff - ph.off);
+        if (uvm_map(l1, va, ph.memsz) < 0)
+            return -ENOMEM;
+        static char buf[PAGE];
+        for (u64 o = 0; o < ph.filesz; o += PAGE) {
+            u64 n = ph.filesz - o < PAGE ? ph.filesz - o : PAGE;
+            if (fs_read(ip, ph.off + o, buf, (int)n) != (int)n || copyout(l1, va + o, buf, n) < 0)
+                return -ENOEXEC;
+        }
+        if (va + ph.memsz > *end)
+            *end = va + ph.memsz;
+    }
+    return *end ? 0 : -ENOEXEC;
 }
 
 static int load(const char *path, char *const argv[], int argc, char *const envp[], int envc, int depth)
@@ -112,39 +151,32 @@ static int load(const char *path, char *const argv[], int argc, char *const envp
     u64 *l1 = uvm_new();
     if (!l1)
         return -ENOMEM;
-    int err = -ENOEXEC;
-    u64 end = 0, phdr = 0;
-    for (int i = 0; i < eh.phnum; i++) {
-        struct proghdr ph;
-        if (fs_read(ip, eh.phoff + i * sizeof(ph), (char *)&ph, sizeof(ph)) != sizeof(ph))
-            goto bad;
-        if (ph.type == PT_INTERP)
-            goto bad; /* dynamically linked: not supported */
-        if (ph.type == PT_PHDR)
-            phdr = ph.vaddr + bias;
-        if (ph.type != PT_LOAD || ph.memsz == 0)
-            continue;
-        u64 va = ph.vaddr + bias;
-        if (!user_va(va) || !user_va(va + ph.memsz - 1) || va + ph.memsz > STACK_TOP - STACK_PAGES * PAGE ||
-            ph.filesz > ph.memsz)
-            goto bad;
-        if (!phdr && eh.phoff >= ph.off && eh.phoff < ph.off + ph.filesz)
-            phdr = va + (eh.phoff - ph.off);
-        err = -ENOMEM;
-        if (uvm_map(l1, va, ph.memsz) < 0)
-            goto bad;
-        static char buf[PAGE];
-        for (u64 o = 0; o < ph.filesz; o += PAGE) {
-            u64 n = ph.filesz - o < PAGE ? ph.filesz - o : PAGE;
-            if (fs_read(ip, ph.off + o, buf, (int)n) != (int)n || copyout(l1, va + o, buf, n) < 0)
-                goto bad;
-        }
-        if (va + ph.memsz > end)
-            end = va + ph.memsz;
-        err = -ENOEXEC;
-    }
-    if (!end)
+    u64 end = 0, phdr = 0, entry = eh.entry + bias, interp_base = 0;
+    char interp[PATHMAX] = "";
+    int err = load_segments(l1, ip, &eh, bias, &end, &phdr, interp);
+    if (err < 0)
         goto bad;
+    if (interp[0]) {
+        /* dynamically linked: also load the ELF interpreter, start there */
+        struct inode *iip = fs_lookup(interp);
+        struct elfhdr ieh;
+        u64 iend = 0, iphdr = 0;
+        char none[PATHMAX] = "";
+        err = -ENOENT;
+        if (!iip)
+            goto bad;
+        err = -ENOEXEC;
+        if (fs_read(iip, 0, (char *)&ieh, sizeof(ieh)) != sizeof(ieh) || memcmp(ieh.ident, "\x7f"
+                                                                                       "ELF\x02",
+                                                                                   5) != 0 ||
+            ieh.type != ET_DYN || ieh.machine != EM_AARCH64)
+            goto bad;
+        interp_base = INTERP_BASE;
+        err = load_segments(l1, iip, &ieh, interp_base, &iend, &iphdr, none);
+        if (err < 0 || none[0])
+            goto bad;
+        entry = ieh.entry + interp_base;
+    }
 
     /* The stack: strings, random bytes, then argc / argv / envp / auxv. */
     err = -ENOMEM;
@@ -177,7 +209,7 @@ static int load(const char *path, char *const argv[], int argc, char *const envp
         goto bad;
     u64 random_at = sp;
     u64 aux[] = {AT_PHDR,  phdr,   AT_PHENT,  sizeof(struct proghdr), AT_PHNUM,  eh.phnum, AT_PAGESZ,  PAGE,
-                 AT_BASE,  0,      AT_FLAGS,  0,                      AT_ENTRY,  eh.entry + bias,
+                 AT_BASE,  interp_base, AT_FLAGS,  0,                 AT_ENTRY,  eh.entry + bias,
                  AT_UID,   0,      AT_EUID,   0,                      AT_GID,    0,        AT_EGID,    0,
                  AT_PLATFORM, platform, AT_HWCAP, 3, AT_HWCAP2, 0, AT_CLKTCK, TICK_HZ,
                  AT_SECURE, 0,     AT_RANDOM, random_at,             AT_EXECFN, execfn,   AT_NULL,    0};
@@ -203,7 +235,7 @@ static int load(const char *path, char *const argv[], int argc, char *const envp
     switch_uvm(p);
     uvm_free(old);
     __asm__ volatile("dsb ish; ic iallu; dsb ish; isb" ::: "memory");
-    p->brk = p->brk_base = (end + PAGE - 1) & ~(PAGE - 1);
+    p->brk = p->brk_base = (end + PAGE - 1) & ~(PAGE - 1); /* after the program, not the interpreter */
     p->mmap_next = MMAP_BASE;
     for (int fd = 0; fd < NOFILE; fd++)
         if ((p->cloexec >> fd) & 1 && p->ofile[fd]) {
@@ -215,7 +247,7 @@ static int load(const char *path, char *const argv[], int argc, char *const envp
         if (p->sigact[s].handler != SIG_IGN)
             memset(&p->sigact[s], 0, sizeof(p->sigact[s]));
     memset(p->tf, 0, sizeof(*p->tf));
-    p->tf->elr = eh.entry + bias;
+    p->tf->elr = entry;
     p->tf->sp_el0 = sp;
     memset(&p->fp, 0, sizeof(p->fp));
     fp_load(&p->fp);
