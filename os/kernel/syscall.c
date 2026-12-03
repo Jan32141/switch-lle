@@ -205,7 +205,7 @@ static long sys_openat(struct proc *p, long dirfd, u64 upath, int flags, u32 mod
         f->readable = 1;
         strncpy0(f->dir, abs, sizeof(f->dir));
     } else if (ip && ip->dev) {
-        f->type = ip->dev == DEV_CONSOLE ? FD_CONSOLE : ip->dev == DEV_NULL ? FD_NULL : FD_ZERO;
+        f->type = ip->dev == DEV_CONSOLE ? FD_CONSOLE : ip->dev == DEV_NULL ? FD_NULL : ip->dev == DEV_FB ? FD_FB : FD_ZERO;
         f->readable = f->writable = 1;
     } else {
         if (!ip && (flags & O_CREAT)) {
@@ -383,6 +383,16 @@ long sys_mmap(struct proc *p, u64 addr, u64 len, int flags, long fd, u64 off)
     struct file *f = 0;
     if (!(flags & 0x20 /* MAP_ANONYMOUS */)) {
         f = getfile(p, fd);
+        if (f && f->type == FD_FB) {
+            if (off >= FB_SIZE || len > FB_SIZE - off)
+                return -EINVAL;
+            u64 va = flags & 0x10 ? addr : p->mmap_next;
+            if ((va & (PAGE - 1)) || !user_va(va) || !user_va(va + len - 1))
+                return -EINVAL;
+            if (!(flags & 0x10))
+                p->mmap_next += len + PAGE;
+            return uvm_map_phys(p->l1, va, FB_ADDR + off, len) < 0 ? -ENOMEM : (long)va;
+        }
         if (!f || f->type != FD_FILE)
             return -ENODEV;
     }
@@ -564,6 +574,10 @@ long linux_syscall(struct trapframe *tf, u64 nr, u64 *a, int *keep)
             r = -EBADF;
             break;
         }
+        if (f->type == FD_FB) {
+            r = fb_ioctl(p, a[1], a[2]);
+            break;
+        }
         if (f->type != FD_CONSOLE) {
             r = -ENOTTY;
             break;
@@ -581,7 +595,9 @@ long linux_syscall(struct trapframe *tf, u64 nr, u64 *a, int *keep)
                 r = -EFAULT;
             break;
         case 0x5413: { /* TIOCGWINSZ */
-            u16 ws[4] = {25, 80, 0, 0};
+            int cols = 80, rows = 25;
+            fbcon_text_cells(&cols, &rows);
+            u16 ws[4] = {(u16)rows, (u16)cols, 0, 0};
             if (copyout(p->l1, a[2], ws, sizeof(ws)) < 0)
                 r = -EFAULT;
             break;
@@ -601,6 +617,16 @@ long linux_syscall(struct trapframe *tf, u64 nr, u64 *a, int *keep)
         case 0x541b: { /* FIONREAD */
             int n = console_ready();
             copyout(p->l1, a[2], &n, 4);
+            break;
+        }
+        case 0x4b3a: /* KDSETMODE: graphics (1) keeps the text console off the screen */
+            fbcon_enabled = fbcon_enabled ? (a[2] ? 2 : 1) : 0;
+            if (fbcon_enabled == 1)
+                fbcon_redraw();
+            break;
+        case 0x4b3b: { /* KDGETMODE */
+            int m = fbcon_enabled == 2;
+            copyout(p->l1, a[2], &m, 4);
             break;
         }
         case 0x5414: /* TIOCSWINSZ */
@@ -775,8 +801,9 @@ long linux_syscall(struct trapframe *tf, u64 nr, u64 *a, int *keep)
             } else {
                 r = -EINVAL;
             }
-        } else if (f->type == FD_PROC) {
-            r = (long)(f->off = a[2] == 0 ? a[1] : a[2] == 1 ? f->off + a[1] : f->size + a[1]);
+        } else if (f->type == FD_PROC || f->type == FD_FB) {
+            u64 size = f->type == FD_FB ? FB_SIZE : f->size;
+            r = (long)(f->off = a[2] == 0 ? a[1] : a[2] == 1 ? f->off + a[1] : size + a[1]);
         } else if (f->type != FD_FILE) {
             r = (f->type == FD_NULL || f->type == FD_ZERO) ? 0 : -ESPIPE;
         } else {

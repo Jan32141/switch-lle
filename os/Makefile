@@ -11,8 +11,8 @@ COMMON := -O2 -ffreestanding -fno-builtin -nostdlib -Wall -Wextra -std=c11 -fno-
 A64    := --target=aarch64-none-elf -march=armv8-a -mgeneral-regs-only -mstrict-align $(COMMON)
 BPMP   := --target=armv4t-none-eabi -marm -mfloat-abi=soft -Os -ffreestanding -fno-builtin -nostdlib -Wall -std=c11
 
-KOBJS := start main mm klib proc exec trap console fs file syscall procfs freebsd
-UPROGS := init sh echo cat ls wc ps misc
+KOBJS := start main mm klib proc exec trap console fs file syscall procfs freebsd fb
+UPROGS := init sh echo cat ls wc ps gfx misc
 MISC := uname uptime free pwd rm sleep kill poweroff reboot touch
 
 all: $(B)/lleix.bin
@@ -46,10 +46,12 @@ $(B)/kernel/initrd.o: kernel/initrd.S $(B)/initrd.img | $(B)/kernel
 $(B)/kernel.bin: $(foreach o,$(KOBJS) lib initrd,$(B)/kernel/$(o).o) kernel/kernel.ld
 	$(LD) -T kernel/kernel.ld -o $(B)/kernel.elf $(filter %.o,$^)
 	$(OBJCOPY) -O binary $(B)/kernel.elf $@
+$(B)/kernel.lz: $(B)/kernel.bin tools/lzpack.py
+	python3 tools/lzpack.py $< $@
 
 # ---- BPMP stage (the RCM payload)
-$(B)/boot-start.o: ../fw/bpmp/start.S $(B)/kernel.bin | $(B)
-	$(CC) $(BPMP) -DA57_BLOB='"$(B)/kernel.bin"' -c -o $@ $<
+$(B)/boot-start.o: ../fw/bpmp/start.S $(B)/kernel.lz | $(B)
+	$(CC) $(BPMP) -DA57_BLOB='"$(B)/kernel.lz"' -c -o $@ $<
 $(B)/boot-loader.o: boot/loader.c ../fw/common/regs.h | $(B)
 	$(CC) $(BPMP) -c -o $@ $<
 $(B)/boot-lib.o: ../fw/common/lib.c ../fw/common/regs.h | $(B)

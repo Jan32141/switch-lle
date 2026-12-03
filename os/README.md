@@ -2,11 +2,13 @@
 
 A small Unix-like operating system for the Tegra X1 (Nintendo Switch),
 written for switch-lle. It boots as an RCM payload, runs on the Cortex-A57
-at EL1 and gives you a shell on the serial console (UART-A).
+at EL1 and gives you a shell on the screen and on the serial console
+(UART-A).
 
 ```
 make -C os                                   # needs clang, ld.lld, llvm-objcopy, make, python3
 switch-lle rcm os/build/lleix.bin --serial   # type into the shell; Ctrl+C stops the emulator
+switch-lle rcm os/build/lleix.bin --window --kbd   # the screen; type in the window
 ```
 
 ## What it has
@@ -24,6 +26,11 @@ switch-lle rcm os/build/lleix.bin --serial   # type into the shell; Ctrl+C stops
   (`PT_INTERP`: e.g. Alpine's musl), signals with handlers and a sigreturn
   trampoline page, process groups and a terminal (termios, Ctrl+C), pipes,
   `poll` / `select`, `mmap`, a memory file system and `/proc`.
+* **Display** (`kernel/fb.c`): a 1280x720 32-bit framebuffer that display
+  controller A scans out sideways onto the portrait panel, a text console
+  on it (106x30, VT100/ANSI escapes and colours, DejaVu Sans Mono), and
+  `/dev/fb0` (Linux fbdev `ioctl`s, `read`/`write`, `mmap`) for programs
+  that draw themselves; `KDSETMODE` hands the screen to them. Try `gfx`.
 * **User space**: lleix's own small C library and programs (`user/`:
   init, sh, ls, cat, ps, ...), and whatever you load next to it.
 
@@ -54,5 +61,6 @@ need a serial adapter to see it. Not tried on hardware yet.
 
 ## Next
 
-The display and touch/Joy-Con as console, the SD card (FAT), more cores,
-copy-on-write fork, signals.
+Input devices (`/dev/input`, touch, Joy-Con), Unix sockets and shared
+memory towards an X server, the SD card (FAT), more cores, copy-on-write
+fork.

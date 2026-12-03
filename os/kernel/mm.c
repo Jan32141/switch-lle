@@ -71,8 +71,8 @@ void mmu_init(void)
 {
     kl1[1] = 0x40000000ul | 1 | AF | PXN | UXN;
     kl1[2] = 0x80000000ul | 1 | AF | SH | NORMAL | UXN;
-    kl1[3] = 0xc0000000ul | 1 | AF | SH | NORMAL | PXN | UXN;
-    u64 mair = 0x00 | (0xfful << 8); /* 0: Device-nGnRnE, 1: Normal WB */
+    kl1[3] = 0xc0000000ul | 1 | AF | SH | (2ul << 2) | PXN | UXN; /* the framebuffer: uncached */
+    u64 mair = 0x00 | (0xfful << 8) | (0x44ul << 16); /* 0: Device-nGnRnE, 1: Normal WB, 2: Normal NC */
     /* T0SZ=25 (39-bit VA), WBWA, inner shareable, 4 KiB granule, TTBR1
      * walks off (EPD1), 16-bit ASIDs (AS), 36-bit PA. */
     u64 tcr = 25 | (1 << 8) | (1 << 10) | (3 << 12) | (1ul << 23) | (1ul << 32) | (1ul << 36);

@@ -90,7 +90,7 @@ void fs_init(void)
     static const struct {
         const char *path;
         int dev;
-    } devs[] = {{"/dev/console", DEV_CONSOLE}, {"/dev/tty", DEV_CONSOLE}, {"/dev/null", DEV_NULL}, {"/dev/zero", DEV_ZERO}};
+    } devs[] = {{"/dev/console", DEV_CONSOLE}, {"/dev/tty", DEV_CONSOLE}, {"/dev/null", DEV_NULL}, {"/dev/zero", DEV_ZERO}, {"/dev/fb0", DEV_FB}};
     for (unsigned i = 0; i < sizeof(devs) / sizeof(devs[0]); i++) {
         struct inode *ip = new_inode(devs[i].path);
         ip->dev = devs[i].dev;

@@ -45,9 +45,12 @@ static void raw_putc(char c)
 
 static void out(char c)
 {
-    if (c == '\n' && (console_termios.oflag & (OPOST | ONLCR)) == (OPOST | ONLCR))
+    if (c == '\n' && (console_termios.oflag & (OPOST | ONLCR)) == (OPOST | ONLCR)) {
         raw_putc('\r');
+        fbcon_putc('\r');
+    }
     raw_putc(c);
+    fbcon_putc(c);
 }
 
 static void echo(char c)
@@ -116,6 +119,15 @@ void console_intr(void)
             wakeup(&cons);
         }
     }
+}
+
+/* Bytes the terminal itself answers with (a cursor position report). */
+void console_inject(const char *s, int n)
+{
+    for (int i = 0; i < n && cons.e - cons.r < BUF; i++)
+        cons.buf[cons.e++ % BUF] = s[i];
+    cons.w = cons.e;
+    wakeup(&cons);
 }
 
 int console_ready(void)

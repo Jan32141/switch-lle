@@ -22,6 +22,21 @@ static long ok(long r)
 }
 #define AT_FDCWD (-100)
 
+int ioctl(int fd, unsigned long req, void *arg) { return (int)ok(sys(29, fd, req, arg)); }
+void *mmap(void *addr, unsigned long len, int prot, int flags, int fd, long off)
+{
+    register long x8 __asm__("x8") = 222;
+    register long x0 __asm__("x0") = (long)addr;
+    register long x1 __asm__("x1") = (long)len;
+    register long x2 __asm__("x2") = prot;
+    register long x3 __asm__("x3") = flags;
+    register long x4 __asm__("x4") = fd;
+    register long x5 __asm__("x5") = off;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
+    long r = x0;
+    return r < 0 ? (void *)-1 : (void *)r;
+}
+
 void exit(int status)
 {
     sys(94, status, 0, 0);

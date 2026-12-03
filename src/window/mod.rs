@@ -27,6 +27,8 @@ pub enum Event {
     Char(char),
 }
 
+pub mod keymap;
+
 #[cfg(unix)]
 mod x11;
 #[cfg(unix)]

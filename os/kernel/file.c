@@ -125,6 +125,8 @@ long fileread(struct file *f, u64 uaddr, u64 n)
         case FD_NULL:
             got = 0;
             break;
+        case FD_FB:
+            return fb_rw(f, uaddr, n, 0);
         case FD_ZERO:
             memset(kbuf, 0, m);
             got = m;
@@ -179,6 +181,8 @@ long filewrite(struct file *f, u64 uaddr, u64 n)
         if (copyin(p->l1, kbuf, uaddr + done, m) < 0)
             return done ? done : -EFAULT;
         long r = m;
+        if (f->type == FD_FB)
+            return fb_rw(f, uaddr, n, 1);
         switch (f->type) {
         case FD_CONSOLE:
             r = console_write(kbuf, m);

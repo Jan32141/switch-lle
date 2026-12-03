@@ -26,6 +26,8 @@ struct proc *myproc(void)
 #define PXN (1ul << 53)
 #define PTE_USER (3 | AF | SH | NORMAL | AP_EL0_RW | NG | PXN)
 #define ADDR(e) ((u64 *)((e) & 0x0000fffffffff000ul))
+#define PTE_SHARED (1ul << 55) /* software bit: not ours to free (the framebuffer) */
+#define UNCACHED (2ul << 2)    /* MAIR index 2: normal, non-cacheable */
 
 static int user_l1_index(int i)
 {
@@ -84,6 +86,20 @@ int uvm_map(u64 *l1, u64 va, u64 n)
     return 0;
 }
 
+/* Map physical memory (a device's) over [va, va + n), shared, uncached. */
+int uvm_map_phys(u64 *l1, u64 va, u64 pa, u64 n)
+{
+    for (u64 o = 0; o < n; o += PAGE) {
+        u64 *pte = uvm_pte(l1, va + o, 1);
+        if (!pte)
+            return -1;
+        if ((*pte & 1) && !(*pte & PTE_SHARED))
+            kfree(ADDR(*pte));
+        *pte = (pa + o) | (PTE_USER & ~NORMAL) | UNCACHED | PTE_SHARED;
+    }
+    return 0;
+}
+
 /* Call f on every mapped user page. */
 static void walk(u64 *l1, void (*f)(u64 va, u64 *pte, void *arg), void *arg)
 {
@@ -110,7 +126,8 @@ static void unmap_one(u64 va, u64 *pte, void *arg)
 {
     struct range *r = arg;
     if (va >= r->from && va < r->to) {
-        kfree(ADDR(*pte));
+        if (!(*pte & PTE_SHARED))
+            kfree(ADDR(*pte));
         *pte = 0;
     }
 }
@@ -129,6 +146,14 @@ struct copyarg {
 static void copy_one(u64 va, u64 *pte, void *arg)
 {
     struct copyarg *c = arg;
+    if (*pte & PTE_SHARED) {
+        u64 *to = uvm_pte(c->to, va, 1);
+        if (!to)
+            c->err = 1;
+        else
+            *to = *pte;
+        return;
+    }
     if (c->err || uvm_map(c->to, va, PAGE) < 0) {
         c->err = 1;
         return;

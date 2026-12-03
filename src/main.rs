@@ -124,6 +124,10 @@ DEBUG OUTPUT:
     --serial                       UART-A is this terminal: keys typed go to it, its
                                    output appears as is (for a shell on the serial
                                    console; Ctrl+C stops the emulator)
+    --kbd                          with --window: the keyboard types on UART-A (a
+                                   serial keyboard, e.g. for lleix) instead of
+                                   pressing Joy-Con buttons (layout: SL_KBD=us|de,
+                                   else from LANG)
 ";
 
 fn parse_num(s: &str) -> Result<u64, String> {
@@ -181,6 +185,7 @@ struct Options {
     dump_mem: Vec<(u64, usize, PathBuf)>,
     quiet_uart: bool,
     serial: bool,
+    kbd: bool,
     break_bpmp: Vec<u32>,
     break_a64: Vec<u64>,
     watch_a64: Vec<(u64, u64)>,
@@ -228,6 +233,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         dump_mem: vec![],
         quiet_uart: false,
         serial: false,
+        kbd: false,
         break_bpmp: vec![],
         break_a64: vec![],
         watch_a64: vec![],
@@ -356,6 +362,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--dump-emmc" => o.dump_emmc = Some(next(&mut it, &a)?.into()),
             "--quiet-uart" => o.quiet_uart = true,
             "--serial" => o.serial = true,
+            "--kbd" => o.kbd = true,
             "--log" => {
                 let l = match next(&mut it, &a)?.as_str() {
                     "error" => Level::Error,
@@ -1011,6 +1018,7 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
         .unwrap_or_default();
     // Joy-Con buttons held on the keyboard.
     let mut keys = switch_lle::soc::joycon::Buttons::default();
+    let mut kbd = switch_lle::window::keymap::Keyboard::new();
     let mut last_save = std::time::Instant::now();
     let mut joycon_script: Vec<(u64, bool, bool)> = std::env::var("SL_JOYCON_AT")
         .unwrap_or_default()
@@ -1241,6 +1249,18 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                         menu_dirty = true;
                     }
                     Event::Button { button: 1, pressed: false, .. } | Event::Motion { .. } if menu_open => {}
+                    // --kbd: the keyboard is a serial keyboard on UART-A.
+                    Event::Key { keycode, pressed } if o.kbd => {
+                        if let Some(bytes) = kbd.key(keycode, pressed) {
+                            m.bus.dev.uart[0].feed(&bytes);
+                        }
+                    }
+                    Event::Char(c) if o.kbd => {
+                        let mut b = [0u8; 4];
+                        let s = c.encode_utf8(&mut b);
+                        let bytes: Vec<u8> = if c == '\u{8}' { vec![0x7f] } else { s.as_bytes().to_vec() };
+                        m.bus.dev.uart[0].feed(&bytes);
+                    }
                     // Keyboard keys held as Joy-Con buttons (see `key_button`).
                     // P: pause / resume; F11: screenshot.
                     Event::Key { keycode: 33, pressed: true } => {

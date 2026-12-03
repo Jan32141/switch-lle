@@ -37,6 +37,8 @@ struct dirent64 {
 };
 int getdents(int fd, void *buf, long n);
 int sigaction_simple(int sig, void (*handler)(int));
+int ioctl(int fd, unsigned long req, void *arg);
+void *mmap(void *addr, unsigned long len, int prot, int flags, int fd, long off);
 extern char **environ;
 
 size_t strlen(const char *s);

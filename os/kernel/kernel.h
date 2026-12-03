@@ -152,7 +152,7 @@ struct context {
 };
 
 /* ---- files */
-enum { FD_NONE, FD_CONSOLE, FD_FILE, FD_DIR, FD_PIPE, FD_NULL, FD_ZERO, FD_PROC };
+enum { FD_NONE, FD_CONSOLE, FD_FILE, FD_DIR, FD_PIPE, FD_NULL, FD_ZERO, FD_PROC, FD_FB };
 struct inode;
 struct pipe;
 struct file {
@@ -274,7 +274,23 @@ struct inode {
     u64 mtime;
     int dev; /* DEV_*: a device node */
 };
-enum { DEV_NONE, DEV_CONSOLE, DEV_NULL, DEV_ZERO };
+enum { DEV_NONE, DEV_CONSOLE, DEV_NULL, DEV_ZERO, DEV_FB };
+
+/* ---- fb.c: the display */
+#define FB_ADDR 0xc0000000u
+#define FB_W 1280
+#define FB_H 720
+#define FB_SIZE ((u64)FB_W * FB_H * 4)
+extern int fbcon_enabled;
+void fb_init(void);
+void fbcon_init(void);
+void fbcon_putc(char c);
+void fbcon_redraw(void);
+void fbcon_text_cells(int *cols, int *rows);
+long fb_ioctl(struct proc *p, u64 req, u64 arg);
+long fb_rw(struct file *f, u64 uaddr, u64 n, int write);
+int uvm_map_phys(u64 *l1, u64 va, u64 pa, u64 n);
+void console_inject(const char *s, int n);
 #define EXTRA_ARCHIVE 0xa0000000ul /* a second boot archive (--load) */
 void fs_init(void);
 int fs_resolve(const char *cwd, const char *path, char *out);
