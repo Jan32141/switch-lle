@@ -11,7 +11,7 @@ COMMON := -O2 -ffreestanding -fno-builtin -nostdlib -Wall -Wextra -std=c11 -fno-
 A64    := --target=aarch64-none-elf -march=armv8-a -mgeneral-regs-only -mstrict-align $(COMMON)
 BPMP   := --target=armv4t-none-eabi -marm -mfloat-abi=soft -Os -ffreestanding -fno-builtin -nostdlib -Wall -std=c11
 
-KOBJS := start main mm klib proc exec trap console fs file syscall procfs
+KOBJS := start main mm klib proc exec trap console fs file syscall procfs freebsd
 UPROGS := init sh echo cat ls wc ps misc
 MISC := uname uptime free pwd rm sleep kill poweroff reboot touch
 

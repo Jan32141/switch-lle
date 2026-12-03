@@ -11,22 +11,36 @@ switch-lle rcm os/build/lleix.bin --serial   # type into the shell; Ctrl+C stops
 
 ## What it has
 
-* **Kernel** (`kernel/`): a page allocator, an address space per process
-  (4 KiB pages, user space at 0x1_0000_0000), a round-robin scheduler with a
-  100 Hz timer (preemptive), `sleep`/`wakeup`, ELF64 `exec`, `fork` (copies
-  memory), `exit`/`wait` with zombies and orphans going to init, a console
-  with line editing (Backspace, Ctrl+U, Ctrl+D), pipes, and a memory file
-  system: the boot archive's files plus new and changed files kept in RAM
-  (gone at power off). Directories exist through the files in them.
-* **System calls** (`kernel/syscall.h`, `svc #0`, number in x8): exit fork
-  wait exec read write open close getpid sbrk dup pipe chdir getcwd uptime
-  sleep kill unlink ps meminfo poweroff stat.
-* **User space** (`user/`): a small C library (`ulib.c`: system calls,
-  strings, malloc, printf), `init`, `sh` (pipelines, `<` `>` `>>`, quotes,
-  `&`, built-ins cd/exit/help), and echo cat ls wc ps uname uptime free pwd
-  rm sleep kill touch poweroff reboot.
-* **Boot** (`boot/loader.c`): the BPMP copies the kernel to DRAM and starts
-  CPU core 0 (one core for now).
+* **Two system call interfaces.** Programs use the **Linux AArch64**
+  interface (about 90 calls, -errno results), or, when branded FreeBSD
+  (ELF OS/ABI 9), the **FreeBSD** one (`kernel/freebsd.c`: carry flag and
+  FreeBSD errno, FreeBSD signal numbers, `stat`, `dirent`, `termios`,
+  `sigaction`, `statfs`, `sysctl`, Capsicum calls accepted). Both run side
+  by side: a FreeBSD shell can start Linux programs and the other way round.
+* **Kernel** (`kernel/`): per-process address spaces (user space
+  [0, 1 GiB) and [4 GiB, 512 GiB)), FP/SIMD and TLS registers per process,
+  a preemptive scheduler (100 Hz), `fork` (copies memory), ELF `exec` with
+  Linux / FreeBSD start stacks and auxiliary vectors, **dynamic linking**
+  (`PT_INTERP`: e.g. Alpine's musl), signals with handlers and a sigreturn
+  trampoline page, process groups and a terminal (termios, Ctrl+C), pipes,
+  `poll` / `select`, `mmap`, a memory file system and `/proc`.
+* **User space**: lleix's own small C library and programs (`user/`:
+  init, sh, ls, cat, ps, ...), and whatever you load next to it.
+
+## Loading more software
+
+A second archive placed in DRAM at 0xa0000000 adds files (they win over
+the built-in ones; lleix's init, ps, poweroff and reboot stay):
+
+```
+make -C os busybox BUSYBOX=/path/to/static/aarch64/busybox   # build/busybox.img
+python3 os/tools/mkroot.py root.img <dir> [<dir>...] [--busybox-links bin/busybox]
+switch-lle rcm os/build/lleix.bin --load root.img@0xa0000000 --serial
+```
+
+Tried: Ubuntu's static BusyBox (glibc), Alpine's dynamic BusyBox with
+`/lib/ld-musl-aarch64.so.1` (musl), and FreeBSD 14's `/rescue` (sh, ls,
+cat, head, expr, df, ...; `ps` needs FreeBSD's process sysctls, missing).
 
 `cargo test --test lleix` builds it, boots it, types commands and checks the
 answers.

@@ -9,6 +9,7 @@ typedef uint64_t u64;
 typedef int64_t s64;
 typedef int32_t s32;
 typedef int16_t s16;
+typedef int8_t s8;
 typedef uint32_t u32;
 typedef uint16_t u16;
 typedef uint8_t u8;
@@ -192,6 +193,7 @@ struct proc {
     struct ksigaction sigact[NSIG + 1]; /* by signal number */
     u64 clear_child_tid;
     u32 umask;
+    int abi; /* ABI_LINUX or ABI_FREEBSD: which system call interface */
     char cmdline[256]; /* argv, NUL separated (for /proc) */
     int cmdlen;
     char exe[PATHMAX];
@@ -309,6 +311,33 @@ long file_getdents(struct file *f, u64 uaddr, u64 n);
 
 /* ---- syscall.c */
 void syscall(struct trapframe *tf);
+long linux_syscall(struct trapframe *tf, u64 nr, u64 *a, int *keep);
+struct kstat {
+    u64 dev, ino;
+    u32 mode, nlink, uid, gid;
+    u64 rdev, pad1;
+    s64 size;
+    s32 blksize, pad2;
+    s64 blocks;
+    s64 atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns;
+    u32 unused[2];
+};
+int fdalloc(struct proc *p, struct file *f, int from);
+struct file *getfile(struct proc *p, u64 fd);
+int at_path(struct proc *p, long dirfd, u64 upath, char *abs, int allow_empty);
+int stat_path(const char *abs, struct kstat *st);
+int stat_file(struct file *f, struct kstat *st);
+long do_poll(struct proc *p, u64 ufds, u64 n, long timeout);
+long sys_pselect(struct proc *p, int n, u64 ur, u64 uw, u64 ue, long timeout);
+long sys_mmap(struct proc *p, u64 addr, u64 len, int flags, long fd, u64 off);
+
+/* ---- freebsd.c: the FreeBSD personality */
+enum { ABI_LINUX, ABI_FREEBSD };
+void freebsd_syscall(struct trapframe *tf);
+int freebsd_signal(int linux_sig);
+int linux_signal(int freebsd_sig);
+#define SIGPAGE_FREEBSD (SIGPAGE + 8) /* "mov x8, #417; svc #0": FreeBSD sigreturn */
+#define FREEBSD_OSRELDATE 1404000
 u64 realtime_seconds(void);
 
 static inline u64 read_cntpct(void)

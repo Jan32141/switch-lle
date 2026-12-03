@@ -303,6 +303,11 @@ int fork(u64 flags, u64 stack, u64 ptid, u64 tls, u64 ctid)
     np->mmap_next = p->mmap_next;
     *np->tf = *p->tf;
     np->tf->x[0] = 0;
+    np->abi = p->abi;
+    if (p->abi == ABI_FREEBSD) {
+        np->tf->x[1] = 1;               /* "this is the child" */
+        np->tf->spsr &= ~(1ul << 29); /* no error (carry clear) */
+    }
     if (stack)
         np->tf->sp_el0 = stack;
     if (flags & CLONE_SETTLS)
@@ -542,7 +547,7 @@ void deliver_signals(struct trapframe *tf)
         u64 sp = (tf->sp_el0 - sizeof(f)) & ~15ul;
         if (copyout(p->l1, sp, &f, sizeof(f)) < 0)
             exit(SIGSEGV);
-        tf->x[0] = sig;
+        tf->x[0] = p->abi == ABI_FREEBSD ? freebsd_signal(sig) : sig;
         tf->x[1] = sp + __builtin_offsetof(struct sigframe, siginfo);
         tf->x[2] = sp + __builtin_offsetof(struct sigframe, ucontext);
         tf->x[30] = (a->flags & SA_RESTORER) ? a->restorer : SIGPAGE;

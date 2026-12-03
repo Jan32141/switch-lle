@@ -22,6 +22,7 @@ if "--busybox-links" in args:
 out, trees = args[0], args[1:]
 
 dirs, files, links = {}, {}, {}  # name -> host path / target name
+inodes = {}  # (dev, ino) of a stored file -> its name: hard links become links
 for tree in trees:
     tree = os.path.abspath(tree)
     for root, dnames, fnames in os.walk(tree):
@@ -44,7 +45,13 @@ for tree in trees:
                 if os.path.isfile(os.path.join(tree, full)):
                     links[name] = full
             elif os.path.isfile(host):
-                files[name] = host
+                st = os.stat(host)
+                key = (st.st_dev, st.st_ino)
+                if st.st_nlink > 1 and key in inodes:
+                    links[name] = inodes[key]
+                else:
+                    inodes[key] = name
+                    files[name] = host
 
 if links_of:
     data = open(files[links_of], "rb").read()

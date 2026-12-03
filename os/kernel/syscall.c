@@ -27,7 +27,7 @@ u64 realtime_seconds(void)
 
 /* ------------------------------------------------------------ helpers */
 
-static int fdalloc(struct proc *p, struct file *f, int from)
+int fdalloc(struct proc *p, struct file *f, int from)
 {
     for (int fd = from; fd < NOFILE; fd++)
         if (!p->ofile[fd]) {
@@ -38,15 +38,17 @@ static int fdalloc(struct proc *p, struct file *f, int from)
     return -EMFILE;
 }
 
-static struct file *getfile(struct proc *p, u64 fd)
+struct file *getfile(struct proc *p, u64 fd)
 {
-    return fd < NOFILE ? p->ofile[fd] : 0;
+    /* file descriptors are ints: the upper half of the register is not theirs */
+    u32 n = (u32)fd;
+    return n < NOFILE ? p->ofile[n] : 0;
 }
 
 static int at_path_raw(struct proc *p, long dirfd, u64 upath, char *abs, int allow_empty);
 
 /* The absolute path for (dirfd, path), with /proc/self resolved. */
-static int at_path(struct proc *p, long dirfd, u64 upath, char *abs, int allow_empty)
+int at_path(struct proc *p, long dirfd, u64 upath, char *abs, int allow_empty)
 {
     char raw[PATHMAX];
     int r = at_path_raw(p, dirfd, upath, raw, allow_empty);
@@ -63,6 +65,7 @@ static int at_path_raw(struct proc *p, long dirfd, u64 upath, char *abs, int all
     if (!path[0] && !allow_empty)
         return -ENOENT;
     const char *base = p->cwd;
+    dirfd = (int)dirfd; /* an int: ignore the register's upper half */
     if (path[0] != '/' && dirfd != AT_FDCWD) {
         struct file *f = getfile(p, dirfd);
         if (!f)
@@ -77,18 +80,9 @@ static int at_path_raw(struct proc *p, long dirfd, u64 upath, char *abs, int all
     return fs_resolve(base, path, abs);
 }
 
-struct kstat {
-    u64 dev, ino;
-    u32 mode, nlink, uid, gid;
-    u64 rdev, pad1;
-    s64 size;
-    s32 blksize, pad2;
-    s64 blocks;
-    s64 atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns;
-    u32 unused[2];
-};
 
-static int stat_path(const char *abs, struct kstat *st)
+
+int stat_path(const char *abs, struct kstat *st)
 {
     memset(st, 0, sizeof(*st));
     st->dev = 1;
@@ -133,7 +127,7 @@ static int stat_path(const char *abs, struct kstat *st)
     return 0;
 }
 
-static int stat_file(struct file *f, struct kstat *st)
+int stat_file(struct file *f, struct kstat *st)
 {
     switch (f->type) {
     case FD_FILE:
@@ -310,7 +304,7 @@ static u64 timespec_ticks(struct proc *p, u64 uts, int *err)
 }
 
 /* poll over pollfd records; timeout in ticks (-1: forever). */
-static long do_poll(struct proc *p, u64 ufds, u64 n, long timeout)
+long do_poll(struct proc *p, u64 ufds, u64 n, long timeout)
 {
     struct pollfd {
         s32 fd;
@@ -343,7 +337,7 @@ static long do_poll(struct proc *p, u64 ufds, u64 n, long timeout)
     }
 }
 
-static long sys_pselect(struct proc *p, int n, u64 ur, u64 uw, u64 ue, long timeout)
+long sys_pselect(struct proc *p, int n, u64 ur, u64 uw, u64 ue, long timeout)
 {
     u64 in[2][1] = {{0}, {0}}, outs[2][1] = {{0}, {0}};
     if (n > 64)
@@ -381,7 +375,7 @@ static long sys_pselect(struct proc *p, int n, u64 ur, u64 uw, u64 ue, long time
     }
 }
 
-static long sys_mmap(struct proc *p, u64 addr, u64 len, int flags, long fd, u64 off)
+long sys_mmap(struct proc *p, u64 addr, u64 len, int flags, long fd, u64 off)
 {
     if (!len)
         return -EINVAL;
@@ -486,12 +480,14 @@ static long sys_procs(struct proc *p, u64 ubuf, u64 max)
 
 /* ------------------------------------------------------------ dispatch */
 
-void syscall(struct trapframe *tf)
+/* One Linux system call: its result, or with *keep set, the frame already
+ * holds what to return to (execve, sigreturn, sigsuspend). */
+long linux_syscall(struct trapframe *tf, u64 nr, u64 *a, int *keep)
 {
     struct proc *p = myproc();
-    u64 *a = tf->x;
     long r = -ENOSYS;
-    switch (tf->x[8]) {
+    *keep = 0;
+    switch (nr) {
     case 17: { /* getcwd */
         u64 n = strlen(p->cwd) + 1;
         r = n > a[1] ? -ERANGE : copyout(p->l1, a[0], p->cwd, n) < 0 ? -EFAULT : (long)n;
@@ -651,7 +647,7 @@ void syscall(struct trapframe *tf)
     case 44: { /* fstatfs */
         u64 st[15];
         memset(st, 0, sizeof(st));
-        if (tf->x[8] == 43) {
+        if (nr == 43) {
             char abs[PATHMAX];
             if (at_path(p, AT_FDCWD, a[0], abs, 0) == 0 && procfs_path(abs)) {
                 st[0] = 0x9fa0; /* proc: no blocks */
@@ -819,7 +815,7 @@ void syscall(struct trapframe *tf)
             }
             if (!iov[1])
                 continue;
-            long n = tf->x[8] == 65 ? fileread(f, iov[0], iov[1]) : filewrite(f, iov[0], iov[1]);
+            long n = nr == 65 ? fileread(f, iov[0], iov[1]) : filewrite(f, iov[0], iov[1]);
             if (n < 0) {
                 r = r ? r : n;
                 break;
@@ -841,7 +837,7 @@ void syscall(struct trapframe *tf)
         int fl = f->flags;
         f->off = a[3];
         f->flags &= ~O_APPEND;
-        r = tf->x[8] == 67 ? fileread(f, a[1], a[2]) : filewrite(f, a[1], a[2]);
+        r = nr == 67 ? fileread(f, a[1], a[2]) : filewrite(f, a[1], a[2]);
         f->off = save;
         f->flags = fl;
         break;
@@ -973,7 +969,7 @@ void syscall(struct trapframe *tf)
         break;
     case 101:   /* nanosleep */
     case 115: { /* clock_nanosleep */
-        u64 uts = tf->x[8] == 101 ? a[0] : a[2];
+        u64 uts = nr == 101 ? a[0] : a[2];
         int err;
         u64 t = timespec_ticks(p, uts, &err);
         r = err ? err : sleep_until(p, ticks + (t ? t : 1));
@@ -1040,7 +1036,8 @@ void syscall(struct trapframe *tf)
             p->sigmask = p->suspend_mask;
             p->suspended = 0;
         }
-        return;
+        *keep = 1;
+        return 0;
     }
     case 134: { /* rt_sigaction */
         int sig = (int)a[0];
@@ -1088,7 +1085,8 @@ void syscall(struct trapframe *tf)
     }
     case 139: /* rt_sigreturn: the frame holds the registers to go back to */
         sigreturn(tf);
-        return;
+        *keep = 1;
+        return 0;
     case 142: /* reboot */
         if ((u32)a[2] == 0x01234567u /* RESTART */) {
             printf("lleix: rebooting\n");
@@ -1135,7 +1133,7 @@ void syscall(struct trapframe *tf)
         r = -ESRCH;
         for (int i = 0; i < NPROC; i++)
             if (proc[i].pid == pid && proc[i].state != UNUSED)
-                r = tf->x[8] == 155 ? proc[i].pgid : proc[i].sid;
+                r = nr == 155 ? proc[i].pgid : proc[i].sid;
         break;
     }
     case 157: /* setsid */
@@ -1162,7 +1160,7 @@ void syscall(struct trapframe *tf)
         break;
     case 163:   /* getrlimit */
     case 261: { /* prlimit64 */
-        u64 res = tf->x[8] == 163 ? a[0] : a[1], uold = tf->x[8] == 163 ? a[1] : a[3];
+        u64 res = nr == 163 ? a[0] : a[1], uold = nr == 163 ? a[1] : a[3];
         u64 lim[2] = {~0ul, ~0ul};
         if (res == 7) /* RLIMIT_NOFILE */
             lim[0] = lim[1] = NOFILE;
@@ -1240,8 +1238,10 @@ void syscall(struct trapframe *tf)
         break;
     case 221: /* execve */
         r = sys_execve(p, a[0], a[1], a[2]);
-        if (r == 0)
-            return; /* the frame now starts the new program */
+        if (r == 0) {
+            *keep = 1; /* the frame now starts the new program */
+            return 0;
+        }
         break;
     case 222: /* mmap */
         r = sys_mmap(p, a[0], a[1], (int)a[3], (long)a[4], a[5]);
@@ -1274,5 +1274,17 @@ void syscall(struct trapframe *tf)
         r = -ENOSYS;
     }
 done:
-    tf->x[0] = (u64)r;
+    return r;
+}
+
+void syscall(struct trapframe *tf)
+{
+    if (myproc()->abi == ABI_FREEBSD) {
+        freebsd_syscall(tf);
+        return;
+    }
+    int keep;
+    long r = linux_syscall(tf, tf->x[8], tf->x, &keep);
+    if (!keep)
+        tf->x[0] = (u64)r;
 }

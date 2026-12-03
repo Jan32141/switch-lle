@@ -182,7 +182,9 @@ static int load(const char *path, char *const argv[], int argc, char *const envp
     err = -ENOMEM;
     if (uvm_map(l1, STACK_TOP - STACK_PAGES * PAGE, STACK_PAGES * PAGE) < 0)
         goto bad;
-    static const u32 tramp[2] = {0xd2801168 /* mov x8, #139 */, 0xd4000001 /* svc #0 */};
+    /* rt_sigreturn for Linux handlers, sigreturn (417) for FreeBSD ones */
+    static const u32 tramp[4] = {0xd2801168 /* mov x8, #139 */, 0xd4000001 /* svc #0 */,
+                                 0xd2803428 /* mov x8, #417 */, 0xd4000001 /* svc #0 */};
     if (uvm_map(l1, SIGPAGE, PAGE) < 0 || copyout(l1, SIGPAGE, tramp, sizeof(tramp)) < 0)
         goto bad;
     u64 sp = STACK_TOP;
@@ -203,17 +205,29 @@ static int load(const char *path, char *const argv[], int argc, char *const envp
     if (push(l1, &sp, "aarch64", 8) < 0)
         goto bad;
     u64 platform = sp;
-    u64 random[2] = {rnd(), rnd()};
+    int freebsd = eh.ident[7] == 9; /* ELFOSABI_FREEBSD */
+    u64 random[8] = {rnd(), rnd(), rnd(), rnd(), rnd(), rnd(), rnd(), rnd()};
     sp &= ~15ul;
-    if (push(l1, &sp, random, 16) < 0)
+    if (push(l1, &sp, random, sizeof(random)) < 0)
         goto bad;
     u64 random_at = sp;
+    static const u64 pagesizes[3] = {PAGE, 2ul << 20, 1ul << 30};
+    if (push(l1, &sp, pagesizes, sizeof(pagesizes)) < 0)
+        goto bad;
+    u64 pagesizes_at = sp;
     u64 aux[] = {AT_PHDR,  phdr,   AT_PHENT,  sizeof(struct proghdr), AT_PHNUM,  eh.phnum, AT_PAGESZ,  PAGE,
                  AT_BASE,  interp_base, AT_FLAGS,  0,                 AT_ENTRY,  eh.entry + bias,
                  AT_UID,   0,      AT_EUID,   0,                      AT_GID,    0,        AT_EGID,    0,
                  AT_PLATFORM, platform, AT_HWCAP, 3, AT_HWCAP2, 0, AT_CLKTCK, TICK_HZ,
                  AT_SECURE, 0,     AT_RANDOM, random_at,             AT_EXECFN, execfn,   AT_NULL,    0};
-    u64 words = 1 + (argc + 1) + (envc + 1) + sizeof(aux) / 8;
+    /* FreeBSD numbers its auxiliary vector differently */
+    u64 faux[] = {3,  phdr,   4,  sizeof(struct proghdr), 5,  eh.phnum, 6,  PAGE, 7, interp_base, 8, 0,
+                  9,  eh.entry + bias, 15, execfn, 16, random_at, 17, sizeof(random), 18, FREEBSD_OSRELDATE,
+                  19, 1, 20, pagesizes_at, 21, sizeof(pagesizes), 23, 3, 25, 3, 26, 0, 28, argc,
+                  35, STACK_TOP, 36, STACK_PAGES * PAGE, 0, 0};
+    u64 *auxv = freebsd ? faux : aux;
+    u64 auxbytes = freebsd ? sizeof(faux) : sizeof(aux);
+    u64 words = 1 + (argc + 1) + (envc + 1) + auxbytes / 8;
     sp = (sp - words * 8) & ~15ul;
     u64 at = sp, argc64 = argc, zero = 0;
     if (copyout(l1, at, &argc64, 8) < 0)
@@ -225,7 +239,7 @@ static int load(const char *path, char *const argv[], int argc, char *const envp
     if (copyout(l1, at, uenvp, envc * 8ul) < 0 || copyout(l1, at + envc * 8ul, &zero, 8) < 0)
         goto bad;
     at += (envc + 1) * 8ul;
-    if (copyout(l1, at, aux, sizeof(aux)) < 0)
+    if (copyout(l1, at, auxv, auxbytes) < 0)
         goto bad;
 
     /* Commit: the new memory, closed close-on-exec files, default
@@ -249,6 +263,9 @@ static int load(const char *path, char *const argv[], int argc, char *const envp
     memset(p->tf, 0, sizeof(*p->tf));
     p->tf->elr = entry;
     p->tf->sp_el0 = sp;
+    p->abi = freebsd ? ABI_FREEBSD : ABI_LINUX;
+    if (freebsd)
+        p->tf->x[0] = sp; /* FreeBSD's __start(char **ap, ...) gets the stack */
     memset(&p->fp, 0, sizeof(p->fp));
     fp_load(&p->fp);
     p->cmdlen = 0;
