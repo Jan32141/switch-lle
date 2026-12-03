@@ -78,6 +78,10 @@ pub struct Machine {
     /// --serial: bytes typed on the host for UART-A. While set, a machine
     /// with nothing to do waits for them instead of stopping.
     pub serial_in: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+    /// --serial: (host time, emulated µs) when pacing began. Idle time is
+    /// then not skipped past the real clock, so a guest waiting for a key
+    /// does not see hours go by (nor keeps a host core busy).
+    serial_t0: Option<(std::time::Instant, u64)>,
 }
 
 /// SL_GPIO_AT=<ms>:<port><pin>=<0|1>,...: set GPIO inputs at those
@@ -134,6 +138,7 @@ impl Machine {
             gpio_script: gpio_script(),
             adsp_left: 0,
             serial_in: None,
+            serial_t0: None,
         }
     }
 
@@ -660,6 +665,25 @@ impl Machine {
                 if self.bus.dev.gpu.busy() {
                     self.bus.dev.gpu.wait_idle();
                     continue;
+                }
+                if self.serial_in.is_some() {
+                    // Interactive: idle time passes no faster than real time.
+                    let now = self.bus.clock.us();
+                    let (t0, e0) = *self.serial_t0.get_or_insert((std::time::Instant::now(), now));
+                    let real = e0 + t0.elapsed().as_micros() as u64;
+                    if now > real {
+                        let wait = std::time::Duration::from_micros((now - real).min(50_000));
+                        if let Some(rx) = self.serial_in.as_ref() {
+                            match rx.recv_timeout(wait) {
+                                Ok(b) => self.bus.dev.uart[0].feed(&b),
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    self.serial_in = None; // input ended: run on unpaced
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        continue;
+                    }
                 }
                 if !self.fast_forward() {
                     // Waiting for someone to type?
