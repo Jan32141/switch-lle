@@ -61,7 +61,8 @@ impl Spi {
     pub const STRIDE: u64 = 0x200;
 
     pub fn interrupt_line(&self) -> bool {
-        let enabled = self.regs.get(DMA_CTL) & DMA_CTL_IE != 0 || self.regs.get(INTR_MASK) & INTR_RDY_MASK == 0;
+        let enabled = self.regs.get(DMA_CTL) & DMA_CTL_IE != 0
+            || (self.regs.get(INTR_MASK) & INTR_RDY_MASK == 0 && !crate::legacy!("SPI"));
         self.status & STATUS_RDY != 0 && enabled
     }
 

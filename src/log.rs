@@ -27,6 +27,24 @@ pub fn flag(name: &str, default: bool) -> bool {
     }
 }
 
+/// SL_OLD=<names> (comma separated, or "all"): go back to how a changed
+/// piece of hardware behaved before (to find which change broke a guest).
+/// Names: HALT TMR CAR I2C PMC DISPLAY FUSES SPI GIC UART DCZID.
+pub fn legacy(name: &str) -> bool {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let v = V.get_or_init(|| std::env::var("SL_OLD").unwrap_or_default().to_ascii_uppercase());
+    v.split(',').any(|n| n.trim() == "ALL" || n.trim() == name)
+}
+
+/// `legacy(name)`, looked up once per call site (for hot paths).
+#[macro_export]
+macro_rules! legacy {
+    ($name:literal) => {{
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| $crate::log::legacy($name))
+    }};
+}
+
 pub fn set_level(l: Level) {
     LEVEL.store(l as u8, Ordering::Relaxed);
 }

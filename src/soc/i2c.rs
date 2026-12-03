@@ -442,7 +442,10 @@ impl I2c {
                 }
             }
             self.pkt_status = status;
-            self.int_status |= INT_PACKET_XFER_COMPLETE | INT_ALL_PACKETS_XFER_COMPLETE | INT_ALL_PACKETS_LEGACY;
+            self.int_status |= INT_PACKET_XFER_COMPLETE | INT_ALL_PACKETS_LEGACY;
+            if !crate::legacy!("I2C") {
+                self.int_status |= INT_ALL_PACKETS_XFER_COMPLETE;
+            }
         }
     }
 

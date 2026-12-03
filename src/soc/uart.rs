@@ -105,7 +105,7 @@ impl Uart {
     /// attached, and UART-A, the debug console (Linux' serial driver sends
     /// from its transmit-empty interrupt; Horizon leaves UART-A alone).
     pub fn interrupts_modelled(&self) -> bool {
-        self.attached() || self.port == 'A'
+        self.attached() || (self.port == 'A' && !crate::legacy!("UART"))
     }
 
     /// Advance the rail's line timing to `now` (microseconds).

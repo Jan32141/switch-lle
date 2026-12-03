@@ -168,6 +168,9 @@ impl Gic {
         let mut best: Option<(u32, u8, bool)> = None;
         let mut words = self.spi_enabled;
         words[0] = (words[0] & !0xffff_ffff) | self.banked_enabled[cpu] as u64;
+        if crate::legacy!("GIC") {
+            words = [!0; NUM_IRQS.div_ceil(64)]; // scan them all, as before
+        }
         // Enabled interrupts in id order (ties keep the lowest id).
         let ids = words.into_iter().enumerate().flat_map(|(w, mut bits)| {
             std::iter::from_fn(move || {
@@ -178,7 +181,7 @@ impl Gic {
                 })
             })
         });
-        for id in ids {
+        for id in ids.take_while(|&id| id < NUM_IRQS) {
             let s = self.st_ref(cpu, id);
             if !s.enabled || s.active || !Self::is_pending(s) {
                 continue;

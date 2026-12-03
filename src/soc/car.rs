@@ -168,6 +168,9 @@ impl Car {
     pub fn new() -> Car {
         let mut regs = RegFile::default();
         for &(off, v) in RESET_VALUES {
+            if crate::legacy!("CAR") && (off == 0x028 || off == 0x370) {
+                continue; // SCLK / CCLKLP burst policies: added for Linux
+            }
             regs.set(off, v);
         }
         // Coming out of the BootROM: most devices in reset, COP running.
@@ -267,9 +270,9 @@ impl Mmio for Car {
             PLLE_BASE => v | (1 << 31),
             PLLE_MISC => v | PLLE_MISC_LOCK,
             UTMIP_PLL_CFG1 => v,
-            o if PLLCX_BASES.contains(&o) => v | PLL_LOCK | PLLCX_LOCK,
+            o if PLLCX_BASES.contains(&o) && !crate::legacy!("CAR") => v | PLL_LOCK | PLLCX_LOCK,
             o if PLL_BASES.contains(&o) => v | PLL_LOCK,
-            PLLRE_MISC0 => v | PLLRE_MISC_LOCK,
+            PLLRE_MISC0 if !crate::legacy!("CAR") => v | PLLRE_MISC_LOCK,
             _ => v,
         }
     }

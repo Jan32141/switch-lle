@@ -99,7 +99,7 @@ impl Fuse {
         // Speedo / IDDQ characterisation (Linux picks its DVFS tables
         // from these and BUGs without them): speedo fusing revision 3
         // (spare bits 2 and 3), so the values below are used as they are.
-        for (off, v) in SPEEDO_DEFAULTS {
+        for (off, v) in SPEEDO_DEFAULTS.into_iter().filter(|_| !crate::legacy!("FUSES")) {
             f.set_cache(off, v);
         }
         f.set_cache(FUSE_SECURITY_MODE, 1);

@@ -281,9 +281,11 @@ impl Machine {
             self.bus.dev.vblank();
         }
         // The TMR timers' interrupts (Linux' per-CPU clock events among them).
-        let tmr = self.bus.dev.timer.pending_mask(&self.bus.clock);
-        for (n, &spi) in crate::soc::timer::SPI.iter().enumerate() {
-            self.bus.dev.gic.set_spi(spi, tmr >> n & 1 != 0);
+        if !crate::legacy!("TMR") {
+            let tmr = self.bus.dev.timer.pending_mask(&self.bus.clock);
+            for (n, &spi) in crate::soc::timer::SPI.iter().enumerate() {
+                self.bus.dev.gic.set_spi(spi, tmr >> n & 1 != 0);
+            }
         }
         let count = self.bus.clock.cntpct();
         for (i, core) in self.cores.iter().enumerate() {
@@ -573,7 +575,7 @@ impl Machine {
         let adsp = self.bus.dev.ape.lock().next_timer_tick(&self.bus.clock);
         let adsp = adsp.map(|t| t.saturating_sub(self.bus.clock.ticks));
         // A TMR timer expiring (its interrupt may wake a core).
-        let tmr = self.bus.dev.timer.next_expiry(&self.bus.clock);
+        let tmr = if crate::legacy!("TMR") { None } else { self.bus.dev.timer.next_expiry(&self.bus.clock) };
         let timer = [timer, tmr].into_iter().flatten().min();
         // A byte arriving on a serial line.
         let rx = self.bus.dev.uart.iter().filter_map(|u| u.next_rx_us()).min();

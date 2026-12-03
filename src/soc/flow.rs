@@ -63,10 +63,10 @@ impl Mmio for Flow {
         let mode = val >> 29;
         if off == HALT_COP_EVENTS {
             let halt = mode != 0;
-            let timed = if halt { halt_us(val) } else { None };
+            let timed = if halt && !crate::legacy!("HALT") { halt_us(val) } else { None };
             ctx.sig.bpmp_wake_tick = timed.map(|us| ctx.clock.ticks + us.max(1) * ctx.clock.ticks_per_us);
             // Short timed sleeps come and go all the time: not worth a line.
-            if halt != ctx.sig.bpmp_halted && timed.is_none() {
+            if halt != ctx.sig.bpmp_halted && halt_us(val).is_none() {
                 crate::info!(
                     "FLOW: BPMP {} (HALT_COP_EVENTS = {:#010x})",
                     if halt { "halted" } else { "resumed" },

@@ -154,7 +154,9 @@ impl Core {
             },
             CTR_EL0 => 0x8444_c004,
             // 64-byte blocks; DZP (prohibited) at EL0 while SCTLR_EL1.DZE is clear.
-            DCZID_EL0 => 4 | if self.el == 0 && self.sctlr[1] & (1 << 14) == 0 { 0x10 } else { 0 },
+            DCZID_EL0 => {
+                4 | if self.el == 0 && self.sctlr[1] & (1 << 14) == 0 && !crate::legacy!("DCZID") { 0x10 } else { 0 }
+            }
             SCTLR_EL1 => self.sctlr[1],
             SCTLR_EL2 => self.sctlr[2],
             SCTLR_EL3 => self.sctlr[3],
