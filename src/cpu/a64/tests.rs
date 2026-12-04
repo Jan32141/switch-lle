@@ -1000,3 +1000,57 @@ fn simd_signed_saturating_narrow() {
     assert_eq!(x(&m, 1), 0x807f_8005_807f_8005);
     assert_eq!(x(&m, 2), 0);
 }
+
+#[test]
+fn lse_atomics() {
+    need_toolchain!();
+    let m = run("
+        .arch armv8.2-a+lse+rcpc
+    _start:
+        ldr x9, =0x80100000
+        mov x0, #10
+        str x0, [x9]
+        mov x1, #5
+        ldaddal x1, x2, [x9]            // x2 = 10, mem = 15
+        mov x1, #3
+        ldclr x1, x3, [x9]              // x3 = 15, mem = 12
+        mov x1, #7
+        swpal x1, x4, [x9]              // x4 = 12, mem = 7
+        mov x5, #7
+        mov x6, #99
+        casal x5, x6, [x9]              // equal: x5 = 7, mem = 99
+        mov x7, #1
+        mov x8, #2
+        cas x7, x8, [x9]                // differs: x7 = 99, mem stays 99
+        mov w10, #-1
+        add x23, x9, #8
+        str w10, [x23]
+        mov w11, #1
+        ldsmax w11, w12, [x23]          // w12 = -1, mem = 1
+        mov w11, #0x80
+        stsetb w11, [x23]               // mem byte 0x81
+        ldr w13, [x23]
+        ldapr x14, [x9]                 // 99
+        add x15, x9, #16
+        stp xzr, xzr, [x15]
+        mov x16, #0
+        mov x17, #0
+        mov x18, #0x11
+        mov x19, #0x22
+        caspal x16, x17, x18, x19, [x15] // equal: mem = 0x11, 0x22
+        ldp x20, x21, [x15]
+        ldr x22, [x9]
+        hlt #0
+    ");
+    assert_eq!(x(&m, 2), 10);
+    assert_eq!(x(&m, 3), 15);
+    assert_eq!(x(&m, 4), 12);
+    assert_eq!(x(&m, 5), 7);
+    assert_eq!(x(&m, 7), 99);
+    assert_eq!(x(&m, 12), 0xffff_ffff);
+    assert_eq!(x(&m, 13), 0x81);
+    assert_eq!(x(&m, 14), 99);
+    assert_eq!((x(&m, 16), x(&m, 17)), (0, 0));
+    assert_eq!((x(&m, 20), x(&m, 21)), (0x11, 0x22));
+    assert_eq!(x(&m, 22), 99);
+}

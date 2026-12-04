@@ -84,8 +84,11 @@ impl Core {
         if i & 0x3b00_0000 == 0x3800_0000 {
             let rn = bits(i, 9, 5);
             if bit(i, 21) {
+                if bits(i, 11, 10) == 0 && !bit(i, 26) {
+                    return self.atomic_op(bus, i); // v8.1 LSE
+                }
                 if bits(i, 11, 10) != 2 {
-                    return Err(self.undefined()); // v8.1 atomics / PAC
+                    return Err(self.undefined()); // PAC
                 }
                 // register offset
                 let rm = bits(i, 20, 16);
@@ -300,6 +303,96 @@ impl Core {
         Ok(())
     }
 
+    /// Read-modify-write at `addr` (fault on write permission first, so a
+    /// failed atomic changes nothing). Cores run one at a time, so the
+    /// pair is atomic; the store clears other cores' exclusive monitors.
+    fn rmw(&mut self, bus: &mut Bus, addr: u64, bytes: usize, f: impl FnOnce(u64) -> Option<u64>) -> Result<u64, Abort> {
+        self.translate(bus, addr, mmu::Access::Write)?;
+        let old = self.read_mem(bus, addr, bytes)?;
+        if let Some(new) = f(old) {
+            self.write_mem(bus, addr, bytes, new)?;
+        }
+        Ok(old)
+    }
+
+    /// LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN, SWP, LDAPR.
+    fn atomic_op(&mut self, bus: &mut Bus, i: u32) -> Exec {
+        let bytes = 1usize << bits(i, 31, 30);
+        let rs = bits(i, 20, 16);
+        let o3 = bit(i, 15);
+        let opc = bits(i, 14, 12);
+        let rn = bits(i, 9, 5);
+        let rt = bits(i, 4, 0);
+        let addr = self.xr_sp(rn);
+        let bitsz = 8 * bytes as u32;
+        let mask = if bytes == 8 { u64::MAX } else { (1u64 << bitsz) - 1 };
+        if o3 {
+            match opc {
+                0 => {
+                    let v = self.xr(rs) & mask;
+                    let old = self.rmw(bus, addr, bytes, |_| Some(v))?;
+                    self.set_xr(rt, old);
+                }
+                4 if bit(i, 23) && !bit(i, 22) && rs == 31 => {
+                    // LDAPR (v8.3): a load-acquire
+                    let v = self.read_mem(bus, addr, bytes)?;
+                    self.set_xr(rt, v);
+                }
+                _ => return Err(self.undefined()),
+            }
+            return Ok(());
+        }
+        let src = self.xr(rs) & mask;
+        let sx = |v: u64| sext(v, bitsz) as i64;
+        let old = self.rmw(bus, addr, bytes, |old| {
+            Some(
+                match opc {
+                    0 => old.wrapping_add(src),
+                    1 => old & !src,
+                    2 => old ^ src,
+                    3 => old | src,
+                    4 => if sx(old) >= sx(src) { old } else { src },
+                    5 => if sx(old) <= sx(src) { old } else { src },
+                    6 => old.max(src),
+                    _ => old.min(src),
+                } & mask,
+            )
+        })?;
+        self.set_xr(rt, old);
+        Ok(())
+    }
+
+    /// CAS / CASA / CASL / CASAL (and the byte and halfword forms).
+    fn cas(&mut self, bus: &mut Bus, bytes: usize, rs: u32, rn: u32, rt: u32) -> Exec {
+        let mask = if bytes == 8 { u64::MAX } else { (1u64 << (8 * bytes)) - 1 };
+        let expected = self.xr(rs) & mask;
+        let new = self.xr(rt) & mask;
+        let addr = self.xr_sp(rn);
+        let old = self.rmw(bus, addr, bytes, |old| (old == expected).then_some(new))?;
+        self.set_xr(rs, old);
+        Ok(())
+    }
+
+    /// CASP / CASPA / CASPL / CASPAL: compare and swap a pair of registers.
+    fn casp(&mut self, bus: &mut Bus, bytes: usize, rs: u32, rn: u32, rt: u32) -> Exec {
+        let addr = self.xr_sp(rn);
+        let mask = if bytes == 8 { u64::MAX } else { 0xffff_ffff };
+        let (e0, e1) = (self.xr(rs) & mask, self.xr(rs + 1) & mask);
+        let (n0, n1) = (self.xr(rt) & mask, self.xr(rt + 1) & mask);
+        let hi = addr.wrapping_add(bytes as u64);
+        self.translate(bus, addr, mmu::Access::Write)?;
+        self.translate(bus, hi, mmu::Access::Write)?;
+        let o0 = self.read_mem(bus, addr, bytes)?;
+        let o1 = self.read_mem(bus, hi, bytes)?;
+        if o0 == e0 && o1 == e1 {
+            self.write_mem(bus, addr, bytes, n0)?;
+            self.write_mem(bus, hi, bytes, n1)?;
+        }
+        self.set_xr(rs, o0);
+        self.set_xr(rs + 1, o1);
+        Ok(())
+    }
+
     fn ldst_exclusive(&mut self, bus: &mut Bus, i: u32) -> Exec {
         let size = bits(i, 31, 30);
         let o2 = bit(i, 23);
@@ -313,7 +406,10 @@ impl Core {
         let addr = self.xr_sp(rn);
         if o2 {
             if o1 {
-                return Err(self.undefined()); // CAS family (v8.1)
+                if rt2 != 31 {
+                    return Err(self.undefined());
+                }
+                return self.cas(bus, bytes, rs, rn, rt);
             }
             // LDAR / STLR (and LDLAR / STLLR)
             if l {
@@ -327,7 +423,10 @@ impl Core {
         }
         let pair = o1;
         if pair && size < 2 {
-            return Err(self.undefined());
+            if rt2 != 31 || rs & 1 != 0 || rt & 1 != 0 {
+                return Err(self.undefined());
+            }
+            return self.casp(bus, 4 << size, rs, rn, rt); // CASP (v8.1)
         }
         if l {
             // LDXR / LDAXR / LDXP / LDAXP
