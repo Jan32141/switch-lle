@@ -265,10 +265,11 @@ enum Field {
     Sd,
     SdWritable,
     Kbd,
+    Old,
     Extra,
 }
 
-const FIELDS: [Field; 14] = [
+const FIELDS: [Field; 15] = [
     Field::Storage,
     Field::Console,
     Field::Chip,
@@ -282,6 +283,7 @@ const FIELDS: [Field; 14] = [
     Field::Sd,
     Field::SdWritable,
     Field::Kbd,
+    Field::Old,
     Field::Extra,
 ];
 
@@ -301,6 +303,7 @@ impl Field {
             Field::Sd => "SD card image",
             Field::SdWritable => "SD card writable",
             Field::Kbd => "Keyboard types on the serial console",
+            Field::Old => "Old hardware behaviour (SL_OLD=all, Horizon)",
             Field::Extra => "More options",
         }
     }
@@ -428,6 +431,7 @@ impl Setup {
         match f {
             Field::SdWritable => Some(self.machine.sd_writable),
             Field::Kbd => Some(has_flag(&self.machine, "--kbd")),
+            Field::Old => Some(has_flag(&self.machine, "SL_OLD=all")),
             _ => None,
         }
     }
@@ -582,7 +586,7 @@ impl Setup {
             s = &s[next..];
         }
         cv.text(PAD + 14, box_y + 28.0, s, 22.0, TEXT);
-        cv.text(PAD, box_y + 84.0, "e.g. --config-id EDEV_00_01_00_00  or  --fresh", 19.0, DIM);
+        cv.text(PAD, box_y + 84.0, "e.g. --config-id EDEV_00_01_00_00  --fresh  SL_NO_INTERNET=1 (settings: NAME=value)", 19.0, DIM);
         self.kb.draw(cv, h - kb_h, w, kb_h);
     }
 
@@ -770,6 +774,11 @@ impl Setup {
                     Field::Kbd => {
                         let on = !has_flag(&self.machine, "--kbd");
                         set_flag(&mut self.machine, "--kbd", on);
+                        Action::Redraw
+                    }
+                    Field::Old => {
+                        let on = !has_flag(&self.machine, "SL_OLD=all");
+                        set_flag(&mut self.machine, "SL_OLD=all", on);
                         Action::Redraw
                     }
                     Field::Extra => {

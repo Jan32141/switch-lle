@@ -1531,6 +1531,15 @@ fn real_main() -> ExitCode {
 /// The emulator with these command line arguments (the Android app calls
 /// this with the arguments from its settings file).
 pub fn run_with_args(args: Vec<String>) -> ExitCode {
+    // NAME=value arguments (SL_OLD=all, ...) are environment settings, for
+    // where there is no shell to set them (the Android app's options).
+    let (env, args): (Vec<String>, Vec<String>) = args.into_iter().partition(|a| {
+        a.split_once('=').is_some_and(|(k, _)| k.starts_with("SL_") && k.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
+    });
+    for e in env {
+        let (k, v) = e.split_once('=').unwrap_or_default();
+        std::env::set_var(k, v);
+    }
     install_sigint_handler();
     switch_lle::hostprof::start();
     let default_hook = std::panic::take_hook();
