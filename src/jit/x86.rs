@@ -502,6 +502,21 @@ impl Emitter {
         self.modrm(3, if signed { 5 } else { 4 }, src);
     }
 
+    /// psrlw / psrld / psrlq xmm, imm8 (`op` 71 / 72 / 73)
+    pub fn psrl_ri(&mut self, op: u8, xmm: u8, imm: u8) {
+        self.sse_rr(0x66, op, 2, xmm);
+        self.b(imm);
+    }
+
+    /// movq xmm, r64 (upper half zeroed)
+    pub fn movq_xr(&mut self, xmm: u8, src: u8) {
+        self.b(0x66);
+        self.rex(true, xmm, 0, src, false);
+        self.b(0x0f);
+        self.b(0x6e);
+        self.modrm(3, xmm, src);
+    }
+
     /// movq xmm, xmm (upper half zeroed)
     pub fn movq_rr(&mut self, dst: u8, src: u8) {
         self.sse_rr(0xf3, 0x7e, dst, src);

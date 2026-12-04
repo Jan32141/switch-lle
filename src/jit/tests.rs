@@ -852,3 +852,62 @@ fn a_tracepoint_placed_later_fires_in_translated_code() {
     crate::cpu::a64::svcstate::remove_tracepoint(base + 4);
     assert!(m.cores[0].tracepoint_hits > 0, "the tracepoint never fired");
 }
+
+/// SIMD instructions translated since the lleix/BusyBox profile: vector
+/// compares (registers and zero), DUP, BSL/BIT/BIF, LD1/ST1 (multiple).
+fn random_simd_more(rng: &mut Rng) -> u32 {
+    let v = |rng: &mut Rng| rng.below(32);
+    let q = rng.below(2);
+    let size = if q == 1 { rng.below(4) } else { rng.below(3) };
+    match rng.below(7) {
+        // CMGT / CMGE / CMHI / CMHS / CMEQ / CMTST (register)
+        0 => {
+            let (u, op) = [(0, 0b00110), (0, 0b00111), (1, 0b00110), (1, 0b00111), (1, 0b10001), (0, 0b10001)][rng.below(6) as usize];
+            0x0e20_0400 | q << 30 | u << 29 | size << 22 | v(rng) << 16 | op << 11 | v(rng) << 5 | v(rng)
+        }
+        // CMGT / CMGE / CMEQ / CMLE / CMLT #0
+        1 => {
+            let (u, op) = [(0, 0b01000), (1, 0b01000), (0, 0b01001), (1, 0b01001), (0, 0b01010)][rng.below(5) as usize];
+            0x0e20_0800 | q << 30 | u << 29 | size << 22 | op << 12 | v(rng) << 5 | v(rng)
+        }
+        // DUP (general) / DUP (element)
+        2 | 3 => {
+            let sz = if q == 1 { rng.below(4) } else { rng.below(3) };
+            let imm5 = (1 << sz) | (rng.below(16 >> sz) << (sz + 1)) & 0x1f;
+            let base = if rng.below(2) == 0 { 0x0e00_0c00 } else { 0x0e00_0400 };
+            base | q << 30 | imm5 << 16 | rng.below(31) << 5 | v(rng)
+        }
+        // BSL / BIT / BIF
+        4 => 0x2e20_1c00 | q << 30 | (1 + rng.below(3)) << 22 | v(rng) << 16 | v(rng) << 5 | v(rng),
+        // LD1 / ST1 {1-4 registers}, no offset or post-index (immediate / register)
+        5 => {
+            let op = [0b0111, 0b1010, 0b0110, 0b0010][rng.below(4) as usize];
+            let rn = [0, 1, 2, 3, 31][rng.below(5) as usize];
+            let (post, rm) = match rng.below(3) {
+                0 => (0, 0),
+                1 => (1, 31),
+                _ => (1, 4 + rng.below(4)),
+            };
+            0x0c00_0000 | q << 30 | post << 23 | rng.below(2) << 22 | rm << 16 | op << 12 | rng.below(4) << 10 | rn << 5 | v(rng)
+        }
+        // SHRN / SHRN2
+        6 if rng.below(3) != 0 => {
+            let immh = [1, 2 | rng.below(2), 4 | rng.below(4)][rng.below(3) as usize];
+            0x0f00_8400 | q << 30 | immh << 19 | rng.below(8) << 16 | v(rng) << 5 | v(rng)
+        }
+        // FABS / FNEG (scalar)
+        6 if rng.below(2) == 0 => [0x1e20_c000, 0x1e21_4000][rng.below(2) as usize] | rng.below(2) << 22 | v(rng) << 5 | v(rng),
+        _ => 0x8b00_0000 | rng.below(31) << 16 | rng.below(31) << 5 | (8 + rng.below(23)),
+    }
+}
+
+#[test]
+fn a64_more_simd_matches_interpreter() {
+    for seed in 1..3000u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(29));
+        let n = 2 + rng.below(24);
+        let mut code: Vec<u32> = (0..n).map(|_| random_simd_more(&mut rng)).collect();
+        code.push(A64_HLT);
+        a64_compare(&code, seed, true);
+    }
+}

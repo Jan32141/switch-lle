@@ -922,6 +922,9 @@ impl Translator<'_> {
     /// SIMD&FP loads/stores with an immediate offset: LDP/STP (S, D, Q),
     /// LDR/STR (unsigned offset), LDUR/STUR and pre/post-indexed forms.
     fn ldst_simd(&mut self, i: u32, pc: u64, idx: u32) -> Option<Flow> {
+        if i & 0xbfbf_0000 == 0x0c00_0000 || i & 0xbfa0_0000 == 0x0c80_0000 {
+            return self.ld1_multiple(i, pc, idx);
+        }
         let (rt, rn) = (bits(i, 4, 0), bits(i, 9, 5));
         let (size, pair, load, imm, wbmode, rt2): (u32, bool, bool, i64, u32, u32);
         if i & 0x3e00_0000 == 0x2c00_0000 {
@@ -1011,6 +1014,61 @@ impl Translator<'_> {
             self.st(rn, RSI, true, true);
         }
         // (The FP guard, when taken, skips the host TLB fill.)
+        self.slow_path(slow, vec![guard], !load as u32, i, pc, idx);
+        Some(Flow::Continue)
+    }
+
+    /// LD1 / ST1 (multiple structures) with one to four registers, no
+    /// offset or post-indexed: consecutive registers to or from contiguous
+    /// memory (the element size does not matter for these).
+    fn ld1_multiple(&mut self, i: u32, pc: u64, idx: u32) -> Option<Flow> {
+        let nregs = match bits(i, 15, 12) {
+            0b0111 => 1,
+            0b1010 => 2,
+            0b0110 => 3,
+            0b0010 => 4,
+            _ => return None,
+        };
+        let (q, load, post) = (bit(i, 30), bit(i, 22), bit(i, 23));
+        let (rt, rn, rm) = (bits(i, 4, 0), bits(i, 9, 5), bits(i, 20, 16));
+        let rbytes: u32 = if q { 16 } else { 8 };
+        let span = nregs * rbytes;
+        let vr = |r: u32| OFF_VREG + 16 * r as i32;
+        let guard = self.fp_guard();
+        self.ld(RSI, rn, true);
+        let slow = self.fast_access(span, !load);
+        for k in 0..nregs {
+            let r = (rt + k) % 32;
+            let o = (k * rbytes) as i32;
+            let e = &mut self.e;
+            match (load, q) {
+                (true, true) => {
+                    e.movdqu_load(XMM0, RAX, o);
+                    e.movdqu_store(RBX, vr(r), XMM0);
+                }
+                (true, false) => {
+                    e.movq_load(XMM0, RAX, o); // upper half cleared
+                    e.movdqu_store(RBX, vr(r), XMM0);
+                }
+                (false, true) => {
+                    e.movdqu_load(XMM0, RBX, vr(r));
+                    e.movdqu_store(RAX, o, XMM0);
+                }
+                (false, false) => {
+                    e.load64(RCX, RBX, vr(r));
+                    e.store64(RAX, o, RCX);
+                }
+            }
+        }
+        if post {
+            if rm == 31 {
+                self.e.alu_ri64(Alu::Add, RSI, span as i32);
+            } else {
+                self.ld(RCX, rm, false);
+                self.e.alu_rr64(Alu::Add, RSI, RCX);
+            }
+            self.st(rn, RSI, true, true);
+        }
         self.slow_path(slow, vec![guard], !load as u32, i, pc, idx);
         Some(Flow::Continue)
     }
@@ -1400,6 +1458,14 @@ impl Translator<'_> {
             Ins,
             Umov,
             Rev32,
+            /// CMGT / CMGE / CMHI / CMHS / CMEQ / CMTST (registers)
+            Cmp(u32, u32),
+            /// CMGT / CMGE / CMEQ / CMLE / CMLT against zero
+            CmpZero(u32, u32),
+            /// DUP from a general register (false) or an element (true)
+            Dup(bool),
+            /// BSL / BIT / BIF
+            Bsl(u32),
         }
         // SQRSHRN / SQRSHRN2 Vd.2S/4S, Vn.2D, #shift: each 64-bit element
         // shifted right with rounding, narrowed to 32 bits. Only when
@@ -1443,6 +1509,55 @@ impl Translator<'_> {
             }
             self.interp(i, pc, idx, false);
             self.e.bind(done);
+            return Some(Flow::Continue);
+        }
+        // SHRN / SHRN2: each element shifted right, the low half kept
+        // (pshufb gathers it), into the lower (SHRN) or upper half (SHRN2,
+        // the lower kept) of Vd.
+        if i & 0xbf80_fc00 == 0x0f00_8400 && bits(i, 22, 19) != 0 && bits(i, 22, 22) == 0 && host_ssse3() {
+            let immh = bits(i, 22, 19);
+            let esize = 8u32 << (31 - immh.leading_zeros()); // narrow element bits
+            let shift = (2 * esize - bits(i, 22, 16)) as u8;
+            static GATHER: [[u8; 16]; 3] = [
+                [0, 2, 4, 6, 8, 10, 12, 14, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+                [0, 1, 4, 5, 8, 9, 12, 13, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+                [0, 1, 2, 3, 8, 9, 10, 11, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+            ];
+            let k = (esize / 16) as usize; // 8 -> 0, 16 -> 1, 32 -> 2
+            let slow = self.fp_guard();
+            let e = &mut self.e;
+            e.movdqu_load(XMM0, RBX, v(rn));
+            e.psrl_ri([0x71, 0x72, 0x73][k], XMM0, shift);
+            e.mov_ri64(RAX, GATHER[k].as_ptr() as u64);
+            e.movdqu_load(XMM1, RAX, 0);
+            e.sse38_rr(0x00, XMM0, XMM1); // pshufb
+            if q {
+                e.movq_store(RBX, v(rd) + 8, XMM0);
+            } else {
+                e.movdqu_store(RBX, v(rd), XMM0);
+            }
+            self.fp_tail(slow, i, pc, idx);
+            return Some(Flow::Continue);
+        }
+        // FABS / FNEG (scalar, S or D): the sign bit cleared or flipped,
+        // the rest of Vd cleared.
+        if matches!(i & 0xff3f_fc00, 0x1e20_c000 | 0x1e21_4000) && bits(i, 23, 22) <= 1 {
+            let dbl = bit(i, 22);
+            let slow = self.fp_guard();
+            let e = &mut self.e;
+            e.load_sized(RAX, RBX, v(rn), if dbl { 8 } else { 4 }, 0);
+            let sign: u64 = if dbl { 1 << 63 } else { 1 << 31 };
+            if bit(i, 16) {
+                e.mov_ri64(RCX, sign);
+                e.alu_rr64(Alu::Xor, RAX, RCX);
+            } else {
+                e.mov_ri64(RCX, !sign & if dbl { u64::MAX } else { 0xffff_ffff });
+                e.alu_rr64(Alu::And, RAX, RCX);
+            }
+            e.store64(RBX, v(rd), RAX);
+            e.alu_rr(Alu::Xor, RCX, RCX);
+            e.store64(RBX, v(rd) + 8, RCX);
+            self.fp_tail(slow, i, pc, idx);
             return Some(Flow::Continue);
         }
         // SMULL / UMULL (2) by element, 32-bit elements: Vd.2D = Vn.2S
@@ -1658,6 +1773,16 @@ impl Translator<'_> {
             Op::Umov
         } else if i & 0xbffffc00 == 0x2e20_0800 && host_ssse3() {
             Op::Rev32
+        } else if let Some(k) = cmp_kind(i).filter(|_| bits(i, 23, 22) < 3 || (q && host_sse42())) {
+            Op::Cmp(k, bits(i, 23, 22))
+        } else if let Some(k) = cmpz_kind(i).filter(|_| bits(i, 23, 22) < 3 || (q && host_sse42())) {
+            Op::CmpZero(k, bits(i, 23, 22))
+        } else if i & 0xbfe0_fc00 == 0x0e00_0c00 && bits(i, 19, 16) != 0 && (bits(i, 20, 16) & 0xf == 8) <= q {
+            Op::Dup(false)
+        } else if i & 0xbfe0_fc00 == 0x0e00_0400 && bits(i, 19, 16) != 0 && (bits(i, 20, 16) & 0xf == 8) <= q {
+            Op::Dup(true)
+        } else if i & 0xbf20_fc00 == 0x2e20_1c00 && bits(i, 23, 22) != 0 {
+            Op::Bsl(bits(i, 23, 22))
         } else if i & 0xff20_8c00 == 0x5e00_0000 && bits(i, 14, 12) != 7 {
             Op::Sha(true)
         } else if i & 0xff3e_0c00 == 0x5e28_0800 && bits(i, 16, 12) <= 2 {
@@ -1733,6 +1858,119 @@ impl Translator<'_> {
                 e.pop_rr(opc, XMM0, XMM1);
             }
             Op::Sha(_) | Op::Ins | Op::Umov => unreachable!(),
+            Op::Cmp(kind, size) => {
+                e.movdqu_load(XMM0, RBX, v(rn));
+                e.movdqu_load(XMM1, RBX, v(rm));
+                let eq = [0x74, 0x75, 0x76, 0][size as usize];
+                let gt = [0x64, 0x65, 0x66, 0][size as usize];
+                // pcmpeq / pcmpgt of the size (64-bit: SSE4.1 / 4.2)
+                let peq = |e: &mut Emitter, d: u8, s: u8| if size == 3 { e.sse38_rr(0x29, d, s) } else { e.pop_rr(eq, d, s) };
+                let pgt = |e: &mut Emitter, d: u8, s: u8| if size == 3 { e.sse38_rr(0x37, d, s) } else { e.pop_rr(gt, d, s) };
+                let ones = |e: &mut Emitter, x: u8| e.pop_rr(0x76, x, x);
+                if kind >= 2 && kind <= 3 {
+                    // unsigned: flip the sign bits, then compare signed
+                    e.mov_ri64(RAX, SIGN_BITS[size as usize]);
+                    e.movq_xr(2, RAX);
+                    e.pop_rr(0x6c, 2, 2); // punpcklqdq
+                    e.pop_rr(0xef, XMM0, 2);
+                    e.pop_rr(0xef, XMM1, 2);
+                }
+                match kind {
+                    0 | 2 => pgt(e, XMM0, XMM1), // n > m
+                    1 | 3 => {
+                        // n >= m: !(m > n)
+                        pgt(e, XMM1, XMM0);
+                        ones(e, XMM0);
+                        e.pop_rr(0xef, XMM0, XMM1);
+                    }
+                    4 => peq(e, XMM0, XMM1), // CMEQ
+                    _ => {
+                        // CMTST: (n & m) != 0
+                        e.pop_rr(0xdb, XMM0, XMM1);
+                        e.pop_rr(0xef, XMM1, XMM1);
+                        peq(e, XMM0, XMM1);
+                        ones(e, XMM1);
+                        e.pop_rr(0xef, XMM0, XMM1);
+                    }
+                }
+            }
+            Op::CmpZero(kind, size) => {
+                let eq = [0x74, 0x75, 0x76, 0][size as usize];
+                let gt = [0x64, 0x65, 0x66, 0][size as usize];
+                let peq = |e: &mut Emitter, d: u8, s: u8| if size == 3 { e.sse38_rr(0x29, d, s) } else { e.pop_rr(eq, d, s) };
+                let pgt = |e: &mut Emitter, d: u8, s: u8| if size == 3 { e.sse38_rr(0x37, d, s) } else { e.pop_rr(gt, d, s) };
+                e.movdqu_load(XMM1, RBX, v(rn));
+                e.pop_rr(0xef, XMM0, XMM0); // zero
+                match kind {
+                    0 => {
+                        // n > 0
+                        pgt(e, XMM1, XMM0);
+                        e.sse_rr(0x66, 0x6f, XMM0, XMM1);
+                    }
+                    1 => {
+                        // n >= 0: !(0 > n)
+                        pgt(e, XMM0, XMM1);
+                        e.pop_rr(0x76, XMM1, XMM1);
+                        e.pop_rr(0xef, XMM0, XMM1);
+                    }
+                    2 => peq(e, XMM0, XMM1), // n == 0
+                    3 => {
+                        // n <= 0: !(n > 0)
+                        pgt(e, XMM1, XMM0);
+                        e.pop_rr(0x76, XMM0, XMM0);
+                        e.pop_rr(0xef, XMM0, XMM1);
+                    }
+                    _ => pgt(e, XMM0, XMM1), // n < 0: 0 > n
+                }
+            }
+            Op::Dup(elem) => {
+                let imm5 = bits(i, 20, 16);
+                let sz = imm5.trailing_zeros();
+                if elem {
+                    let off = (imm5 >> (sz + 1)) as i32 * (1 << sz);
+                    e.load_sized(RAX, RBX, v(rn) + off, (1u32 << sz) as u8, 0);
+                } else {
+                    self.ld(RAX, rn, false);
+                    if sz < 3 {
+                        self.e.mov_rr(RAX, RAX); // 32 bits
+                    }
+                }
+                let e = &mut self.e;
+                if sz < 3 {
+                    if sz < 2 {
+                        e.alu_ri(Alu::And, RAX, if sz == 0 { 0xff } else { 0xffff });
+                    }
+                    e.mov_ri64(RCX, [0x0101_0101_0101_0101, 0x0001_0001_0001_0001, 0x0000_0001_0000_0001][sz as usize]);
+                    e.imul_rr64(RAX, RCX);
+                }
+                e.movq_xr(XMM0, RAX);
+                e.pop_rr(0x6c, XMM0, XMM0); // punpcklqdq: both halves
+            }
+            Op::Bsl(opc) => {
+                e.movdqu_load(XMM0, RBX, v(rd));
+                e.movdqu_load(XMM1, RBX, v(rn));
+                e.movdqu_load(2, RBX, v(rm));
+                match opc {
+                    1 => {
+                        // BSL: m ^ ((m ^ n) & d)
+                        e.pop_rr(0xef, XMM1, 2);
+                        e.pop_rr(0xdb, XMM0, XMM1);
+                        e.pop_rr(0xef, XMM0, 2);
+                    }
+                    2 => {
+                        // BIT: d ^ ((d ^ n) & m)
+                        e.pop_rr(0xef, XMM1, XMM0);
+                        e.pop_rr(0xdb, XMM1, 2);
+                        e.pop_rr(0xef, XMM0, XMM1);
+                    }
+                    _ => {
+                        // BIF: d ^ ((d ^ n) & !m)
+                        e.pop_rr(0xef, XMM1, XMM0);
+                        e.pop_rr(0xdf, 2, XMM1); // pandn: !m & (d ^ n)
+                        e.pop_rr(0xef, XMM0, 2);
+                    }
+                }
+            }
             Op::Rev32 => {
                 // Bytes within each 32-bit word reversed (pshufb).
                 static MASK: [u8; 16] = [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12];
@@ -2565,6 +2803,46 @@ pub fn compile(core: &Core, bus: &mut Bus, pc: u64, pa: u64, cells: &mut LinkCel
         }
     }
     Compiled { code: t.finish(), len: n }
+}
+
+/// Each element's sign bit, by element size (for unsigned compares).
+const SIGN_BITS: [u64; 4] = [0x8080_8080_8080_8080, 0x8000_8000_8000_8000, 0x8000_0000_8000_0000, 0x8000_0000_0000_0000];
+
+/// Vector compares of two registers: 0 CMGT, 1 CMGE, 2 CMHI, 3 CMHS,
+/// 4 CMEQ, 5 CMTST.
+fn cmp_kind(i: u32) -> Option<u32> {
+    if i & 0x9f20_0400 != 0x0e20_0400 {
+        return None;
+    }
+    Some(match (bit(i, 29), bits(i, 15, 11)) {
+        (false, 0b00110) => 0,
+        (false, 0b00111) => 1,
+        (true, 0b00110) => 2,
+        (true, 0b00111) => 3,
+        (true, 0b10001) => 4,
+        (false, 0b10001) => 5,
+        _ => return None,
+    })
+}
+
+/// Vector compares with zero: 0 CMGT, 1 CMGE, 2 CMEQ, 3 CMLE, 4 CMLT.
+fn cmpz_kind(i: u32) -> Option<u32> {
+    if i & 0x9f3e_0c00 != 0x0e20_0800 {
+        return None;
+    }
+    Some(match (bit(i, 29), bits(i, 16, 12)) {
+        (false, 0b01000) => 0,
+        (true, 0b01000) => 1,
+        (false, 0b01001) => 2,
+        (true, 0b01001) => 3,
+        (false, 0b01010) => 4,
+        _ => return None,
+    })
+}
+
+fn host_sse42() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| std::arch::is_x86_feature_detected!("sse4.2"))
 }
 
 /// SL_JIT_SIMD=0 leaves all SIMD instructions to the interpreter.
