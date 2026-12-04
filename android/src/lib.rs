@@ -334,7 +334,24 @@ struct Ui {
 // Lock order: the emulator's surface (window::android), then UI, then WINDOW.
 static UI: Mutex<Option<Ui>> = Mutex::new(None);
 
-struct WinPtr(Ptr);
+/// The window, its real size (ANativeWindow_getWidth reports the buffer
+/// size once that is set) and the buffer size last set.
+struct WinPtr {
+    p: Ptr,
+    w: i32,
+    h: i32,
+    geom: (usize, usize),
+}
+
+impl WinPtr {
+    fn new(p: Ptr) -> WinPtr {
+        // SAFETY: an acquired window; 0×0 goes back to the window's size.
+        unsafe {
+            ANativeWindow_setBuffersGeometry(p, 0, 0, WINDOW_FORMAT_RGBX_8888);
+            WinPtr { p, w: ANativeWindow_getWidth(p).max(1), h: ANativeWindow_getHeight(p).max(1), geom: (0, 0) }
+        }
+    }
+}
 // SAFETY: ANativeWindow may be used from any thread; WINDOW serialises it.
 unsafe impl Send for WinPtr {}
 static WINDOW: Mutex<Option<WinPtr>> = Mutex::new(None);
@@ -344,10 +361,14 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Show an RGB image of `bw`×`bh`; Android scales it to the window.
-fn blit(w: Ptr, bw: usize, bh: usize, rgb: &[u8]) {
+fn blit(win: &mut WinPtr, bw: usize, bh: usize, rgb: &[u8]) {
+    let w = win.p;
     // SAFETY: the window is acquired while it is in WINDOW (locked here).
     unsafe {
-        ANativeWindow_setBuffersGeometry(w, bw as i32, bh as i32, WINDOW_FORMAT_RGBX_8888);
+        if win.geom != (bw, bh) {
+            ANativeWindow_setBuffersGeometry(w, bw as i32, bh as i32, WINDOW_FORMAT_RGBX_8888);
+            win.geom = (bw, bh);
+        }
         let mut b = WindowBuffer { width: 0, height: 0, stride: 0, format: 0, bits: std::ptr::null_mut(), reserved: [0; 6] };
         if ANativeWindow_lock(w, &mut b, std::ptr::null_mut()) != 0 {
             return; // not ready (being resized): skip this frame
@@ -356,9 +377,8 @@ fn blit(w: Ptr, bw: usize, bh: usize, rgb: &[u8]) {
         let cols = (b.width.max(0) as usize).min(bw);
         for y in 0..rows {
             let line = std::slice::from_raw_parts_mut(b.bits.add(y * b.stride as usize * 4) as *mut u32, cols);
-            let src = &rgb[y * bw * 3..];
-            for (x, px) in line.iter_mut().enumerate() {
-                let p = &src[x * 3..x * 3 + 3];
+            let src = &rgb[y * bw * 3..(y * bw + cols) * 3];
+            for (px, p) in line.iter_mut().zip(src.chunks_exact(3)) {
                 // RGBX in memory: R first.
                 *px = p[0] as u32 | (p[1] as u32) << 8 | (p[2] as u32) << 16 | 0xff00_0000;
             }
@@ -369,10 +389,9 @@ fn blit(w: Ptr, bw: usize, bh: usize, rgb: &[u8]) {
 
 /// Draw the setup, or the emulator's last picture with the keyboard.
 fn render(ui: &mut Ui) {
-    let wg = lock(&WINDOW);
-    let Some(w) = wg.as_ref() else { return };
-    // SAFETY: as in blit.
-    let (ww, wh) = unsafe { (ANativeWindow_getWidth(w.0).max(1), ANativeWindow_getHeight(w.0).max(1)) };
+    let mut wg = lock(&WINDOW);
+    let Some(w) = wg.as_mut() else { return };
+    let (ww, wh) = (w.w, w.h);
     let wide = |h: usize, min: usize| ((h as i64 * ww as i64 / wh as i64) as usize).max(min);
     let mut lay = Layout { win_w: ww, win_h: wh, ..Layout::default() };
     let buf = match ui.mode {
@@ -416,14 +435,41 @@ fn render(ui: &mut Ui) {
             buf
         }
     };
-    blit(w.0, lay.buf_w, lay.buf_h, &buf);
+    blit(w, lay.buf_w, lay.buf_h, &buf);
     ui.lay = lay;
 }
 
-fn redraw() {
-    if let Some(ui) = lock(&UI).as_mut() {
-        render(ui);
+static DIRTY: Mutex<bool> = Mutex::new(false);
+static WAKE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Draw soon, on the draw thread: input is handled at once and as many
+/// changes as come in meanwhile are drawn together (drawing on the input
+/// thread fell seconds behind a moving finger).
+fn request_redraw() {
+    *lock(&DIRTY) = true;
+    WAKE.notify_one();
+}
+
+fn draw_thread() {
+    loop {
+        {
+            let mut d = lock(&DIRTY);
+            while !*d {
+                d = WAKE.wait(d).unwrap_or_else(|e| e.into_inner());
+            }
+            *d = false;
+        }
+        if let Some(ui) = lock(&UI).as_mut() {
+            // The emulator draws its own frames (with the keyboard).
+            if ui.mode == Mode::Setup || ui.fw != 0 {
+                render(ui);
+            }
+        }
     }
+}
+
+fn redraw() {
+    request_redraw();
 }
 
 /// The emulator's window: keeps the picture and draws it with the rest.
@@ -446,9 +492,9 @@ impl win::Surface for Forward {
 extern "C" fn on_window_created(_a: Act, w: Ptr) {
     // SAFETY: Android passes a valid window.
     unsafe { ANativeWindow_acquire(w) };
-    if let Some(old) = lock(&WINDOW).replace(WinPtr(w)) {
+    if let Some(old) = lock(&WINDOW).replace(WinPtr::new(w)) {
         // SAFETY: acquired when it was stored.
-        unsafe { ANativeWindow_release(old.0) };
+        unsafe { ANativeWindow_release(old.p) };
     }
     redraw();
 }
@@ -457,8 +503,16 @@ extern "C" fn on_window_destroyed(_a: Act, _w: Ptr) {
     // Waits for a frame being drawn; the window must not be used after.
     if let Some(old) = lock(&WINDOW).take() {
         // SAFETY: acquired when it was stored.
-        unsafe { ANativeWindow_release(old.0) };
+        unsafe { ANativeWindow_release(old.p) };
     }
+}
+
+extern "C" fn on_window_resized(_a: Act, w: Ptr) {
+    if let Some(win) = lock(&WINDOW).as_mut().filter(|x| x.p == w) {
+        let p = win.p;
+        *win = WinPtr::new(p);
+    }
+    redraw();
 }
 
 extern "C" fn on_window_changed(_a: Act, _w: Ptr) {
@@ -472,11 +526,9 @@ extern "C" fn on_focus_changed(_a: Act, focused: i32) {
     // Back from the settings: access may have been granted.
     let ok = storage_allowed();
     if let Some(ui) = lock(&UI).as_mut() {
-        if ui.setup.storage_ok != ok {
-            ui.setup.storage_ok = ok;
-        }
-        render(ui);
+        ui.setup.storage_ok = ok;
     }
+    request_redraw();
 }
 
 // ---------------------------------------------------------------- input
@@ -499,7 +551,7 @@ fn touch(action: i32, x: f32, y: f32) {
     match ui.mode {
         Mode::Setup => match ui.setup.touch(t, l.buf_w, l.buf_h) {
             Action::None => {}
-            Action::Redraw => render(ui),
+            Action::Redraw => request_redraw(),
             Action::RequestStorage => request_storage(),
             Action::Start(args) => {
                 let _ = std::fs::write(ui.dir.join("machine.cfg"), ui.setup.machine.to_cfg());
@@ -524,7 +576,7 @@ fn touch(action: i32, x: f32, y: f32) {
                 Target::Toggle => {
                     if let Touch::Up(..) = t {
                         ui.kb_visible = !ui.kb_visible;
-                        render(ui);
+                        request_redraw();
                     }
                 }
                 Target::Keyboard => {
@@ -539,7 +591,7 @@ fn touch(action: i32, x: f32, y: f32) {
                         Some(KeyOut::Hide) => ui.kb_visible = false,
                         None => {}
                     }
-                    render(ui);
+                    request_redraw();
                 }
                 Target::Picture => {
                     let (px, py) = (bx - l.x0 as i32, by);
@@ -574,7 +626,7 @@ fn back(down: bool) -> bool {
         Mode::Emulator => false,
     };
     if used {
-        render(ui);
+        request_redraw();
     }
     ui.back_down = used;
     used
@@ -731,6 +783,8 @@ fn init(dir: std::path::PathBuf) {
     });
     win::use_app_surface();
     win::set_surface(Some(Box::new(Forward)));
+    std::thread::Builder::new().name("draw".into()).spawn(draw_thread).ok();
+    request_redraw();
 }
 
 fn run_emulator(args: Vec<String>) {
@@ -766,7 +820,7 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(a: Act, _state: Ptr, _len: usi
     let cb = &mut *(*a).callbacks;
     cb.on_native_window_created = Some(on_window_created);
     cb.on_native_window_destroyed = Some(on_window_destroyed);
-    cb.on_native_window_resized = Some(on_window_changed);
+    cb.on_native_window_resized = Some(on_window_resized);
     cb.on_native_window_redraw_needed = Some(on_window_changed);
     cb.on_window_focus_changed = Some(on_focus_changed);
     cb.on_input_queue_created = Some(on_input_created);

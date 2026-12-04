@@ -59,7 +59,7 @@ pub(crate) fn font() -> Option<&'static fontdue::Font> {
             paths.extend(["segoeui.ttf", "seguisb.ttf", "arial.ttf"].map(|f| fonts.clone() + f));
         }
         for pattern in ["sans-serif:style=Medium", "sans-serif"] {
-            if cfg!(windows) {
+            if cfg!(windows) || cfg!(target_os = "android") {
                 break;
             }
             if let Ok(out) = std::process::Command::new("fc-match").args(["-f", "%{file}", pattern]).output() {
@@ -150,6 +150,21 @@ fn button() -> (usize, usize) {
 fn menu_rect(n: usize) -> (usize, usize, usize, usize) {
     let (x0, _) = button();
     (x0, x0 + MENU_W, HEIGHT + 6, HEIGHT + 6 + 2 * MENU_PAD + n * ROW)
+}
+
+/// A rasterized glyph, kept: (metrics, coverage).
+type Glyph = std::sync::Arc<(fontdue::Metrics, Vec<u8>)>;
+
+/// `f.rasterize(ch, px)`, done once per character and size.
+fn glyph_cached(f: &fontdue::Font, ch: char, px: f32) -> Glyph {
+    use std::collections::HashMap;
+    static CACHE: std::sync::Mutex<Option<HashMap<(char, u32), Glyph>>> = std::sync::Mutex::new(None);
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = c.get_or_insert_with(HashMap::new);
+    if map.len() > 4096 {
+        map.clear();
+    }
+    map.entry((ch, px.to_bits())).or_insert_with(|| std::sync::Arc::new(f.rasterize(ch, px))).clone()
 }
 
 pub(crate) struct Canvas<'a> {
@@ -252,7 +267,8 @@ impl Canvas<'_> {
         let baseline = cy + cap / 2.0;
         let mut pen = x as f32;
         for ch in s.chars() {
-            let (m, cov) = f.rasterize(ch, px);
+            let g = glyph_cached(f, ch, px);
+            let (m, cov) = (&g.0, &g.1);
             let left = (pen + m.xmin as f32).round() as i32;
             let top = (baseline - m.height as f32 - m.ymin as f32).round() as i32;
             for gy in 0..m.height {
