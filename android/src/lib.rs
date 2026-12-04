@@ -348,7 +348,10 @@ impl WinPtr {
         // SAFETY: an acquired window; 0×0 goes back to the window's size.
         unsafe {
             ANativeWindow_setBuffersGeometry(p, 0, 0, WINDOW_FORMAT_RGBX_8888);
-            WinPtr { p, w: ANativeWindow_getWidth(p).max(1), h: ANativeWindow_getHeight(p).max(1), geom: (0, 0) }
+            let (w, h) = (ANativeWindow_getWidth(p).max(1), ANativeWindow_getHeight(p).max(1));
+            WIN_SIZE.store((w as u64) << 32 | h as u32 as u64, Ordering::SeqCst);
+            eprintln!("[app] window {}x{}", w, h);
+            WinPtr { p, w, h, geom: (0, 0) }
         }
     }
 }
@@ -388,10 +391,25 @@ fn blit(win: &mut WinPtr, bw: usize, bh: usize, rgb: &[u8]) {
 }
 
 /// Draw the setup, or the emulator's last picture with the keyboard.
-fn render(ui: &mut Ui) {
-    let mut wg = lock(&WINDOW);
-    let Some(w) = wg.as_mut() else { return };
-    let (ww, wh) = (w.w, w.h);
+/// The window's real size (w << 32 | h), 0 without a window.
+static WIN_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Log what took long (to log.txt): `what` took since `t`.
+fn slow(what: &str, t: std::time::Instant) {
+    let d = t.elapsed();
+    if d.as_millis() >= 40 {
+        eprintln!("[app] slow: {} took {} ms", what, d.as_millis());
+    }
+}
+
+/// Picture the setup, or the emulator's last picture with the keyboard
+/// (with the UI locked; shown by `show` after, without it).
+fn render(ui: &mut Ui) -> Option<(Vec<u8>, Layout)> {
+    let size = WIN_SIZE.load(Ordering::SeqCst);
+    if size == 0 {
+        return None;
+    }
+    let (ww, wh) = ((size >> 32) as i32, size as u32 as i32);
     let wide = |h: usize, min: usize| ((h as i64 * ww as i64 / wh as i64) as usize).max(min);
     let mut lay = Layout { win_w: ww, win_h: wh, ..Layout::default() };
     let buf = match ui.mode {
@@ -404,7 +422,7 @@ fn render(ui: &mut Ui) {
         }
         Mode::Emulator => {
             if ui.fw == 0 {
-                return;
+                return None;
             }
             let (fw, fh) = (ui.fw, ui.fh);
             let kb_h = if ui.kb_visible { Keyboard::HEIGHT } else { 0 };
@@ -435,8 +453,18 @@ fn render(ui: &mut Ui) {
             buf
         }
     };
-    blit(w, lay.buf_w, lay.buf_h, &buf);
     ui.lay = lay;
+    Some((buf, lay))
+}
+
+/// Show a picture from `render`.
+fn show(r: Option<(Vec<u8>, Layout)>) {
+    let Some((buf, lay)) = r else { return };
+    let t = std::time::Instant::now();
+    if let Some(w) = lock(&WINDOW).as_mut() {
+        blit(w, lay.buf_w, lay.buf_h, &buf);
+    }
+    slow("showing a picture", t);
 }
 
 static DIRTY: Mutex<bool> = Mutex::new(false);
@@ -459,12 +487,10 @@ fn draw_thread() {
             }
             *d = false;
         }
-        if let Some(ui) = lock(&UI).as_mut() {
-            // The emulator draws its own frames (with the keyboard).
-            if ui.mode == Mode::Setup || ui.fw != 0 {
-                render(ui);
-            }
-        }
+        let t = std::time::Instant::now();
+        let r = lock(&UI).as_mut().and_then(render);
+        slow("drawing", t);
+        show(r);
     }
 }
 
@@ -477,14 +503,17 @@ struct Forward;
 
 impl win::Surface for Forward {
     fn present(&mut self, width: u32, height: u32, rgb: &[u8]) -> Result<(), String> {
-        if let Some(ui) = lock(&UI).as_mut() {
+        let r = lock(&UI).as_mut().and_then(|ui| {
             ui.frame.clear();
             ui.frame.extend_from_slice(rgb);
             (ui.fw, ui.fh) = (width as usize, height as usize);
             if ui.mode == Mode::Emulator {
-                render(ui);
+                render(ui)
+            } else {
+                None
             }
-        }
+        });
+        show(r);
         Ok(())
     }
 }
@@ -501,6 +530,7 @@ extern "C" fn on_window_created(_a: Act, w: Ptr) {
 
 extern "C" fn on_window_destroyed(_a: Act, _w: Ptr) {
     // Waits for a frame being drawn; the window must not be used after.
+    WIN_SIZE.store(0, Ordering::SeqCst);
     if let Some(old) = lock(&WINDOW).take() {
         // SAFETY: acquired when it was stored.
         unsafe { ANativeWindow_release(old.p) };
@@ -524,7 +554,9 @@ extern "C" fn on_focus_changed(_a: Act, focused: i32) {
         return;
     }
     // Back from the settings: access may have been granted.
+    let t = std::time::Instant::now();
     let ok = storage_allowed();
+    slow("asking for storage access", t);
     if let Some(ui) = lock(&UI).as_mut() {
         ui.setup.storage_ok = ok;
     }
@@ -534,7 +566,9 @@ extern "C" fn on_focus_changed(_a: Act, focused: i32) {
 // ---------------------------------------------------------------- input
 
 fn touch(action: i32, x: f32, y: f32) {
+    let t = std::time::Instant::now();
     let mut g = lock(&UI);
+    slow("waiting to handle a touch", t);
     let Some(ui) = g.as_mut() else { return };
     let l = ui.lay;
     if l.win_w == 0 || l.win_h == 0 {
@@ -552,7 +586,11 @@ fn touch(action: i32, x: f32, y: f32) {
         Mode::Setup => match ui.setup.touch(t, l.buf_w, l.buf_h) {
             Action::None => {}
             Action::Redraw => request_redraw(),
-            Action::RequestStorage => request_storage(),
+            Action::RequestStorage => {
+                // Not with the UI locked: the draw thread waits for it.
+                drop(g);
+                request_storage();
+            }
             Action::Start(args) => {
                 let _ = std::fs::write(ui.dir.join("machine.cfg"), ui.setup.machine.to_cfg());
                 ui.kbd = args.iter().any(|a| a == "--kbd");
