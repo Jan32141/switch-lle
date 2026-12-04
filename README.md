@@ -270,6 +270,27 @@ DISPLAY=:0 ./target/release/switch-lle rcm fusee.bin --sd sd.img ... --window
 * `--nand <dir>` loads partition files into RAM; on a phone a rawnand dump
   (`--rawnand`, read from storage as needed) is the better choice.
 
+### Android app (APK)
+
+`android/` builds switch-lle as an app, `switch-lle.apk` (64-bit ARM,
+Android 8.0+): a NativeActivity with no Java code that runs the same
+emulator, drawing into the app's own window (letterboxed, landscape) with
+the touchscreen as the Switch's touchscreen and the menu bar, and a
+hardware or Bluetooth keyboard as keys. Build it on Linux:
+
+```
+rustup target add aarch64-linux-android
+ANDROID_NDK=<ndk> BUILD_TOOLS=<sdk>/build-tools/34.0.0 ANDROID_JAR=<sdk>/platforms/android-34/android.jar android/build.sh
+adb install android/switch-lle.apk
+```
+
+The app reads its command line from `args.txt` in its folder on the
+phone's storage, `Android/data/org.switchlle/files/`, one argument per line,
+paths relative to that folder; the output goes to `log.txt` there. On the
+first start it writes an `args.txt` that boots lleix (bundled) with
+`--window --kbd`; put your own dumps in the folder (over USB) and edit it
+to run them. Closing the emulator closes the app.
+
 ### Machine manager
 
 `switch-lle-launcher` (built next to `switch-lle`) manages several consoles

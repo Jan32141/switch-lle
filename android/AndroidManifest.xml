@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.switchlle"
+    android:versionCode="1"
+    android:versionName="0.1">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <uses-feature android:glEsVersion="0x00020000" android:required="false" />
+    <application
+        android:label="switch-lle"
+        android:hasCode="false"
+        android:extractNativeLibs="true"
+        android:largeHeap="true">
+        <activity
+            android:name="android.app.NativeActivity"
+            android:exported="true"
+            android:label="switch-lle"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|smallestScreenSize|density"
+            android:launchMode="singleTask">
+            <meta-data android:name="android.app.lib_name" android:value="switchlle" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

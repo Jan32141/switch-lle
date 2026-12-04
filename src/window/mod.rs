@@ -1,4 +1,5 @@
-//! The emulator's window: X11 (and XWayland) on Unix, Win32 on Windows.
+//! The emulator's window: X11 (and XWayland) on Unix, Win32 on Windows,
+//! the app's own surface in the Android app.
 //! Both report the same events; key codes are X11 key codes (evdev + 8)
 //! on either.
 
@@ -31,8 +32,14 @@ pub mod keymap;
 
 #[cfg(unix)]
 mod x11;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 pub use x11::*;
+
+/// On Android: the app's own window (see android/), or X11 from Termux.
+#[cfg(target_os = "android")]
+pub mod android;
+#[cfg(target_os = "android")]
+pub use android::Window;
 
 #[cfg(windows)]
 mod win32;

@@ -1,0 +1,5 @@
+/target
+/build
+/debug.keystore
+/switch-lle.apk
+*.idsig

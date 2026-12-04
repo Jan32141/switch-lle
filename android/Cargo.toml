@@ -1,0 +1,21 @@
+# The Android app: switch-lle as an APK (see README.md here; build.sh).
+[package]
+name = "switch-lle-android"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "switchlle"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+switch-lle = { path = ".." }
+
+[profile.release]
+debug = false
+codegen-units = 16
+
+# Not part of the parent package's build.
+[workspace]

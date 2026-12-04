@@ -1525,6 +1525,12 @@ fn main() -> ExitCode {
 }
 
 fn real_main() -> ExitCode {
+    run_with_args(std::env::args().skip(1).collect())
+}
+
+/// The emulator with these command line arguments (the Android app calls
+/// this with the arguments from its settings file).
+pub fn run_with_args(args: Vec<String>) -> ExitCode {
     install_sigint_handler();
     switch_lle::hostprof::start();
     let default_hook = std::panic::take_hook();
@@ -1532,7 +1538,6 @@ fn real_main() -> ExitCode {
         switch_lle::log::flush();
         default_hook(info);
     }));
-    let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         print!("{}", USAGE);
         return ExitCode::SUCCESS;
