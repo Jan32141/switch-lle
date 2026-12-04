@@ -138,7 +138,7 @@ impl Machine {
         self.extra = join_command(&extra);
     }
 
-    fn to_cfg(&self) -> String {
+    pub fn to_cfg(&self) -> String {
         let b = |v: bool| if v { "1" } else { "0" };
         format!(
             "# switch-lle machine (written by switch-lle-launcher)\nname = {}\ndev = {}\nmode = {}\nboot_file = {}\nkeys = {}\nfuses = {}\nboot0 = {}\nboot1 = {}\nrawnand = {}\nsd = {}\nsd_writable = {}\nfolder = {}\nextra = {}\n",
@@ -158,7 +158,7 @@ impl Machine {
         )
     }
 
-    fn from_cfg(s: &str) -> Machine {
+    pub fn from_cfg(s: &str) -> Machine {
         let mut m = Machine::default();
         for line in s.lines() {
             let line = line.trim();

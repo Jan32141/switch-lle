@@ -29,6 +29,7 @@ pub mod save;
 pub mod soc;
 pub mod menubar;
 pub mod launcher;
+pub mod touchui;
 pub mod window;
 
 #[cfg(test)]

@@ -1,9 +1,9 @@
 //! switch-lle as an Android app: a NativeActivity (no Java code) whose
-//! library is this one. Android calls `ANativeActivity_onCreate`; the
-//! emulator then runs on its own thread with the arguments from
-//! `args.txt` in the app's folder on the phone's storage
-//! (Android/data/org.switchlle/files), and the window and input go
-//! through `switch_lle::window::android`.
+//! library is this one. Android calls `ANativeActivity_onCreate`; the app
+//! shows the setup (`switch_lle::touchui`: which console, which files),
+//! then runs the emulator on its own thread; its window and input go
+//! through `switch_lle::window::android`, with an on-screen keyboard
+//! under the picture.
 
 #![allow(dead_code)]
 // The command line front end, unchanged: `run_with_args` is its entry.
@@ -14,6 +14,8 @@ use std::ffi::{c_char, c_void, CStr};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::Mutex;
+use switch_lle::launcher::Machine;
+use switch_lle::touchui::{self, Action, KeyOut, Keyboard, Setup, Touch};
 use switch_lle::window::android as win;
 use switch_lle::window::Event;
 
@@ -93,6 +95,7 @@ extern "C" {
     fn AKeyEvent_getAction(e: Ptr) -> i32;
     fn AKeyEvent_getKeyCode(e: Ptr) -> i32;
     fn AKeyEvent_getScanCode(e: Ptr) -> i32;
+    fn AMotionEvent_getPointerCount(e: Ptr) -> usize;
 }
 
 #[link(name = "log")]
@@ -110,88 +113,471 @@ fn alog(msg: &str) {
     unsafe { __android_log_write(4, c"switch-lle".as_ptr(), text.as_ptr()) };
 }
 
-// ---------------------------------------------------------------- the window
+// ---------------------------------------------------------------- JNI
 
-/// The picture is letterboxed into a buffer of the window's shape:
-/// (buffer width, buffer height, x offset of the picture).
+/// JNIEnv* and JavaVM*: pointers to function tables.
+type Env = *mut *const Ptr;
+
+/// Entry `i` of a JNI function table, as the function type `T`.
+unsafe fn jf<T>(table: Env, i: usize) -> T {
+    std::mem::transmute_copy(&*(*table).add(i))
+}
+
+/// Run `f` with a JNIEnv for this thread (attached for the call if it is
+/// not a Java thread), the activity object and the Android version.
+/// None if an exception was thrown (it is cleared).
+fn with_env<R>(f: impl FnOnce(&Jni) -> Option<R>) -> Option<R> {
+    let a = ACTIVITY.load(Ordering::SeqCst);
+    if a.is_null() {
+        return None;
+    }
+    // SAFETY: the JNI invocation interface, entries by their jni.h index.
+    unsafe {
+        let vm = (*a).vm as Env;
+        let get_env: unsafe extern "C" fn(Env, *mut Env, i32) -> i32 = jf(vm, 6);
+        let mut env: Env = std::ptr::null_mut();
+        let attached = if get_env(vm, &mut env, 0x10006) != 0 {
+            let attach: unsafe extern "C" fn(Env, *mut Env, Ptr) -> i32 = jf(vm, 4);
+            if attach(vm, &mut env, std::ptr::null_mut()) != 0 {
+                return None;
+            }
+            true
+        } else {
+            false
+        };
+        let push: unsafe extern "C" fn(Env, i32) -> i32 = jf(env, 19);
+        let pop: unsafe extern "C" fn(Env, Ptr) -> Ptr = jf(env, 20);
+        push(env, 32);
+        let j = Jni { env, act: (*a).clazz, sdk: (*a).sdk_version };
+        let r = f(&j);
+        j.failed();
+        pop(env, std::ptr::null_mut());
+        if attached {
+            let detach: unsafe extern "C" fn(Env) -> i32 = jf(vm, 5);
+            detach(vm);
+        }
+        r
+    }
+}
+
+struct Jni {
+    env: Env,
+    act: Ptr,
+    sdk: i32,
+}
+
+impl Jni {
+    /// Whether an exception is pending (then cleared).
+    unsafe fn failed(&self) -> bool {
+        let check: unsafe extern "C" fn(Env) -> u8 = jf(self.env, 228);
+        if check(self.env) != 0 {
+            let clear: unsafe extern "C" fn(Env) = jf(self.env, 17);
+            clear(self.env);
+            return true;
+        }
+        false
+    }
+
+    /// Some(v) unless v is null or an exception is pending.
+    unsafe fn ok(&self, v: Ptr) -> Option<Ptr> {
+        if self.failed() || v.is_null() {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    unsafe fn class(&self, name: &CStr) -> Option<Ptr> {
+        let f: unsafe extern "C" fn(Env, *const c_char) -> Ptr = jf(self.env, 6);
+        self.ok(f(self.env, name.as_ptr()))
+    }
+
+    unsafe fn class_of(&self, obj: Ptr) -> Option<Ptr> {
+        let f: unsafe extern "C" fn(Env, Ptr) -> Ptr = jf(self.env, 31);
+        self.ok(f(self.env, obj))
+    }
+
+    unsafe fn method(&self, cls: Ptr, name: &CStr, sig: &CStr, is_static: bool) -> Option<Ptr> {
+        let f: unsafe extern "C" fn(Env, Ptr, *const c_char, *const c_char) -> Ptr = jf(self.env, if is_static { 113 } else { 33 });
+        self.ok(f(self.env, cls, name.as_ptr(), sig.as_ptr()))
+    }
+
+    unsafe fn string(&self, s: &CStr) -> Option<Ptr> {
+        let f: unsafe extern "C" fn(Env, *const c_char) -> Ptr = jf(self.env, 167);
+        self.ok(f(self.env, s.as_ptr()))
+    }
+
+    /// Whether the app may read the phone's files.
+    unsafe fn storage_allowed(&self) -> Option<bool> {
+        if self.sdk >= 30 {
+            let cls = self.class(c"android/os/Environment")?;
+            let m = self.method(cls, c"isExternalStorageManager", c"()Z", true)?;
+            let call: unsafe extern "C" fn(Env, Ptr, Ptr, ...) -> u8 = jf(self.env, 117);
+            let r = call(self.env, cls, m);
+            (!self.failed()).then_some(r != 0)
+        } else {
+            let cls = self.class_of(self.act)?;
+            let m = self.method(cls, c"checkSelfPermission", c"(Ljava/lang/String;)I", false)?;
+            let p = self.string(c"android.permission.READ_EXTERNAL_STORAGE")?;
+            let call: unsafe extern "C" fn(Env, Ptr, Ptr, ...) -> i32 = jf(self.env, 49);
+            let r = call(self.env, self.act, m, p);
+            (!self.failed()).then_some(r == 0)
+        }
+    }
+
+    /// Ask for access to all files: Android 11 and later in the system's
+    /// settings ("Access to all files"), earlier with the usual question.
+    unsafe fn request_storage(&self) -> Option<()> {
+        let act_cls = self.class_of(self.act)?;
+        let call_void: unsafe extern "C" fn(Env, Ptr, Ptr, ...) = jf(self.env, 61);
+        if self.sdk >= 30 {
+            let start = self.method(act_cls, c"startActivity", c"(Landroid/content/Intent;)V", false)?;
+            let icls = self.class(c"android/content/Intent")?;
+            let new_object: unsafe extern "C" fn(Env, Ptr, Ptr, ...) -> Ptr = jf(self.env, 28);
+            // This app's own page; some phones only have the list of apps.
+            let uri_cls = self.class(c"android/net/Uri")?;
+            let parse = self.method(uri_cls, c"parse", c"(Ljava/lang/String;)Landroid/net/Uri;", true)?;
+            let call_static_obj: unsafe extern "C" fn(Env, Ptr, Ptr, ...) -> Ptr = jf(self.env, 114);
+            let uri = self.ok(call_static_obj(self.env, uri_cls, parse, self.string(c"package:org.switchlle")?))?;
+            let ctor = self.method(icls, c"<init>", c"(Ljava/lang/String;Landroid/net/Uri;)V", false)?;
+            let action = self.string(c"android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION")?;
+            let intent = self.ok(new_object(self.env, icls, ctor, action, uri))?;
+            call_void(self.env, self.act, start, intent);
+            if self.failed() {
+                let ctor = self.method(icls, c"<init>", c"(Ljava/lang/String;)V", false)?;
+                let action = self.string(c"android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION")?;
+                let intent = self.ok(new_object(self.env, icls, ctor, action))?;
+                call_void(self.env, self.act, start, intent);
+                if self.failed() {
+                    return None;
+                }
+            }
+        } else {
+            let m = self.method(act_cls, c"requestPermissions", c"([Ljava/lang/String;I)V", false)?;
+            let scls = self.class(c"java/lang/String")?;
+            let new_array: unsafe extern "C" fn(Env, i32, Ptr, Ptr) -> Ptr = jf(self.env, 172);
+            let set: unsafe extern "C" fn(Env, Ptr, i32, Ptr) = jf(self.env, 174);
+            let arr = self.ok(new_array(self.env, 2, scls, std::ptr::null_mut()))?;
+            set(self.env, arr, 0, self.string(c"android.permission.READ_EXTERNAL_STORAGE")?);
+            set(self.env, arr, 1, self.string(c"android.permission.WRITE_EXTERNAL_STORAGE")?);
+            call_void(self.env, self.act, m, arr, 1i32);
+            if self.failed() {
+                return None;
+            }
+        }
+        Some(())
+    }
+}
+
+fn storage_allowed() -> bool {
+    // SAFETY: JNI calls with a valid environment.
+    with_env(|j| unsafe { j.storage_allowed() }).unwrap_or(false)
+}
+
+fn request_storage() {
+    // SAFETY: as above.
+    if with_env(|j| unsafe { j.request_storage() }).is_none() {
+        alog("could not ask for storage access");
+    }
+}
+
+// ---------------------------------------------------------------- screen
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Setup,
+    Emulator,
+}
+
+/// Which part of the screen the finger went down on.
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    None,
+    Picture,
+    Keyboard,
+    Toggle,
+}
+
+/// What was last drawn where, in buffer pixels; the buffer is stretched
+/// over the window (it has the window's shape).
 #[derive(Clone, Copy, Default)]
 struct Layout {
     win_w: i32,
     win_h: i32,
-    buf_w: i32,
-    buf_h: i32,
-    x0: i32,
+    buf_w: usize,
+    buf_h: usize,
+    /// The emulator picture's left edge.
+    x0: usize,
+    /// The keyboard's top edge.
+    kb_y: usize,
+    /// The keyboard button.
+    toggle: [f32; 4],
 }
 
-static LAYOUT: Mutex<Layout> = Mutex::new(Layout { win_w: 0, win_h: 0, buf_w: 0, buf_h: 0, x0: 0 });
+struct Ui {
+    mode: Mode,
+    setup: Setup,
+    kb: Keyboard,
+    kb_visible: bool,
+    /// The emulator types on the serial console (--kbd).
+    kbd: bool,
+    /// The emulator's last picture.
+    frame: Vec<u8>,
+    fw: usize,
+    fh: usize,
+    lay: Layout,
+    target: Target,
+    back_down: bool,
+    dir: std::path::PathBuf,
+}
 
-struct AppSurface(Ptr);
-// SAFETY: ANativeWindow may be used from any thread; access is serialised
-// by the surface mutex in switch_lle::window::android.
-unsafe impl Send for AppSurface {}
+// Lock order: the emulator's surface (window::android), then UI, then WINDOW.
+static UI: Mutex<Option<Ui>> = Mutex::new(None);
 
-impl win::Surface for AppSurface {
-    fn present(&mut self, width: u32, height: u32, rgb: &[u8]) -> Result<(), String> {
-        let w = self.0;
-        // SAFETY: the window stays acquired while this surface exists.
-        unsafe {
-            let (ww, wh) = (ANativeWindow_getWidth(w).max(1), ANativeWindow_getHeight(w).max(1));
-            let h = height as i32;
-            let bw = ((h as i64 * ww as i64 + wh as i64 / 2) / wh as i64).max(width as i64) as i32;
-            let l = Layout { win_w: ww, win_h: wh, buf_w: bw, buf_h: h, x0: (bw - width as i32) / 2 };
-            *LAYOUT.lock().unwrap() = l;
-            ANativeWindow_setBuffersGeometry(w, bw, h, WINDOW_FORMAT_RGBX_8888);
-            let mut b = WindowBuffer { width: 0, height: 0, stride: 0, format: 0, bits: std::ptr::null_mut(), reserved: [0; 6] };
-            if ANativeWindow_lock(w, &mut b, std::ptr::null_mut()) != 0 {
-                return Ok(()); // not ready (being resized): skip this frame
-            }
-            let rows = (b.height.min(h)) as usize;
-            let cols = (width as i32).min(b.width - l.x0).max(0) as usize;
-            for y in 0..rows {
-                let line = std::slice::from_raw_parts_mut(b.bits.add(y * b.stride as usize * 4) as *mut u32, b.width as usize);
-                line.fill(0);
-                let src = &rgb[y * width as usize * 3..];
-                for x in 0..cols {
-                    let p = &src[x * 3..x * 3 + 3];
-                    // RGBX in memory: R first.
-                    line[l.x0 as usize + x] = p[0] as u32 | (p[1] as u32) << 8 | (p[2] as u32) << 16 | 0xff00_0000;
-                }
-            }
-            ANativeWindow_unlockAndPost(w);
+struct WinPtr(Ptr);
+// SAFETY: ANativeWindow may be used from any thread; WINDOW serialises it.
+unsafe impl Send for WinPtr {}
+static WINDOW: Mutex<Option<WinPtr>> = Mutex::new(None);
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Show an RGB image of `bw`×`bh`; Android scales it to the window.
+fn blit(w: Ptr, bw: usize, bh: usize, rgb: &[u8]) {
+    // SAFETY: the window is acquired while it is in WINDOW (locked here).
+    unsafe {
+        ANativeWindow_setBuffersGeometry(w, bw as i32, bh as i32, WINDOW_FORMAT_RGBX_8888);
+        let mut b = WindowBuffer { width: 0, height: 0, stride: 0, format: 0, bits: std::ptr::null_mut(), reserved: [0; 6] };
+        if ANativeWindow_lock(w, &mut b, std::ptr::null_mut()) != 0 {
+            return; // not ready (being resized): skip this frame
         }
-        Ok(())
+        let rows = (b.height.max(0) as usize).min(bh);
+        let cols = (b.width.max(0) as usize).min(bw);
+        for y in 0..rows {
+            let line = std::slice::from_raw_parts_mut(b.bits.add(y * b.stride as usize * 4) as *mut u32, cols);
+            let src = &rgb[y * bw * 3..];
+            for (x, px) in line.iter_mut().enumerate() {
+                let p = &src[x * 3..x * 3 + 3];
+                // RGBX in memory: R first.
+                *px = p[0] as u32 | (p[1] as u32) << 8 | (p[2] as u32) << 16 | 0xff00_0000;
+            }
+        }
+        ANativeWindow_unlockAndPost(w);
     }
 }
 
-impl Drop for AppSurface {
-    fn drop(&mut self) {
-        // SAFETY: acquired in on_window_created.
-        unsafe { ANativeWindow_release(self.0) };
+/// Draw the setup, or the emulator's last picture with the keyboard.
+fn render(ui: &mut Ui) {
+    let wg = lock(&WINDOW);
+    let Some(w) = wg.as_ref() else { return };
+    // SAFETY: as in blit.
+    let (ww, wh) = unsafe { (ANativeWindow_getWidth(w.0).max(1), ANativeWindow_getHeight(w.0).max(1)) };
+    let wide = |h: usize, min: usize| ((h as i64 * ww as i64 / wh as i64) as usize).max(min);
+    let mut lay = Layout { win_w: ww, win_h: wh, ..Layout::default() };
+    let buf = match ui.mode {
+        Mode::Setup => {
+            lay.buf_h = 720;
+            lay.buf_w = wide(720, 960);
+            let mut buf = vec![0u8; lay.buf_w * lay.buf_h * 3];
+            ui.setup.draw(&mut buf, lay.buf_w, lay.buf_h);
+            buf
+        }
+        Mode::Emulator => {
+            if ui.fw == 0 {
+                return;
+            }
+            let (fw, fh) = (ui.fw, ui.fh);
+            let kb_h = if ui.kb_visible { Keyboard::HEIGHT } else { 0 };
+            lay.buf_h = fh + kb_h;
+            lay.buf_w = wide(lay.buf_h, fw);
+            lay.x0 = (lay.buf_w - fw) / 2;
+            lay.kb_y = fh;
+            let bw = lay.buf_w;
+            let mut buf = vec![0u8; bw * lay.buf_h * 3];
+            for y in 0..fh {
+                buf[(y * bw + lay.x0) * 3..(y * bw + lay.x0 + fw) * 3].copy_from_slice(&ui.frame[y * fw * 3..(y + 1) * fw * 3]);
+            }
+            if ui.kb_visible {
+                ui.kb.render(&mut buf[fh * bw * 3..], bw, kb_h);
+            }
+            if ui.kbd {
+                // In the black band beside the picture if there is room,
+                // else over the picture's bottom right corner.
+                let (bw_, bh_) = (150.0, 56.0);
+                let (cx, y1) = if lay.x0 >= 170 {
+                    ((bw - lay.x0 / 2) as f32, fh as f32 - 16.0)
+                } else {
+                    ((lay.x0 + fw) as f32 - 16.0 - bw_ / 2.0, fh as f32 - 24.0)
+                };
+                lay.toggle = [cx - bw_ / 2.0, y1 - bh_, cx + bw_ / 2.0, y1];
+                touchui::draw_button(&mut buf, bw, lay.toggle, "Keyboard", ui.kb_visible);
+            }
+            buf
+        }
+    };
+    blit(w.0, lay.buf_w, lay.buf_h, &buf);
+    ui.lay = lay;
+}
+
+fn redraw() {
+    if let Some(ui) = lock(&UI).as_mut() {
+        render(ui);
+    }
+}
+
+/// The emulator's window: keeps the picture and draws it with the rest.
+struct Forward;
+
+impl win::Surface for Forward {
+    fn present(&mut self, width: u32, height: u32, rgb: &[u8]) -> Result<(), String> {
+        if let Some(ui) = lock(&UI).as_mut() {
+            ui.frame.clear();
+            ui.frame.extend_from_slice(rgb);
+            (ui.fw, ui.fh) = (width as usize, height as usize);
+            if ui.mode == Mode::Emulator {
+                render(ui);
+            }
+        }
+        Ok(())
     }
 }
 
 extern "C" fn on_window_created(_a: Act, w: Ptr) {
     // SAFETY: Android passes a valid window.
     unsafe { ANativeWindow_acquire(w) };
-    win::set_surface(Some(Box::new(AppSurface(w))));
+    if let Some(old) = lock(&WINDOW).replace(WinPtr(w)) {
+        // SAFETY: acquired when it was stored.
+        unsafe { ANativeWindow_release(old.0) };
+    }
+    redraw();
 }
 
 extern "C" fn on_window_destroyed(_a: Act, _w: Ptr) {
     // Waits for a frame being drawn; the window must not be used after.
-    win::set_surface(None);
+    if let Some(old) = lock(&WINDOW).take() {
+        // SAFETY: acquired when it was stored.
+        unsafe { ANativeWindow_release(old.0) };
+    }
+}
+
+extern "C" fn on_window_changed(_a: Act, _w: Ptr) {
+    redraw();
+}
+
+extern "C" fn on_focus_changed(_a: Act, focused: i32) {
+    if focused == 0 {
+        return;
+    }
+    // Back from the settings: access may have been granted.
+    let ok = storage_allowed();
+    if let Some(ui) = lock(&UI).as_mut() {
+        if ui.setup.storage_ok != ok {
+            ui.setup.storage_ok = ok;
+        }
+        render(ui);
+    }
 }
 
 // ---------------------------------------------------------------- input
 
-/// Window pixels to the emulator window's pixels.
-fn to_picture(x: f32, y: f32) -> (i32, i32) {
-    let l = *LAYOUT.lock().unwrap();
+fn touch(action: i32, x: f32, y: f32) {
+    let mut g = lock(&UI);
+    let Some(ui) = g.as_mut() else { return };
+    let l = ui.lay;
     if l.win_w == 0 || l.win_h == 0 {
-        return (x as i32, y as i32);
+        return;
     }
-    let bx = (x as f64 * l.buf_w as f64 / l.win_w as f64) as i32 - l.x0;
+    let bx = (x as f64 * l.buf_w as f64 / l.win_w as f64) as i32;
     let by = (y as f64 * l.buf_h as f64 / l.win_h as f64) as i32;
-    (bx, by)
+    let t = match action {
+        0 => Touch::Down(bx, by),
+        2 => Touch::Move(bx, by),
+        1 | 3 => Touch::Up(bx, by),
+        _ => return,
+    };
+    match ui.mode {
+        Mode::Setup => match ui.setup.touch(t, l.buf_w, l.buf_h) {
+            Action::None => {}
+            Action::Redraw => render(ui),
+            Action::RequestStorage => request_storage(),
+            Action::Start(args) => {
+                let _ = std::fs::write(ui.dir.join("machine.cfg"), ui.setup.machine.to_cfg());
+                ui.kbd = args.iter().any(|a| a == "--kbd");
+                ui.mode = Mode::Emulator;
+                std::thread::spawn(move || run_emulator(args));
+            }
+        },
+        Mode::Emulator => {
+            if let Touch::Down(..) = t {
+                let [x0, y0, x1, y1] = l.toggle;
+                ui.target = if ui.kbd && (bx as f32) >= x0 && (bx as f32) < x1 && (by as f32) >= y0 && (by as f32) < y1 {
+                    Target::Toggle
+                } else if ui.kb_visible && by as usize >= l.kb_y {
+                    Target::Keyboard
+                } else {
+                    Target::Picture
+                };
+            }
+            match ui.target {
+                Target::None => {}
+                Target::Toggle => {
+                    if let Touch::Up(..) = t {
+                        ui.kb_visible = !ui.kb_visible;
+                        render(ui);
+                    }
+                }
+                Target::Keyboard => {
+                    let ky = l.kb_y as i32;
+                    let kt = match t {
+                        Touch::Down(x, y) => Touch::Down(x, y - ky),
+                        Touch::Move(x, y) => Touch::Move(x, y - ky),
+                        Touch::Up(x, y) => Touch::Up(x, y - ky),
+                    };
+                    match ui.kb.touch(kt, l.buf_w, Keyboard::HEIGHT) {
+                        Some(KeyOut::Bytes(b)) => b.into_iter().for_each(|c| win::push_event(Event::Char(c as char))),
+                        Some(KeyOut::Hide) => ui.kb_visible = false,
+                        None => {}
+                    }
+                    render(ui);
+                }
+                Target::Picture => {
+                    let (px, py) = (bx - l.x0 as i32, by);
+                    match t {
+                        Touch::Down(..) => win::push_event(Event::Button { x: px, y: py, button: 1, pressed: true }),
+                        Touch::Up(..) => win::push_event(Event::Button { x: px, y: py, button: 1, pressed: false }),
+                        Touch::Move(..) => win::push_event(Event::Motion { x: px, y: py, buttons: 0x100 }),
+                    }
+                }
+            }
+            if let Touch::Up(..) = t {
+                ui.target = Target::None;
+            }
+        }
+    }
+}
+
+/// The back key: closes the chooser or the keyboard; else Android's
+/// (leaves the app). Decided on press, the release goes the same way.
+fn back(down: bool) -> bool {
+    let mut g = lock(&UI);
+    let Some(ui) = g.as_mut() else { return false };
+    if !down {
+        return std::mem::take(&mut ui.back_down);
+    }
+    let used = match ui.mode {
+        Mode::Setup => ui.setup.back(),
+        Mode::Emulator if ui.kb_visible => {
+            ui.kb_visible = false;
+            true
+        }
+        Mode::Emulator => false,
+    };
+    if used {
+        render(ui);
+    }
+    ui.back_down = used;
+    used
 }
 
 /// Returns whether the event was used (else Android handles it: the
@@ -201,27 +587,26 @@ fn handle(e: Ptr) -> bool {
     unsafe {
         match AInputEvent_getType(e) {
             2 => {
-                // motion: the first pointer is the finger on the touchscreen
-                let action = AMotionEvent_getAction(e) & 0xff;
-                let (x, y) = to_picture(AMotionEvent_getX(e, 0), AMotionEvent_getY(e, 0));
-                match action {
-                    0 => win::push_event(Event::Button { x, y, button: 1, pressed: true }),
-                    1 | 3 => win::push_event(Event::Button { x, y, button: 1, pressed: false }),
-                    2 => win::push_event(Event::Motion { x, y, buttons: 0x100 }),
-                    _ => {}
+                // motion: the first finger
+                if AMotionEvent_getPointerCount(e) > 0 {
+                    touch(AMotionEvent_getAction(e) & 0xff, AMotionEvent_getX(e, 0), AMotionEvent_getY(e, 0));
                 }
                 true
             }
             1 => {
-                // key: a hardware or Bluetooth keyboard (evdev scan code
-                // + 8 = the X11 key code the emulator uses)
                 let code = AKeyEvent_getKeyCode(e);
-                if matches!(code, 4 | 24 | 25 | 164) {
-                    return false; // back, volume up / down, mute
-                }
-                let scan = AKeyEvent_getScanCode(e);
                 let action = AKeyEvent_getAction(e);
-                if scan > 0 && scan < 248 && action <= 1 {
+                if code == 4 {
+                    return back(action == 0);
+                }
+                if matches!(code, 24 | 25 | 164) {
+                    return false; // volume up / down, mute
+                }
+                // A hardware or Bluetooth keyboard, in the emulator: evdev
+                // scan code + 8 = the X11 key code the emulator uses.
+                let emulating = lock(&UI).as_ref().is_some_and(|u| u.mode == Mode::Emulator);
+                let scan = AKeyEvent_getScanCode(e);
+                if emulating && scan > 0 && scan < 248 && action <= 1 {
                     win::push_event(Event::Key { keycode: (scan + 8) as u8, pressed: action == 0 });
                 }
                 true
@@ -271,11 +656,11 @@ extern "C" fn on_input_created(_a: Act, q: Ptr) {
         }
     });
     let _ = ready_rx.recv();
-    *INPUT.lock().unwrap() = Some(InputThread { stop, looper, thread });
+    *lock(&INPUT) = Some(InputThread { stop, looper, thread });
 }
 
 extern "C" fn on_input_destroyed(_a: Act, _q: Ptr) {
-    if let Some(t) = INPUT.lock().unwrap().take() {
+    if let Some(t) = lock(&INPUT).take() {
         t.stop.store(true, Ordering::SeqCst);
         // SAFETY: the looper lives while its thread runs.
         unsafe { ALooper_wake(t.looper.load(Ordering::SeqCst)) };
@@ -285,32 +670,29 @@ extern "C" fn on_input_destroyed(_a: Act, _q: Ptr) {
 
 // ---------------------------------------------------------------- start
 
-/// The demo that runs when there is no args.txt yet: lleix, built from os/.
+/// The demo: lleix, built from os/.
 static LLEIX: &[u8] = include_bytes!("../../os/build/lleix.bin");
-
-const ARGS_HELP: &str = "\
-# switch-lle: the command line, one argument per line (no quotes needed).
-# Lines starting with # are ignored. Paths are relative to this folder
-# (Android/data/org.switchlle/files): copy your files here, e.g. over USB.
-# The output goes to log.txt next to this file.
-#
-# What runs now: lleix, the demo operating system (lleix.bin is ours).
-# Your own console instead, for example:
-#   rcm
-#   fusee.bin
-#   --boot0
-#   BOOT0
-#   ...
-rcm
-lleix.bin
---window
---kbd
-";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static ACTIVITY: AtomicPtr<ANativeActivity> = AtomicPtr::new(std::ptr::null_mut());
 
-fn start_emulator(dir: std::path::PathBuf) {
+/// The places the file chooser starts from.
+fn roots(dir: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
+    let mut v = vec![("App folder".to_string(), dir.to_path_buf()), ("Phone storage".to_string(), "/storage/emulated/0".into())];
+    // Memory cards: /storage/XXXX-XXXX.
+    if let Ok(rd) = std::fs::read_dir("/storage") {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name != "emulated" && name != "self" && e.path().is_dir() {
+                v.push((format!("Card {}", name), e.path()));
+            }
+        }
+    }
+    v
+}
+
+/// Set up the app's folder and the setup screen.
+fn init(dir: std::path::PathBuf) {
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::env::set_current_dir(&dir);
     // stdout and stderr to log.txt
@@ -322,17 +704,38 @@ fn start_emulator(dir: std::path::PathBuf) {
             dup2(f.as_raw_fd(), 2);
         }
     }
-    let args_path = dir.join("args.txt");
-    if !args_path.exists() {
-        let _ = std::fs::write(&args_path, ARGS_HELP);
+    let lleix = dir.join("lleix.bin");
+    if std::fs::read(&lleix).map_or(true, |b| b != LLEIX) {
+        let _ = std::fs::write(&lleix, LLEIX);
     }
-    if !dir.join("lleix.bin").exists() {
-        let _ = std::fs::write(dir.join("lleix.bin"), LLEIX);
-    }
-    let text = std::fs::read_to_string(&args_path).unwrap_or_default();
-    let args: Vec<String> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect();
-    alog(&format!("starting in {}: {:?}", dir.display(), args));
+    let machine = match std::fs::read_to_string(dir.join("machine.cfg")) {
+        Ok(s) => Machine::from_cfg(&s),
+        Err(_) => Machine { extra: "--kbd".into(), ..Machine::default() },
+    };
+    let mut setup = Setup::new(machine, roots(&dir));
+    setup.demo = Some(vec!["rcm".into(), lleix.to_string_lossy().into_owned(), "--window".into(), "--kbd".into()]);
+    setup.storage_ok = storage_allowed();
+    *lock(&UI) = Some(Ui {
+        mode: Mode::Setup,
+        setup,
+        kb: Keyboard::default(),
+        kb_visible: false,
+        kbd: false,
+        frame: Vec::new(),
+        fw: 0,
+        fh: 0,
+        lay: Layout::default(),
+        target: Target::None,
+        back_down: false,
+        dir,
+    });
     win::use_app_surface();
+    win::set_surface(Some(Box::new(Forward)));
+}
+
+fn run_emulator(args: Vec<String>) {
+    alog(&format!("starting: {:?}", args));
+    println!("switch-lle {}", args.join(" "));
     let code = std::thread::Builder::new()
         .name("main".into())
         .stack_size(8 << 20)
@@ -363,6 +766,9 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(a: Act, _state: Ptr, _len: usi
     let cb = &mut *(*a).callbacks;
     cb.on_native_window_created = Some(on_window_created);
     cb.on_native_window_destroyed = Some(on_window_destroyed);
+    cb.on_native_window_resized = Some(on_window_changed);
+    cb.on_native_window_redraw_needed = Some(on_window_changed);
+    cb.on_window_focus_changed = Some(on_focus_changed);
     cb.on_input_queue_created = Some(on_input_created);
     cb.on_input_queue_destroyed = Some(on_input_destroyed);
     cb.on_destroy = Some(on_destroy);
@@ -370,7 +776,6 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(a: Act, _state: Ptr, _len: usi
     if !STARTED.swap(true, Ordering::SeqCst) {
         let p = (*a).external_data_path;
         let p = if p.is_null() { (*a).internal_data_path } else { p };
-        let dir = std::path::PathBuf::from(CStr::from_ptr(p).to_string_lossy().into_owned());
-        std::thread::spawn(move || start_emulator(dir));
+        init(std::path::PathBuf::from(CStr::from_ptr(p).to_string_lossy().into_owned()));
     }
 }

@@ -284,12 +284,17 @@ ANDROID_NDK=<ndk> BUILD_TOOLS=<sdk>/build-tools/34.0.0 ANDROID_JAR=<sdk>/platfor
 adb install android/switch-lle.apk
 ```
 
-The app reads its command line from `args.txt` in its folder on the
-phone's storage, `Android/data/org.switchlle/files/`, one argument per line,
-paths relative to that folder; the output goes to `log.txt` there. On the
-first start it writes an `args.txt` that boots lleix (bundled) with
-`--window --kbd`; put your own dumps in the folder (over USB) and edit it
-to run them. Closing the emulator closes the app.
+The app opens with a setup screen: retail or dev unit (SDEV / EDEV),
+Erista or Mariko, RCM payload or BootROM, and the files (boot file, keys,
+fuses, BOOT0/1, rawnand, SD image), each picked with a file chooser from
+the app's folder (`Android/data/org.switchlle/files/`), the phone's
+storage or a memory card. To read files outside the app's folder, tap
+"Phone storage" and allow "Access to all files". "lleix demo" boots the
+bundled lleix. The choices are kept in `machine.cfg` and the emulator's
+output goes to `log.txt`, both in the app's folder. In the emulator the
+"Keyboard" button shows an on-screen keyboard that types on the serial
+console (the "Keyboard types on the serial console" switch, `--kbd`); the
+back key hides it. Closing the emulator closes the app.
 
 ### Machine manager
 

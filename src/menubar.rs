@@ -68,6 +68,7 @@ pub(crate) fn font() -> Option<&'static fontdue::Font> {
         }
         paths.extend(
             [
+                "/system/fonts/Roboto-Regular.ttf", // Android
                 "/usr/share/fonts/noto/NotoSans-Medium.ttf",
                 "/usr/share/fonts/noto/NotoSans-Regular.ttf",
                 "/usr/share/fonts/TTF/DejaVuSans.ttf",
