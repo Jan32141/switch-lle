@@ -13,7 +13,8 @@ pub struct Part {
     f: File,
     base: u64,
     size: u64,
-    xts: Xts,
+    /// None: not encrypted (an SD card's FAT volume).
+    xts: Option<Xts>,
 }
 
 impl Part {
@@ -37,7 +38,7 @@ impl Part {
             if String::from_utf16_lossy(&units) == name {
                 let first = u64::from_le_bytes(gpt[e + 0x20..e + 0x28].try_into().unwrap());
                 let last = u64::from_le_bytes(gpt[e + 0x28..e + 0x30].try_into().unwrap());
-                return Ok(Part { f, base: first * 512, size: (last + 1 - first) * 512, xts: Xts::new(key) });
+                return Ok(Part { f, base: first * 512, size: (last + 1 - first) * 512, xts: Some(Xts::new(key)) });
             }
         }
         Err(format!("{}: no {} partition in the GPT", path, name))
@@ -45,7 +46,29 @@ impl Part {
 
     #[cfg(test)]
     fn raw(f: File, base: u64, size: u64, key: &[u8]) -> Part {
-        Part { f, base, size, xts: Xts::new(key) }
+        Part { f, base, size, xts: Some(Xts::new(key)) }
+    }
+
+    /// An SD card image's FAT volume (not encrypted; its files are): the
+    /// first MBR partition, or the whole image when it starts with the
+    /// volume itself.
+    pub fn sd(path: &str) -> Result<Part, String> {
+        let io = |e: std::io::Error| format!("{}: {}", path, e);
+        let mut f = File::open(path).map_err(io)?;
+        let len = f.metadata().map_err(io)?.len();
+        let mut mbr = [0u8; 512];
+        f.read_exact(&mut mbr).map_err(io)?;
+        if mbr[510] != 0x55 || mbr[511] != 0xaa {
+            return Err(format!("{}: no MBR or FAT boot sector", path));
+        }
+        // A FAT boot sector starts with a jump; an MBR's first partition
+        // entry is at 0x1be.
+        let fat_itself = matches!(mbr[0], 0xeb | 0xe9) && &mbr[0x52..0x57] == b"FAT32";
+        let base = if fat_itself { 0 } else { u32::from_le_bytes(mbr[0x1c6..0x1ca].try_into().unwrap()) as u64 * 512 };
+        if base >= len {
+            return Err(format!("{}: the first partition starts past the end", path));
+        }
+        Ok(Part { f, base, size: len - base, xts: None })
     }
 
     /// Read `len` bytes at `off` inside the partition, decrypted.
@@ -55,11 +78,17 @@ impl Part {
         }
         let first = off / SECTOR;
         let end = (off + len as u64).div_ceil(SECTOR);
+        let Some(xts) = &self.xts else {
+            let mut buf = vec![0u8; len];
+            self.f.seek(SeekFrom::Start(self.base + off)).map_err(|e| e.to_string())?;
+            self.f.read_exact(&mut buf).map_err(|e| e.to_string())?;
+            return Ok(buf);
+        };
         let mut buf = vec![0u8; ((end - first) * SECTOR) as usize];
         self.f.seek(SeekFrom::Start(self.base + first * SECTOR)).map_err(|e| e.to_string())?;
         self.f.read_exact(&mut buf).map_err(|e| e.to_string())?;
         for (i, s) in buf.chunks_exact_mut(SECTOR as usize).enumerate() {
-            self.xts.decrypt_sector(first + i as u64, s);
+            xts.decrypt_sector(first + i as u64, s);
         }
         let skip = (off - first * SECTOR) as usize;
         Ok(buf[skip..skip + len].to_vec())
@@ -82,7 +111,7 @@ impl Fat {
     pub fn open(mut part: Part) -> Result<Fat, String> {
         let b = part.read(0, 512)?;
         if b[510] != 0x55 || b[511] != 0xaa {
-            return Err("SYSTEM does not decrypt to a FAT volume (wrong bis_key_02?)".into());
+            return Err(if part.xts.is_some() { "SYSTEM does not decrypt to a FAT volume (wrong bis_key_02?)" } else { "not a FAT volume" }.into());
         }
         let le16 = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as u64;
         let le32 = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as u64;
@@ -160,6 +189,19 @@ impl Fat {
             out.push((name, cl, size, e[0xb] & 0x10 != 0));
         }
         Ok(out)
+    }
+
+    /// The directory at `path` ("a/b", case-insensitive; "" = the root).
+    pub fn dir(&mut self, path: &str) -> Result<u32, String> {
+        let mut c = 0;
+        for name in path.split(['/', '\\']).filter(|n| !n.is_empty()) {
+            let e = self.find(c, name)?;
+            if !e.3 {
+                return Err(format!("{} is a file", name));
+            }
+            c = e.1;
+        }
+        Ok(c)
     }
 
     /// Find `name` (case-insensitive) in the directory at cluster `dir`.
@@ -246,6 +288,56 @@ mod tests {
         let all = fs.read_nca(&parts, None).unwrap();
         assert_eq!(all.len(), 0x4000 + 10);
         assert_eq!((all[0], all[0x4000]), (1, 2));
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// An SD card image (MBR, plain FAT32): folders and a split NCA.
+    #[test]
+    fn sd_card_tree() {
+        let root = vec![Node::dir(
+            "Nintendo",
+            vec![Node::dir(
+                "Contents",
+                vec![Node::dir(
+                    "registered",
+                    vec![Node::dir(
+                        "000000AB",
+                        vec![Node::dir(
+                            "aa.nca",
+                            vec![
+                                Node::File { name: "00".into(), source: Source::Bytes(vec![1; 0x4000]), len: 0x4000 },
+                                Node::File { name: "01".into(), source: Source::Bytes(vec![2; 10]), len: 10 },
+                            ],
+                        )],
+                    )],
+                )],
+            )],
+        )];
+        let size = 1100u64 << 20;
+        let base = 0x10_0000u64;
+        let path = std::env::temp_dir().join(format!("sl-sd-{}.img", std::process::id()));
+        let mut out = File::create(&path).unwrap();
+        out.set_len(base + size).unwrap();
+        let mut mbr = [0u8; 512];
+        mbr[0x1c2] = 0x0c;
+        mbr[0x1c6..0x1ca].copy_from_slice(&((base / 512) as u32).to_le_bytes());
+        mbr[510] = 0x55;
+        mbr[511] = 0xaa;
+        out.write_all(&mbr).unwrap();
+        fat::build(size, &root, &mut |pos, block| {
+            out.seek(SeekFrom::Start(base + pos)).map_err(|e| e.to_string())?;
+            out.write_all(block).map_err(|e| e.to_string())
+        })
+        .unwrap();
+        drop(out);
+        let mut fs = Fat::open(Part::sd(path.to_str().unwrap()).unwrap()).unwrap();
+        let reg = fs.dir("Nintendo/Contents/registered").unwrap();
+        let ab = fs.find(reg, "000000ab").unwrap();
+        let nca = fs.find(ab.1, "AA.NCA").unwrap();
+        assert!(nca.3);
+        let parts = fs.nca_parts(&nca).unwrap();
+        assert_eq!(parts.iter().map(|p| p.1).sum::<u32>(), 0x4000 + 10);
+        assert!(fs.dir("Nintendo/Contents/registered/000000AB/aa.nca/00").is_err());
         std::fs::remove_file(&path).ok();
     }
 }

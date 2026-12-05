@@ -44,6 +44,9 @@ Start the emulator with SL_TM_PORT=<port> (and the dev kit on USB), then:
                                                 with dir, also save its ExeFS files there
     switch-lle-tm nand-npdm <rawnand> <keys> [id..]  the same for installed system
                                                 programs (default dmnt and tma), read only
+    switch-lle-tm sd-ls <sd.img> [dir]          list an SD card image's folders and files with their
+                                                sizes (default Nintendo/Contents: installed and
+                                                half-installed content), read only
     switch-lle-tm [--port N] watch              show what the console sends
     switch-lle-tm [--port N] send <hex> [...]   send bytes (e.g. 01020304), show replies
     switch-lle-tm [--port N] file <path>        send a file's bytes, show replies
@@ -282,6 +285,11 @@ fn run() -> Result<(), String> {
         let path = args.get(1).ok_or("npdm needs an NSP path")?;
         let keys = args.get(2).ok_or("npdm needs a key file")?;
         return npdm::run_with(path, keys, args.get(3).map(|s| s.as_str()));
+    }
+    if cmd == "sd-ls" {
+        let path = args.get(1).ok_or("sd-ls needs the SD card image")?;
+        let dir = args.get(2).map_or("Nintendo/Contents", |d| d.as_str());
+        return sd_ls(path, dir);
     }
     if cmd == "nand-npdm" {
         let path = args.get(1).ok_or("nand-npdm needs the rawnand path")?;
@@ -803,6 +811,41 @@ fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
         }
         Some(o) => Err(format!("unknown hb command {:?}\n\n{}", o, USAGE)),
     }
+}
+
+/// `sd-ls`: an SD card image's tree below `dir`, with sizes.
+fn sd_ls(path: &str, dir: &str) -> Result<(), String> {
+    let mut fat = nandfs::Fat::open(nandfs::Part::sd(path)?)?;
+    let start = fat.dir(dir)?;
+    println!("{}/", dir.trim_end_matches('/'));
+    let (mut files, mut bytes) = (0u64, 0u64);
+    fn walk(fat: &mut nandfs::Fat, c: u32, depth: usize, files: &mut u64, bytes: &mut u64) -> Result<(), String> {
+        let mut entries = fat.list(c)?;
+        entries.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        for e in entries {
+            let indent = "  ".repeat(depth);
+            // A content split in parts is a folder named *.nca.
+            if e.3 && e.0.to_ascii_lowercase().ends_with(".nca") {
+                let size: u64 = fat.nca_parts(&e)?.iter().map(|p| p.1 as u64).sum();
+                println!("{}{}  {} bytes (in parts)", indent, e.0, size);
+                *files += 1;
+                *bytes += size;
+            } else if e.3 {
+                println!("{}{}/", indent, e.0);
+                if depth < 6 {
+                    walk(fat, e.1, depth + 1, files, bytes)?;
+                }
+            } else {
+                println!("{}{}  {} bytes", indent, e.0, e.2);
+                *files += 1;
+                *bytes += e.2 as u64;
+            }
+        }
+        Ok(())
+    }
+    walk(&mut fat, start, 1, &mut files, &mut bytes)?;
+    println!("{} files, {:.1} MiB", files, bytes as f64 / (1 << 20) as f64);
+    Ok(())
 }
 
 /// Typed lines as a terminal sends them: Enter is a carriage return.
