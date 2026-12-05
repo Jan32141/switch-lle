@@ -16,3 +16,4 @@ saved_writes.bin
 *.img.xz
 boot.log*
 /os/build
+/sl_old_runs
