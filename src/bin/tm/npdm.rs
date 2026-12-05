@@ -151,6 +151,45 @@ mod tests {
 /// Describe the debug permissions of the installed system programs in the
 /// SYSTEM partition of a raw NAND image (read only): dmnt (0x0d) and tma
 /// (0x1001) by default, or the given program ids.
+/// Every program installed on the NAND's SYSTEM partition: its id and
+/// the name in its main.npdm (META name, at 0x20, 16 bytes).
+pub fn list_nand(path: &str, keys_path: &str) -> Result<(), String> {
+    let text = std::fs::read_to_string(keys_path).map_err(|e| format!("{}: {}", keys_path, e))?;
+    let map = switch_lle::loader::parse_key_file(&text);
+    let bis = map.get("bis_key_02").filter(|k| k.len() == 32).ok_or("bis_key_02 missing from the key file")?;
+    let mut keys = Keys::new(&map, None);
+    let mut fat = super::nandfs::Fat::open(super::nandfs::Part::open(path, "SYSTEM", bis)?)?;
+    let contents = fat.find(0, "Contents")?;
+    let registered = fat.find(contents.1, "registered")?;
+    let mut found: Vec<(u64, String)> = Vec::new();
+    for e in fat.list(registered.1)? {
+        if !e.0.ends_with(".nca") {
+            continue;
+        }
+        let parts = fat.nca_parts(&e)?;
+        let head = fat.read_nca(&parts, Some(0xc00))?;
+        let Ok(probe) = Nca::open(head, &keys) else { continue };
+        if probe.content_type != 0 {
+            continue;
+        }
+        let name = Nca::open(fat.read_nca(&parts, None)?, &keys)
+            .and_then(|nca| nca.pfs0_files(&mut keys))
+            .ok()
+            .and_then(|files| files.into_iter().find(|(n, _)| n == "main.npdm").map(|f| f.1))
+            .filter(|npdm| npdm.len() >= 0x30 && &npdm[..4] == b"META")
+            .map(|npdm| String::from_utf8_lossy(&npdm[0x20..0x30]).trim_end_matches('\0').to_string())
+            .unwrap_or_else(|| "(no name)".into());
+        found.push((probe.program_id, name));
+    }
+    found.sort();
+    found.dedup();
+    for (id, name) in &found {
+        println!("{:016x}  {}", id, name);
+    }
+    println!("{} programs", found.len());
+    Ok(())
+}
+
 pub fn run_nand(path: &str, keys_path: &str, ids: &[u64]) -> Result<(), String> {
     let text = std::fs::read_to_string(keys_path).map_err(|e| format!("{}: {}", keys_path, e))?;
     let map = switch_lle::loader::parse_key_file(&text);

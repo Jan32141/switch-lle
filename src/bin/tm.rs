@@ -44,6 +44,8 @@ Start the emulator with SL_TM_PORT=<port> (and the dev kit on USB), then:
                                                 with dir, also save its ExeFS files there
     switch-lle-tm nand-npdm <rawnand> <keys> [id..]  the same for installed system
                                                 programs (default dmnt and tma), read only
+    switch-lle-tm nand-programs <rawnand> <keys>  every installed system program: id and name
+                                                (from its main.npdm), read only
     switch-lle-tm sd-ls <sd.img> [dir]          list an SD card image's folders and files with their
                                                 sizes (default Nintendo/Contents: installed and
                                                 half-installed content), read only
@@ -290,6 +292,11 @@ fn run() -> Result<(), String> {
         let path = args.get(1).ok_or("sd-ls needs the SD card image")?;
         let dir = args.get(2).map_or("Nintendo/Contents", |d| d.as_str());
         return sd_ls(path, dir);
+    }
+    if cmd == "nand-programs" {
+        let path = args.get(1).ok_or("nand-programs needs the rawnand path")?;
+        let keys = args.get(2).ok_or("nand-programs needs a key file")?;
+        return npdm::list_nand(path, keys);
     }
     if cmd == "nand-npdm" {
         let path = args.get(1).ok_or("nand-npdm needs the rawnand path")?;
