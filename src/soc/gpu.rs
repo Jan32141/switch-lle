@@ -561,6 +561,15 @@ impl GpuBack {
                 }
                 _ => {}
             }
+            let part = match &a {
+                super::maxwell3d::Action::Fill { .. } => T_FILLS,
+                super::maxwell3d::Action::Draw { .. } => T_DRAWS,
+                super::maxwell3d::Action::Copy(_) => T_COPIES,
+                super::maxwell3d::Action::Compute { .. } => T_COMPUTE,
+                super::maxwell3d::Action::ClearZeta { .. } => T_ZETA,
+                super::maxwell3d::Action::Blit(_) => T_BLITS,
+            };
+            let _time = TimeOn(part, std::time::Instant::now());
             match a {
                 // A pattern as long as the fill is data (constant buffer
                 // uploads): write it as is.
@@ -783,6 +792,29 @@ struct Worker {
     seen_done: u64,
 }
 
+/// Host time of the GPU's command processing by part (ns): see the T_*
+/// indices. Parts nest in kicks (T_KICKS is the whole of each kick).
+pub static THREAD_NS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+pub const T_KICKS: usize = 0;
+pub const T_MACROS: usize = 1;
+pub const T_FILLS: usize = 2;
+pub const T_DRAWS: usize = 3;
+pub const T_COPIES: usize = 4;
+pub const T_COMPUTE: usize = 5;
+pub const T_ZETA: usize = 6;
+pub const T_BLITS: usize = 7;
+/// Collecting write-backs before a kick's syncpoints are reported.
+pub const T_SYNC_WB: usize = 8;
+
+/// Adds the time since `.1` to THREAD_NS[.0] when dropped.
+pub struct TimeOn(pub usize, pub std::time::Instant);
+
+impl Drop for TimeOn {
+    fn drop(&mut self) {
+        THREAD_NS[self.0].fetch_add(self.1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Host time the CPU thread spent waiting for the worker (ns).
 pub static WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -849,6 +881,7 @@ impl Worker {
                         // back from the host GPU (else a frame shows the
                         // buffer as it was cleared: black flicker).
                         if !incrs.is_empty() && crate::log::flag("SL_GPU_SYNC_WB", true) {
+                            let _time = TimeOn(T_SYNC_WB, std::time::Instant::now());
                             b.renderer.finish_pending_all(&mut ctx);
                         }
                         incrs
@@ -1109,6 +1142,7 @@ impl GpuBack {
     /// Run the GPFIFO entries the driver added to channel `ch` (up to
     /// `put`), then report them done in USERD GP_GET.
     fn kick(&mut self, ch: u32, put: u32, regs: KickRegs, ctx: &mut Ctx) {
+        let _time = TimeOn(T_KICKS, std::time::Instant::now());
         let ccsr = regs.ccsr;
         if ccsr & (1 << 31) == 0 {
             crate::warn!("GPU: channel {} kicked but not bound", ch);
@@ -1203,7 +1237,7 @@ impl GpuBack {
     /// One method write to a subchannel.
     fn method(&mut self, ch: u32, inst: u64, sub: u32, m: u32, v: u32, ctx: &mut Ctx) {
         self.chan_state.insert((ch, m), v);
-        if self.methods_seen.insert((ch, sub, m)) {
+        if crate::log::enabled(crate::log::Level::Debug) && self.methods_seen.insert((ch, sub, m)) {
             crate::debug!("GPU: channel {} subchannel {} method {:#x} = {:#x}", ch, sub, m * 4, v);
         }
         let arg = |g: &Self, k: u32| g.chan_state.get(&(ch, k)).copied().unwrap_or(0);

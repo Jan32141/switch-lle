@@ -451,7 +451,8 @@ pub struct Engines {
 
 #[derive(Default)]
 struct Mme {
-    code: Vec<u32>,
+    /// Shared: each macro call runs from it without copying it.
+    code: std::sync::Arc<Vec<u32>>,
     entry: Vec<u32>,
     upload: usize,
     bind: usize,
@@ -600,10 +601,11 @@ impl Engines {
             MACRO_UPLOAD_ADDRESS => self.mme.entry(ch).or_default().upload = v as usize,
             MACRO_UPLOAD_DATA => {
                 let mme = self.mme.entry(ch).or_default();
-                if mme.code.len() <= mme.upload {
-                    mme.code.resize(mme.upload + 1, 0);
+                let code = std::sync::Arc::make_mut(&mut mme.code);
+                if code.len() <= mme.upload {
+                    code.resize(mme.upload + 1, 0);
                 }
-                mme.code[mme.upload] = v;
+                code[mme.upload] = v;
                 mme.upload += 1;
             }
             MACRO_START_ADDR_BIND => self.mme.entry(ch).or_default().bind = v as usize,
@@ -752,6 +754,8 @@ impl Engines {
     /// with the first parameter; results can set a method address and send
     /// values to it (as method writes on the same subchannel).
     fn run_macro(&mut self, ch: u32, inst: u64, sub: u32, idx: usize, params: &[u32]) {
+        let t = std::time::Instant::now();
+        let _time = super::gpu::TimeOn(super::gpu::T_MACROS, t);
         let Some(mme) = self.mme.get(&ch) else { return };
         let Some(&start) = mme.entry.get(idx) else {
             crate::warn!("GPU: macro {} called but not bound", idx);

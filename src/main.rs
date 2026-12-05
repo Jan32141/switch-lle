@@ -1090,6 +1090,25 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
                     wb[0], wb[1], wb[2], wb[3]
                 );
             }
+            {
+                use switch_lle::soc::gpu::{THREAD_NS, T_BLITS, T_COMPUTE, T_COPIES, T_DRAWS, T_FILLS, T_KICKS, T_MACROS, T_SYNC_WB, T_ZETA};
+                let t: Vec<f64> = THREAD_NS.iter().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9 / dt * 100.0).collect();
+                if t[T_KICKS] > 0.0 {
+                    eprintln!(
+                        "[gpu  ] GPU commands {:.0}% of host time: macros {:.0}, draws {:.0}, fills {:.0}, copies {:.0}, 2D blits {:.0}, compute {:.0}, depth clears {:.0}, rest (command decoding) {:.0}; collecting write-backs for syncpoints {:.0}%",
+                        t[T_KICKS],
+                        t[T_MACROS],
+                        t[T_DRAWS],
+                        t[T_FILLS],
+                        t[T_COPIES],
+                        t[T_BLITS],
+                        t[T_COMPUTE],
+                        t[T_ZETA],
+                        (t[T_KICKS] - t[T_MACROS] - t[T_DRAWS] - t[T_FILLS] - t[T_COPIES] - t[T_BLITS] - t[T_COMPUTE] - t[T_ZETA]).max(0.0),
+                        t[T_SYNC_WB]
+                    );
+                }
+            }
             last_gpu = g;
             // Buffered [info] lines would otherwise lag behind this line.
             switch_lle::log::flush();
