@@ -207,6 +207,42 @@ pub fn translate_brx(prog: &Program, targets: &[usize]) -> Option<Translation> {
     translate_with(prog, None, Some(targets))
 }
 
+/// Whether an instruction of this kind writes a register named by its
+/// bits 0..8 (control flow, stores and predicate-setting instructions
+/// have other fields there).
+fn writes_reg(k: Op) -> bool {
+    !matches!(
+        k,
+        Op::Other
+            | Op::BRA
+            | Op::BRK
+            | Op::BRX
+            | Op::SYNC
+            | Op::SSY
+            | Op::PBK
+            | Op::EXIT
+            | Op::KIL
+            | Op::NOP
+            | Op::BAR
+            | Op::MEMBAR
+            | Op::DEPBAR
+            | Op::STG
+            | Op::STS
+            | Op::STL
+            | Op::AST
+            | Op::RED
+            | Op::ISETP_cbuf
+            | Op::ISETP_imm
+            | Op::ISETP_reg
+            | Op::FSETP_cbuf
+            | Op::FSETP_imm
+            | Op::FSETP_reg
+            | Op::R2P_cbuf
+            | Op::R2P_imm
+            | Op::R2P_reg
+    )
+}
+
 /// Where the program's indirect branches can go, read from the constant
 /// buffers (`cbuf(slot, byte offset)`). Compilers emit a switch as: clamp
 /// the case index (IMNMX with an immediate, PT), scale it (SHL by 2), load
@@ -217,7 +253,7 @@ pub fn brx_targets(prog: &Program, cbuf: &dyn Fn(u32, u32) -> u32) -> Option<Vec
     let code = &prog.code;
     let mut out = BTreeSet::new();
     // The nearest earlier instruction writing register `r`.
-    let writer = |from: usize, r: u64| (from.saturating_sub(96)..from).rev().find(|&k| k % 4 != 0 && prog.kinds[k] != Op::Other && bits(code[k], 0, 8) == r);
+    let writer = |from: usize, r: u64| (from.saturating_sub(96)..from).rev().find(|&k| k % 4 != 0 && writes_reg(prog.kinds[k]) && bits(code[k], 0, 8) == r);
     for here in 0..code.len() {
         if here % 4 == 0 || prog.kinds[here] != Op::BRX {
             continue;
@@ -261,7 +297,7 @@ pub fn brx_targets(prog: &Program, cbuf: &dyn Fn(u32, u32) -> u32) -> Option<Vec
 /// the branch (index, opcode, word), to see what the compiler did.
 pub fn brx_report(prog: &Program) -> String {
     let code = &prog.code;
-    let writer = |from: usize, r: u64| (from.saturating_sub(96)..from).rev().find(|&k| k % 4 != 0 && prog.kinds[k] != Op::Other && bits(code[k], 0, 8) == r);
+    let writer = |from: usize, r: u64| (from.saturating_sub(96)..from).rev().find(|&k| k % 4 != 0 && writes_reg(prog.kinds[k]) && bits(code[k], 0, 8) == r);
     let mut out = String::new();
     for here in 0..code.len() {
         if here % 4 == 0 || prog.kinds[here] != Op::BRX {
@@ -1181,6 +1217,30 @@ mod tests {
             let done = run(&mut t, &prog, &mut Inputs);
             println!("{}: finished {}", path.file_name().unwrap().to_string_lossy(), done);
         }
+    }
+
+    /// A jump table whose index passes a SYNC (whose low bits look like
+    /// a destination register) on its way to the BRX.
+    #[test]
+    fn brx_targets_skip_control_flow() {
+        let with_regs = |w: u64, d: u64, a: u64| w & !0xffff | a << 8 | d;
+        let ctrl = 0x001f_c400_ffe0_07e0u64;
+        let code = vec![
+            ctrl,
+            with_regs(0x3820_0380_0047_0000, 15, 1), // IMNMX.U32 R15, R1, 4
+            0xf0f8_0000_0000_000f,                   // SYNC
+            with_regs(0x3848_0000_0027_0000, 14, 15), // SHL R14, R15, 2
+            ctrl,
+            with_regs(0xef94_0010_0007_0000, 13, 14), // LDC R13, c[1][R14 + 0x100]
+            0xe250_0000_0000_0d0f,                   // BRX R13
+            0x50b0_0000_0007_0f00,                   // NOP
+        ];
+        let prog = Program::new(code);
+        let kinds: Vec<Op> = [1, 2, 3, 5, 6].iter().map(|&k| prog.kinds[k]).collect();
+        assert_eq!(kinds, [Op::IMNMX_imm, Op::SYNC, Op::SHL_imm, Op::LDC, Op::BRX]);
+        let targets = brx_targets(&prog, &|_, _| 0).expect("jump table found");
+        assert!(!targets.is_empty());
+        assert!(brx_report(&prog).contains("matches"));
     }
 
     /// Print the instructions around each BRX of the dumped shaders.
