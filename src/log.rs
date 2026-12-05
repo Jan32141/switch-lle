@@ -31,10 +31,10 @@ pub fn flag(name: &str, default: bool) -> bool {
 /// piece of hardware behaved before (to find which change broke a guest).
 /// "-NAME" keeps that one new ("all,-TMR": everything old but TMR).
 /// Names: HALT TMR CAR I2C PMC DISPLAY FUSES SPI GIC UART DCZID;
-/// DISPLAY is both DISPLAY_IRQ (the display controller's interrupt drops
-/// when its status is cleared) and DISPLAY_POWER (its partitions come up
-/// powered).
-pub const LEGACY_NAMES: [&str; 12] = ["HALT", "TMR", "CAR", "I2C", "PMC", "DISPLAY_IRQ", "DISPLAY_POWER", "FUSES", "SPI", "GIC", "UART", "DCZID"];
+/// DISPLAY is DISPLAY_IRQ (the display controller's interrupt drops when
+/// its status is cleared). (DISPLAY_POWER, display partitions powered from
+/// the start, was wrong and is gone: they come up unpowered.)
+pub const LEGACY_NAMES: [&str; 11] = ["HALT", "TMR", "CAR", "I2C", "PMC", "DISPLAY_IRQ", "FUSES", "SPI", "GIC", "UART", "DCZID"];
 
 pub fn legacy(name: &str) -> bool {
     static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();

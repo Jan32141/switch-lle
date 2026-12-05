@@ -23,11 +23,15 @@ const DPD_CODE_ON: u32 = 2;
 const CNTRL_MAIN_RST: u32 = 1 << 4;
 const TOGGLE_START: u32 = 1 << 8;
 
-/// Partitions powered on after the BootROM: CRAIL (0) is the CPU rail;
-/// DISA (18) and DISB (19), the display controllers, come up powered (boot
-/// loaders draw without powering them, and Linux' tegradc ignores - and
-/// so never clears - interrupts of a display it believes unpowered).
-const DEFAULT_POWERED: u32 = (1 << 0) | (1 << 14) | (1 << 15) | (1 << 18) | (1 << 19);
+/// Partitions powered on after the BootROM: CRAIL (0) is the CPU rail.
+/// DISA (18) and DISB (19), the display controllers, come up unpowered:
+/// whoever starts first powers them (PWRGATE_TOGGLE flips the state, so a
+/// display that read as powered here was switched off by Horizon's boot
+/// powering it: black screen after the logo). A bootloader that draws
+/// without powering them still can (power gating is not modelled), and a
+/// Linux started straight from a payload sees its display as unpowered,
+/// as it would on the hardware.
+const DEFAULT_POWERED: u32 = (1 << 0) | (1 << 14) | (1 << 15);
 
 pub struct Pmc {
     regs: RegFile,
@@ -50,7 +54,7 @@ impl Pmc {
         regs.set(GPU_RG_CNTRL, 1);
         Pmc {
             regs,
-            pwrgate_status: if crate::legacy!("DISPLAY_POWER") { DEFAULT_POWERED & !(3 << 18) } else { DEFAULT_POWERED },
+            pwrgate_status: DEFAULT_POWERED,
             rtc: RegFile::default(),
             rtc_shadow_seconds: 0,
             rtc_base_seconds: 0,

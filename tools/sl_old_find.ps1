@@ -21,7 +21,7 @@ param(
 )
 $EmuArgs = $Emu -split '\s+' | Where-Object { $_ -ne "" }
 
-$names = "HALT", "TMR", "CAR", "I2C", "PMC", "DISPLAY_IRQ", "DISPLAY_POWER", "FUSES", "SPI", "GIC", "UART", "DCZID"
+$names = "HALT", "TMR", "CAR", "I2C", "PMC", "DISPLAY_IRQ", "FUSES", "SPI", "GIC", "UART", "DCZID"
 if ($Only) { $names = $Only -split ',' | ForEach-Object { $_.Trim().ToUpper() } | Where-Object { $_ } }
 New-Item -ItemType Directory -Force -Path sl_old_runs | Out-Null
 
