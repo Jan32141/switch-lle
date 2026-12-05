@@ -10,6 +10,10 @@
 # (Leave out --sd-writable: the SD image would be written by every run.)
 param(
     [int]$Seconds = 150,
+    # Only these changes (comma separated), e.g. -Only DISPLAY_IRQ,DISPLAY_POWER
+    [string]$Only = "",
+    # Leave out the check run (everything rolled back).
+    [switch]$NoCheck,
     [int]$MinDraws = 500,
     [string]$Exe = "target\dist\switch-lle.exe",
     # The emulator's arguments, in one string (paths without spaces).
@@ -17,7 +21,8 @@ param(
 )
 $EmuArgs = $Emu -split '\s+' | Where-Object { $_ -ne "" }
 
-$names = "HALT", "TMR", "CAR", "I2C", "PMC", "DISPLAY", "FUSES", "SPI", "GIC", "UART", "DCZID"
+$names = "HALT", "TMR", "CAR", "I2C", "PMC", "DISPLAY_IRQ", "DISPLAY_POWER", "FUSES", "SPI", "GIC", "UART", "DCZID"
+if ($Only) { $names = $Only -split ',' | ForEach-Object { $_.Trim().ToUpper() } | Where-Object { $_ } }
 New-Item -ItemType Directory -Force -Path sl_old_runs | Out-Null
 
 function Run-One([string]$old, [string]$tag) {
@@ -36,9 +41,11 @@ function Run-One([string]$old, [string]$tag) {
 }
 
 $results = @()
-Write-Host "Check run: everything old (should boot)"
-$results += Run-One "ALL" "all-old"
-$results[-1] | Format-Table -AutoSize | Out-String | Write-Host
+if (-not $NoCheck) {
+    Write-Host "Check run: everything old (should boot)"
+    $results += Run-One "ALL" "all-old"
+    $results[-1] | Format-Table -AutoSize | Out-String | Write-Host
+}
 foreach ($n in $names) {
     Write-Host "Run: everything old but $n"
     $results += Run-One "ALL,-$n" "new-$n"

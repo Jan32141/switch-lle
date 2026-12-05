@@ -30,8 +30,11 @@ pub fn flag(name: &str, default: bool) -> bool {
 /// SL_OLD=<names> (comma separated, or "all"): go back to how a changed
 /// piece of hardware behaved before (to find which change broke a guest).
 /// "-NAME" keeps that one new ("all,-TMR": everything old but TMR).
-/// Names: HALT TMR CAR I2C PMC DISPLAY FUSES SPI GIC UART DCZID.
-pub const LEGACY_NAMES: [&str; 11] = ["HALT", "TMR", "CAR", "I2C", "PMC", "DISPLAY", "FUSES", "SPI", "GIC", "UART", "DCZID"];
+/// Names: HALT TMR CAR I2C PMC DISPLAY FUSES SPI GIC UART DCZID;
+/// DISPLAY is both DISPLAY_IRQ (the display controller's interrupt drops
+/// when its status is cleared) and DISPLAY_POWER (its partitions come up
+/// powered).
+pub const LEGACY_NAMES: [&str; 12] = ["HALT", "TMR", "CAR", "I2C", "PMC", "DISPLAY_IRQ", "DISPLAY_POWER", "FUSES", "SPI", "GIC", "UART", "DCZID"];
 
 pub fn legacy(name: &str) -> bool {
     static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -41,10 +44,12 @@ pub fn legacy(name: &str) -> bool {
 
 fn legacy_in(v: &str, name: &str) -> bool {
     let names: Vec<&str> = v.split(',').map(str::trim).collect();
-    if names.iter().any(|n| n.strip_prefix('-') == Some(name)) {
+    // DISPLAY names both of its parts.
+    let is = |n: &str| n == name || (n == "DISPLAY" && name.starts_with("DISPLAY_"));
+    if names.iter().any(|n| n.strip_prefix('-').is_some_and(is)) {
         return false;
     }
-    names.iter().any(|&n| n == "ALL" || n == name)
+    names.iter().any(|&n| n == "ALL" || is(n))
 }
 
 #[cfg(test)]
@@ -53,6 +58,8 @@ fn legacy_names_and_exceptions() {
     assert!(legacy_in("ALL", "TMR") && legacy_in("TMR,GIC", "GIC"));
     assert!(!legacy_in("ALL,-TMR", "TMR") && legacy_in("ALL,-TMR", "GIC"));
     assert!(!legacy_in("", "TMR") && !legacy_in("GIC", "TMR"));
+    assert!(legacy_in("DISPLAY", "DISPLAY_IRQ") && !legacy_in("ALL,-DISPLAY", "DISPLAY_POWER"));
+    assert!(!legacy_in("ALL,-DISPLAY_IRQ", "DISPLAY_IRQ") && legacy_in("ALL,-DISPLAY_IRQ", "DISPLAY_POWER"));
 }
 
 /// `legacy(name)`, looked up once per call site (for hot paths).

@@ -50,7 +50,7 @@ impl Pmc {
         regs.set(GPU_RG_CNTRL, 1);
         Pmc {
             regs,
-            pwrgate_status: if crate::legacy!("DISPLAY") { DEFAULT_POWERED & !(3 << 18) } else { DEFAULT_POWERED },
+            pwrgate_status: if crate::legacy!("DISPLAY_POWER") { DEFAULT_POWERED & !(3 << 18) } else { DEFAULT_POWERED },
             rtc: RegFile::default(),
             rtc_shadow_seconds: 0,
             rtc_base_seconds: 0,

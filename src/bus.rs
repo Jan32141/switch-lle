@@ -798,7 +798,7 @@ impl Bus {
             // is cleared (not only at the next frame: Linux' tegradc would
             // take it again and again until then).
             for (i, base) in [0x5420_0000u64, 0x5424_0000].into_iter().enumerate() {
-                if (base..base + 0x4_0000).contains(&addr) && !crate::legacy!("DISPLAY") {
+                if (base..base + 0x4_0000).contains(&addr) && !crate::legacy!("DISPLAY_IRQ") {
                     self.dev.gic.set_spi(display::DC_IRQS[i], self.dev.display[i].interrupt_line());
                 }
             }
