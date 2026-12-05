@@ -256,6 +256,54 @@ pub fn brx_targets(prog: &Program, cbuf: &dyn Fn(u32, u32) -> u32) -> Option<Vec
     Some(out.into_iter().collect())
 }
 
+/// Why `brx_targets` found no jump table, for each indirect branch: the
+/// step of the pattern that did not match and the instructions before
+/// the branch (index, opcode, word), to see what the compiler did.
+pub fn brx_report(prog: &Program) -> String {
+    let code = &prog.code;
+    let writer = |from: usize, r: u64| (from.saturating_sub(96)..from).rev().find(|&k| k % 4 != 0 && prog.kinds[k] != Op::Other && bits(code[k], 0, 8) == r);
+    let mut out = String::new();
+    for here in 0..code.len() {
+        if here % 4 == 0 || prog.kinds[here] != Op::BRX {
+            continue;
+        }
+        let i = code[here];
+        let step = (|| {
+            let Some(ldc) = writer(here, bits(i, 8, 8)) else { return format!("no instruction writes R{} (the branch register) before it", bits(i, 8, 8)) };
+            let l = code[ldc];
+            if prog.kinds[ldc] != Op::LDC {
+                return format!("R{} comes from {} at {}, not LDC", bits(i, 8, 8), prog.ops[ldc].unwrap_or("?"), ldc);
+            }
+            if bits(l, 44, 2) == 2 || matches!(bits(l, 48, 3), 0..=3 | 5) {
+                return format!("LDC at {} is not a plain 32-bit load (mode {}, size {})", ldc, bits(l, 44, 2), bits(l, 48, 3));
+            }
+            let Some(shl) = writer(ldc, bits(l, 8, 8)) else { return format!("no instruction writes the LDC index R{}", bits(l, 8, 8)) };
+            let s = code[shl];
+            if prog.kinds[shl] != Op::SHL_imm || imm20(s) != 2 {
+                return format!("the LDC index comes from {} at {}, not SHL by 2", prog.ops[shl].unwrap_or("?"), shl);
+            }
+            let Some(mnmx) = writer(shl, bits(s, 8, 8)) else { return "no instruction writes the SHL source".into() };
+            let m = code[mnmx];
+            if prog.kinds[mnmx] != Op::IMNMX_imm || bits(m, 39, 3) != 7 || bit(m, 42) || bit(m, 48) || imm20(m) > 64 {
+                return format!("the SHL source comes from {} at {}, not an unsigned IMNMX with an immediate <= 64", prog.ops[mnmx].unwrap_or("?"), mnmx);
+            }
+            "matches".into()
+        })();
+        let _ = writeln!(out, "  BRX at {} (R{}): {}", here, bits(i, 8, 8), step);
+        let mut shown = 0;
+        let mut k = here;
+        while k > 0 && shown < 14 {
+            k -= 1;
+            if k % 4 == 0 {
+                continue;
+            }
+            let _ = writeln!(out, "    {:5} {:10} {:016x}", k, prog.ops[k].unwrap_or("?"), code[k]);
+            shown += 1;
+        }
+    }
+    out
+}
+
 /// `translate`; with `stop` = Some(n), the shader writes its registers and
 /// predicates to storage buffer 31 when it is about to run its n-th
 /// instruction (for finding where it parts from the interpreter).

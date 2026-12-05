@@ -142,7 +142,11 @@ impl GlRenderer {
         let cbuf = |slot: u32, o: u32| cbufs.get(slot as usize).and_then(|w| w.get(o as usize / 4)).copied().unwrap_or(0);
         let targets = brx_targets(ps, &cbuf);
         if targets.is_none() && !self.programs.contains_key(&(ps_hash ^ 1)) {
-            crate::info!("GPU: pixel shader {:016x} has an indirect branch not through a jump table: drawn in software", ps_hash);
+            crate::info!(
+                "GPU: pixel shader {:016x} has an indirect branch not through a jump table: drawn in software\n{}",
+                ps_hash,
+                crate::soc::shader::glsl::brx_report(ps).trim_end()
+            );
         }
         let hash = ps_hash ^ targets.as_ref().map_or(1, |t| super::data_hash(super::as_bytes(t)).rotate_left(17));
         if !self.programs.contains_key(&hash) {
