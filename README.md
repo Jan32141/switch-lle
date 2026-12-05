@@ -173,10 +173,10 @@ console still counts as connected.
 | `SL_TM_PORT=<port>` | the PC end of a dev kit's USB target manager link (`tma`, with `SL_SETTING='bsp0!tm_transport=usb'` and a PC cable, `SL_USB_AT=40000:1`) as a TCP server on 127.0.0.1; `switch-lle-tm` talks to it (`SL_TM_LOG=1` logs the bytes) |
 | `SL_UART_PORT=<port>` | the console's serial ports (UART A–E) over TCP on 127.0.0.1: `switch-lle-tm --port <port> uart [A-E]` shows what that port sends and types what you enter (Enter sends a carriage return) |
 | `SL_HB_PORT=<port>` | play the PC on an SDEV's PCIe host bridge (tma's default transport there): the card answers tma's handshake and passes its messages to a TCP client on 127.0.0.1 (`switch-lle-tm hb watch`; `SL_HB_LOG=1` logs registers and messages) |
-| `SL_USB_LAN=1` | USB Ethernet adapter on the USB-C port (`SL_XHCI_LOG=1`, `SL_PD_LOG=1` to trace); it is plugged in (a plug event, as a cable would) 3 s after the system's USB service first commands the USB-C controller (at the latest at 40 s); `SL_USB_LAN_AT=<ms>` plugs it in at that emulated time instead, `0` from power-on |
+| `SL_USB_LAN=1` | USB Ethernet adapter on the USB-C port (`SL_XHCI_LOG=1`, `SL_PD_LOG=1` to trace); plugged in from power-on, as on a real console (the USB-C controller reports it with an alert when it starts); `SL_USB_LAN_AT=<ms>` plugs it in at that emulated time instead, as a plug event |
 
 **Wired LAN works** on development firmware: with `SL_USB_LAN=1` the
-adapter is plugged in as soon as the system's USB service runs, the
+adapter is plugged in from power-on, the
 system brings up its USB host, and System Settings → Internet shows a
 wired connection with an address from the emulator (`10.13.37.x`).
 
