@@ -538,13 +538,14 @@ impl DrawIo<'_, '_> {
                             // The unmapped tail reads as zeros (and its
                             // pages are not watched).
                             let mapped = super::gpu::gpu_mapped_len(self.ctx, self.inst, va, size as usize);
+                            // Watched before it is read (see `load_texture`).
+                            let pages = phys_pages(self.ctx, self.inst, va, mapped as u64);
+                            let pages = self.gens.watch(self.ctx, pages);
                             let mut raw = vec![0u8; size as usize];
                             gpu_read(self.ctx, self.inst, va, &mut raw[..mapped]);
                             let hash = data_hash(&raw);
                             let words: Arc<Vec<u32>> =
                                 Arc::new(raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect());
-                            let pages = phys_pages(self.ctx, self.inst, va, mapped as u64);
-                            let pages = self.gens.watch(self.ctx, pages);
                             if self.cb_store.len() >= 4096 {
                                 self.cb_store.clear();
                             }
@@ -658,11 +659,15 @@ impl DrawIo<'_, '_> {
                 return Some(t);
             }
         }
+        // Watched before it is read: a write while (or after) it is read
+        // is noticed next time. (Watched after, a write in between, from a
+        // CPU core running beside the GPU thread, was lost: HOME's font
+        // texture kept letters it got late missing.)
+        let pages = phys_pages(self.ctx, self.inst, va, size);
+        let pages = self.gens.watch(self.ctx, pages);
         let mut data = vec![0u8; size as usize];
         gpu_read(self.ctx, self.inst, va, &mut data);
         let hash = data_hash(&data);
-        let pages = phys_pages(self.ctx, self.inst, va, size);
-        let pages = self.gens.watch(self.ctx, pages);
         if let Some((h, t, watched)) = self.tex_store.get_mut(&key) {
             if *h == hash {
                 *watched = pages;
@@ -1376,6 +1381,11 @@ impl Renderer {
     fn draw_inner(&mut self, ctx: &mut Ctx, inst: u64, regs: &[u32], cbufs: &HashMap<(u32, u32), (u64, u32)>, instance: u32) {
         let t_draw = std::time::Instant::now();
         self.draws += 1;
+        // Taken for the draw and put back on every way out: lost, the
+        // write counts of watched pages start over, and a cache entry
+        // watching a page another entry then watches again reads as
+        // unwritten although it was written (HOME showed text without the
+        // letters its font texture got after a skipped draw).
         let mut gens = std::mem::take(&mut self.page_gens);
         gens.absorb(ctx);
         // Programs: VertexB (stage 1) and Pixel (stage 5).
@@ -1397,14 +1407,15 @@ impl Renderer {
                 if gens.unwritten(ctx, &watched) {
                     return Some(prog);
                 }
+                // Watched again before it is read (see `load_texture`).
+                let pages = watched.iter().map(|w| w.0).collect();
+                let watched = gens.watch(ctx, pages);
                 let mut raw = vec![0u8; SPH_SIZE + prog.code.len() * 8];
                 gpu_read(ctx, inst, va, &mut raw);
                 if data_hash(&raw) != h {
                     return None;
                 }
-                // Written but unchanged: watch it again.
-                let pages = watched.iter().map(|w| w.0).collect();
-                let watched = gens.watch(ctx, pages);
+                // Written but unchanged.
                 self.programs.insert((inst, va), (h, prog.clone(), inst, watched));
                 Some(prog)
             });
@@ -1434,7 +1445,14 @@ impl Renderer {
                         self.programs.clear();
                     }
                     let pages = phys_pages(ctx, inst, va, (SPH_SIZE + prog.code.len() * 8) as u64);
-                    let watched = gens.watch(ctx, pages);
+                    let mut watched = gens.watch(ctx, pages);
+                    // Its length is known only once read: watched after,
+                    // so read again; a change in between is not kept.
+                    let mut again = vec![0u8; SPH_SIZE + prog.code.len() * 8];
+                    gpu_read(ctx, inst, va, &mut again);
+                    if data_hash(&again) != hash {
+                        watched.clear();
+                    }
                     self.programs.insert((inst, va), (hash, prog.clone(), inst, watched));
                     prog
                 }
@@ -1447,12 +1465,14 @@ impl Renderer {
         }
         let [Some(vs), Some(ps)] = progs else {
             note_skip(format!("no vertex or pixel program (program region {:#x})", base));
+            self.page_gens = gens;
             return;
         };
         let t_progs = std::time::Instant::now();
         self.setup_ns[0] += t_progs.duration_since(t_draw).as_nanos() as u64;
         if vs.is_empty() || ps.is_empty() {
             note_skip(format!("empty program (vertex {} / pixel {} instructions)", vs.code.len(), ps.code.len()));
+            self.page_gens = gens;
             return;
         }
 
@@ -1464,6 +1484,7 @@ impl Renderer {
                 "render target {:#x} {}x{} format {:#x} ({} bytes per pixel) not supported",
                 rt.va, rt.width, rt.height, rt.format, rt.bytes_per_pixel()
             ));
+            self.page_gens = gens;
             return;
         }
 
@@ -1522,6 +1543,7 @@ impl Renderer {
                 if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     crate::warn!("GPU: topology {:#x} not drawn", topology);
                 }
+                self.page_gens = gens;
                 return;
             }
         };
@@ -1779,13 +1801,14 @@ impl Renderer {
                         // New, or written in memory since: upload it whole.
                         let t_up = std::time::Instant::now();
                         self.res_stats[1] += 1;
+                        // Watched before it is read (see `load_texture`).
+                        let pages = phys_pages(io.ctx, inst, rt.va, size as u64);
+                        res.watched = io.gens.watch(io.ctx, pages);
                         let mut raw = vec![0u8; size];
                         gpu_read(io.ctx, inst, rt.va, &mut raw);
                         let mut px = vec![0u8; (w * h * 4) as usize];
                         copy_box_from_target(&rt, (0, w, 0, h), &raw, &mut px);
                         gl.upload(rt.va, w, h, bgra, &px);
-                        let pages = phys_pages(io.ctx, inst, rt.va, size as u64);
-                        res.watched = io.gens.watch(io.ctx, pages);
                         res.dirty = None;
                         self.res_stats[2] += t_up.elapsed().as_nanos() as u64;
                     }
