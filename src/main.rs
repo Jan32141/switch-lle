@@ -1092,6 +1092,13 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
             }
             {
                 use switch_lle::soc::gpu::{THREAD_NS, T_BLITS, T_COMPUTE, T_COPIES, T_DRAWS, T_FILLS, T_KICKS, T_MACROS, T_SYNC_WB, T_ZETA};
+                let sw: Vec<u64> = switch_lle::soc::gpu3d::SW_DRAWS.iter().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
+                if sw.iter().any(|&n| n > 0) {
+                    eprintln!(
+                        "[gpu  ] drawn in software instead of on the graphics card: {} (pixel shader not translated {}, render target format {}, host GPU path off {}, other {})",
+                        sw.iter().sum::<u64>(), sw[0], sw[1], sw[2], sw[3]
+                    );
+                }
                 let t: Vec<f64> = THREAD_NS.iter().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9 / dt * 100.0).collect();
                 if t[T_KICKS] > 0.0 {
                     eprintln!(

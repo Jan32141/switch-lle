@@ -297,6 +297,15 @@ const COLOR_MASK: usize = 0x680;
 /// Write-back time by part (ns): reading from the graphics card (wait,
 /// map, copy out), arranging into the target's layout, writing guest
 /// memory, re-watching the pages. Shown in the progress line.
+/// Draws made in software although the host GPU is on, by reason: the
+/// pixel shader is not translated, the render target's format is not 4
+/// bytes per pixel, the host GPU path is off, other.
+pub static SW_DRAWS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+pub const SW_SHADER: usize = 0;
+pub const SW_FORMAT: usize = 1;
+pub const SW_OFF: usize = 2;
+pub const SW_OTHER: usize = 3;
+
 pub static WRITE_BACK_NS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 fn wb_time(part: usize, t: std::time::Instant) -> std::time::Instant {
@@ -1838,6 +1847,42 @@ impl Renderer {
                 "(not a skip) draw into a GPU-resident target done on the CPU: pixel shader {:016x} ({} instructions), {} bytes per pixel, box {}..{} x {}..{}",
                 ps_hash, ps.code.len(), rt.bytes_per_pixel(), xlo, xhi, ylo, yhi
             ));
+        }
+        // Why this draw is not on the host GPU (counted, the first times logged).
+        if xlo < xhi && ylo < yhi && matches!(self.host_gpu, HostGpu::On(_)) {
+            let why = if !resident_enabled() || draw_debugging() {
+                SW_OFF
+            } else if rt.bytes_per_pixel() != 4 {
+                static FORMATS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+                let mut f = FORMATS.lock().unwrap_or_else(|e| e.into_inner());
+                if !f.contains(&rt.format) {
+                    f.push(rt.format);
+                    crate::info!("GPU: render target format {:#x} ({} bytes per pixel) is drawn in software", rt.format, rt.bytes_per_pixel());
+                }
+                SW_FORMAT
+            } else if !self.host_gpu.keeps_targets() {
+                SW_OFF
+            } else {
+                let ps_hash = data_hash(as_bytes(&ps.code));
+                let HostGpu::On(gl) = &mut self.host_gpu else { unreachable!() };
+                if gl.can_draw(&ps, ps_hash, &env.cbufs) {
+                    SW_OTHER
+                } else {
+                    static SHADERS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+                    let mut seen = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+                    if !seen.contains(&ps_hash) && seen.len() < 64 {
+                        seen.push(ps_hash);
+                        crate::info!(
+                            "GPU: pixel shader {:016x} ({} instructions) drawn in software, not translated: {:?}",
+                            ps_hash,
+                            ps.code.len(),
+                            crate::soc::shader::glsl::untranslated(&ps)
+                        );
+                    }
+                    SW_SHADER
+                }
+            };
+            SW_DRAWS[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         // Drawn on the CPU (or not at all): the GPU copy goes to memory first.
         // (A draw covering nothing writes nothing: no need.)
