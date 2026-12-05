@@ -55,6 +55,10 @@ Start the emulator with SL_TM_PORT=<port> (and the dev kit on USB), then:
     switch-lle-tm [--port N] beacon [version]   ask the console who it is (BeaconQuery)
     switch-lle-tm [--port N] connect [version]  start a session (ConnectFromHost)
 
+    switch-lle-tm [--port N] uart [A-E]         the console's serial port (emulator started with
+                                                SL_UART_PORT=N, default 20182): shows what it sends,
+                                                what you type goes to it (Enter sends a line)
+
     switch-lle-tm [--port N] hb watch           the PCIe host bridge (SL_HB_PORT): show tma's messages
     switch-lle-tm [--port N] hb send <header hex> [payload hex]
                                                 send a message to tma, show replies
@@ -293,6 +297,10 @@ fn run() -> Result<(), String> {
     }
     if cmd == "hb" {
         return hb(&args[1..], port.unwrap_or(20181), task);
+    }
+    if cmd == "uart" {
+        let which = args.get(1).map_or("A".to_string(), |p| p.to_ascii_uppercase());
+        return uart(port.unwrap_or(20182), &which);
     }
     let port = port.unwrap_or(20180);
     let mut c = TcpStream::connect(("127.0.0.1", port))
@@ -797,6 +805,65 @@ fn hb(args: &[String], port: u16, task: u32) -> Result<(), String> {
     }
 }
 
+/// Typed lines as a terminal sends them: Enter is a carriage return.
+fn typed(line: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(line.len());
+    let mut i = 0;
+    while i < line.len() {
+        match line[i] {
+            b'\r' if line.get(i + 1) == Some(&b'\n') => {
+                out.push(b'\r');
+                i += 1;
+            }
+            b'\n' => out.push(b'\r'),
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `uart`: follow one of the console's UARTs (SL_UART_PORT).
+fn uart(port: u16, which: &str) -> Result<(), String> {
+    let mut c = TcpStream::connect(("127.0.0.1", port))
+        .map_err(|e| format!("cannot connect to 127.0.0.1:{} ({}); is the emulator running with SL_UART_PORT={}?", port, e, port))?;
+    c.set_nodelay(true).ok();
+    c.write_all(format!("{}\n", which).as_bytes()).map_err(|e| e.to_string())?;
+    eprintln!("switch-lle-tm: following uart{} (Ctrl+C to stop)", which);
+    let mut w = c.try_clone().map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut buf = [0u8; 1024];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if w.write_all(&typed(&buf[..n])).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut out = std::io::stdout();
+    let mut buf = [0u8; 4096];
+    loop {
+        match c.read(&mut buf) {
+            Ok(0) => {
+                eprintln!("\nswitch-lle-tm: the emulator closed the connection");
+                return Ok(());
+            }
+            Ok(n) => {
+                // Carriage returns alone would overwrite lines on some terminals.
+                let text: Vec<u8> = buf[..n].iter().copied().filter(|&b| b != b'\r').collect();
+                out.write_all(&text).map_err(|e| e.to_string())?;
+                out.flush().ok();
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("switch-lle-tm: {}", e);
@@ -827,5 +894,6 @@ mod tests {
         assert_eq!(&b[..4], &[0x37, 0x56, 0x82, 0x78]);
         assert_eq!(&b[16..20], &[1, 0, 28, 0]);
         assert!(super::dump(b"AB\x00").contains("41 42 00"));
+        assert_eq!(super::typed(b"ls\r\nx\n"), b"ls\rx\r");
     }
 }

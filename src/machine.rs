@@ -623,6 +623,7 @@ impl Machine {
             if self.serial_in.is_some() {
                 self.take_serial_input(false);
             }
+            crate::soc::uart::net::take_input(&mut self.bus.dev.uart);
             let slice_start = self.bus.clock.us();
             let ran = self.run_slice();
             // SL_SVC_STATE: charge the slice to the thread each core runs

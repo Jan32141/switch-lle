@@ -7,6 +7,104 @@ use super::{Ctx, Mmio};
 use std::collections::VecDeque;
 use std::io::Write;
 
+/// SL_UART_PORT=<port>: the UARTs over TCP on 127.0.0.1 (`switch-lle-tm
+/// uart`). A client sends its port's letter and a newline first ("A\n");
+/// it then gets every byte that UART sends, and what it sends arrives on
+/// the UART's receive line as if typed.
+pub mod net {
+    use std::io::{BufRead, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static CLIENTS: Mutex<Vec<(char, TcpStream)>> = Mutex::new(Vec::new());
+    static INPUT: Mutex<Vec<(char, Vec<u8>)>> = Mutex::new(Vec::new());
+    static PENDING: AtomicBool = AtomicBool::new(false);
+
+    /// Start listening (SL_UART_PORT), if set.
+    pub fn start() {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if STARTED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(port) = std::env::var("SL_UART_PORT").ok().and_then(|p| p.parse::<u16>().ok()) else { return };
+        let l = match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(l) => l,
+            Err(e) => {
+                crate::warn!("SL_UART_PORT: cannot listen on 127.0.0.1:{}: {}", port, e);
+                return;
+            }
+        };
+        crate::info!("UART: on 127.0.0.1:{} (switch-lle-tm --port {} uart [A-E])", port, port);
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                std::thread::spawn(move || serve(c));
+            }
+        });
+    }
+
+    fn serve(c: TcpStream) {
+        c.set_nodelay(true).ok();
+        let Ok(read) = c.try_clone() else { return };
+        let mut r = std::io::BufReader::new(read);
+        let mut first = String::new();
+        if r.read_line(&mut first).is_err() {
+            return;
+        }
+        let port = first.trim().chars().next().map_or('A', |p| p.to_ascii_uppercase());
+        if !('A'..='E').contains(&port) {
+            let mut c = c;
+            let _ = writeln!(c, "no UART {:?} (A to E)", port);
+            return;
+        }
+        crate::info!("UART: a client follows uart{}", port);
+        let Ok(w) = c.try_clone() else { return };
+        write_timeout(&w);
+        CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).push((port, w));
+        ACTIVE.store(true, Ordering::Release);
+        let mut buf = [0u8; 256];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    INPUT.lock().unwrap_or_else(|e| e.into_inner()).push((port, buf[..n].to_vec()));
+                    PENDING.store(true, Ordering::Release);
+                }
+            }
+        }
+        let _ = c.shutdown(std::net::Shutdown::Both);
+    }
+
+    /// A byte uart `port` sends, to its clients.
+    #[inline]
+    pub fn sent(port: char, b: u8) {
+        if !ACTIVE.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut cl = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+        // A client that is gone (or stalls for a second) is dropped.
+        cl.retain_mut(|(p, s)| *p != port || s.write_all(&[b]).is_ok());
+    }
+
+    /// What clients typed, for the UARTs (the machine calls this often).
+    pub fn take_input(uarts: &mut [super::Uart]) {
+        if !PENDING.swap(false, Ordering::Acquire) {
+            return;
+        }
+        for (port, data) in std::mem::take(&mut *INPUT.lock().unwrap_or_else(|e| e.into_inner())) {
+            if let Some(u) = uarts.iter_mut().find(|u| u.port == port) {
+                u.feed(&data);
+            }
+        }
+    }
+
+    /// Clients get a second to take a byte before they are dropped.
+    pub fn write_timeout(s: &TcpStream) {
+        let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(1)));
+    }
+}
+
 const THR_RBR_DLL: u32 = 0x00;
 const IER_DLH: u32 = 0x04;
 const IIR_FCR: u32 = 0x08;
@@ -242,6 +340,7 @@ impl Uart {
 
     fn tx(&mut self, b: u8) {
         self.output.push(b);
+        net::sent(self.port, b);
         if self.raw {
             let mut out = std::io::stdout().lock();
             let _ = out.write_all(&[b]);

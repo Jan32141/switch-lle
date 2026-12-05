@@ -614,6 +614,7 @@ fn configure(m: &mut switch_lle::machine::Machine, o: &Options) {
     for u in m.bus.dev.uart.iter_mut() {
         u.echo = !o.quiet_uart;
     }
+    switch_lle::soc::uart::net::start();
     if o.serial && m.serial_in.is_none() {
         m.bus.dev.uart[0].raw = true;
         m.serial_in = Some(serial_input());
