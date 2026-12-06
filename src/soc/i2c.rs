@@ -253,16 +253,16 @@ impl Bm92t {
         chip.regs[0x4b] = 0x0603;
         chip.regs[0x4d] = 0x04b5;
         chip.regs[0x4e] = 0x03b0;
-        // SL_USB_LAN=1: a USB-C adapter with the LAN chip, plugged in from
-        // power-on as on a real console, the console being the host
-        // (SL_USB_LAN_DR picks the data role value, 2 = DFP by default).
-        // With SL_USB_LAN_AT=<ms> it is plugged in later instead, as a plug
-        // event at that emulated time.
+        // SL_USB_LAN=1: a USB-C adapter with the LAN chip, the console being
+        // the host (SL_USB_LAN_DR picks the data role value, 2 = DFP by
+        // default). It is plugged in as a plug event (alert) once the
+        // system's USB service runs (see `LanPlug`); with SL_USB_LAN_AT=0
+        // it is in from power-on instead (Horizon then never starts its USB
+        // host: it acts on the plug event).
         let mut pd = Bm92t { chip, held: false, alert: false };
-        if crate::log::flag("SL_USB_LAN", false) && lan_plug_at_ms().is_none() {
+        if crate::log::flag("SL_USB_LAN", false) && lan_plug_at_start() {
             pd.chip.regs[BM92T_STATUS1] = adapter_status1();
             pd.chip.regs[BM92T_STATUS2] = STATUS2_OTG_INSERT;
-            pd.report_attached();
             crate::info!("USB-C: a USB device (adapter) is plugged in, the console is the host (STATUS1 {:#06x})", pd.chip.regs[BM92T_STATUS1]);
         }
         pd
@@ -270,25 +270,50 @@ impl Bm92t {
 }
 
 /// SL_USB_LAN_AT=<ms>: when the LAN adapter is plugged in (emulated
-/// milliseconds); unset or 0: from power-on.
+/// milliseconds); 0: from power-on; unset: see `LanPlug`.
 pub fn lan_plug_at_ms() -> Option<u64> {
     std::env::var("SL_USB_LAN_AT").ok().and_then(|v| v.trim().parse().ok()).filter(|&ms| ms > 0)
 }
 
-/// SL_USB_LAN_AT: plugs the adapter in at that time (once).
+/// SL_USB_LAN_AT=0: the adapter is in from power-on.
+pub fn lan_plug_at_start() -> bool {
+    std::env::var("SL_USB_LAN_AT").is_ok_and(|v| v.trim() == "0")
+}
+
+/// When the system first gave the USB-C controller a command: its USB
+/// service runs and will act on a plug event (boot loaders only read the
+/// controller's identity).
+pub static PD_COMMANDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// When SL_USB_LAN plugs the adapter in, unless SL_USB_LAN_AT says.
 pub struct LanPlug {
+    /// Emulated ms to plug at, once known.
     at: Option<u64>,
+    done: bool,
 }
 
 impl LanPlug {
+    /// Milliseconds after the USB service's first command.
+    pub const AFTER_COMMAND_MS: u64 = 3000;
+    /// If no command ever comes, plug in at this time anyway.
+    pub const FALLBACK_MS: u64 = 40_000;
+
     pub fn new() -> LanPlug {
-        LanPlug { at: lan_plug_at_ms().filter(|_| crate::log::flag("SL_USB_LAN", false)) }
+        let on = crate::log::flag("SL_USB_LAN", false) && !lan_plug_at_start();
+        LanPlug { at: lan_plug_at_ms(), done: !on }
     }
 
     /// Whether to plug the adapter in now (true once).
     pub fn due(&mut self, now_ms: u64) -> bool {
-        if self.at.is_some_and(|at| now_ms >= at) {
-            self.at = None;
+        if self.done {
+            return false;
+        }
+        if self.at.is_none() && PD_COMMANDED.load(std::sync::atomic::Ordering::Relaxed) {
+            self.at = Some(now_ms + Self::AFTER_COMMAND_MS);
+        }
+        let at = self.at.unwrap_or(Self::FALLBACK_MS);
+        if now_ms >= at {
+            self.done = true;
             return true;
         }
         false
@@ -327,21 +352,6 @@ impl Bm92t {
     }
 }
 
-impl Bm92t {
-    /// A device already on the port is reported as a real BM92T does when
-    /// it starts: the plug (and OTG) alert bits and the alert line, so the
-    /// host's driver brings it up at once (with only the status bits, the
-    /// system read them once and never started its USB host).
-    fn report_attached(&mut self) {
-        if self.chip.regs[BM92T_STATUS1] & STATUS1_INSERT == 0 {
-            return;
-        }
-        let otg = self.chip.regs[BM92T_STATUS2] & STATUS2_OTG_INSERT != 0;
-        self.chip.regs[BM92T_ALERT_STATUS as usize] |= ALERT_PLUGPULL | if otg { ALERT_SRC_PLUGIN } else { 0 };
-        self.alert = true;
-    }
-}
-
 impl Default for Bm92t {
     fn default() -> Self {
         Self::new()
@@ -359,6 +369,7 @@ impl I2cDevice for Bm92t {
         }
         self.chip.write(data, ctx);
         if data.len() > 1 && data[0] == BM92T_COMMAND {
+            PD_COMMANDED.store(true, std::sync::atomic::Ordering::Relaxed);
             // Commands complete at once.
             self.chip.regs[BM92T_STATUS1] = (self.chip.regs[BM92T_STATUS1] & !(7 << 4)) | STATUS1_LASTCMD_OK;
             self.chip.regs[BM92T_ALERT_STATUS as usize] |= ALERT_CMD_DONE;
@@ -403,8 +414,6 @@ impl I2cDevice for Bm92t {
     fn set_reset(&mut self, held: bool) {
         if self.held && !held {
             self.alert = true;
-            // Booting with a device on the port, the chip reports it.
-            self.report_attached();
         }
         self.held = held;
     }
@@ -749,24 +758,21 @@ pub fn attach_board_devices(i2c1: &mut I2c, i2c5: &mut I2c, mariko: bool) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn an_adapter_in_at_power_on_is_reported_with_an_alert() {
-        let mut pd = Bm92t::new();
-        pd.chip.regs[BM92T_STATUS1] = adapter_status1();
-        pd.chip.regs[BM92T_STATUS2] = STATUS2_OTG_INSERT;
-        pd.report_attached();
-        assert!(pd.alert);
-        assert_eq!(pd.chip.regs[BM92T_ALERT_STATUS as usize] & (ALERT_PLUGPULL | ALERT_SRC_PLUGIN), ALERT_PLUGPULL | ALERT_SRC_PLUGIN);
-        // Held in reset and let go again: reported again.
-        pd.chip.regs[BM92T_ALERT_STATUS as usize] = 0;
-        pd.alert = false;
-        pd.set_reset(true);
-        pd.set_reset(false);
-        assert!(pd.alert && pd.chip.regs[BM92T_ALERT_STATUS as usize] & ALERT_PLUGPULL != 0);
-        // Nothing on the port: only the boot alert.
-        let mut empty = Bm92t::new();
-        empty.set_reset(true);
-        empty.set_reset(false);
-        assert!(empty.alert && empty.chip.regs[BM92T_ALERT_STATUS as usize] == 0);
+    fn lan_plug_waits_for_the_usb_service() {
+        use std::sync::atomic::Ordering;
+        PD_COMMANDED.store(false, Ordering::Relaxed);
+        let mut p = LanPlug { at: None, done: false };
+        assert!(!p.due(10_000), "no command yet, before the fallback");
+        PD_COMMANDED.store(true, Ordering::Relaxed);
+        assert!(!p.due(12_000));
+        assert!(!p.due(12_000 + LanPlug::AFTER_COMMAND_MS - 1));
+        assert!(p.due(12_000 + LanPlug::AFTER_COMMAND_MS));
+        assert!(!p.due(60_000), "only once");
+        PD_COMMANDED.store(false, Ordering::Relaxed);
+        let mut p = LanPlug { at: None, done: false };
+        assert!(p.due(LanPlug::FALLBACK_MS));
+        let mut p = LanPlug { at: Some(5000), done: false };
+        assert!(!p.due(4999) && p.due(5000));
     }
 
     use super::*;
