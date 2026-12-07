@@ -276,7 +276,8 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
 
     match mode {
         BootMode::BootRom(path) => {
-            let rom = read(path)?;
+            let rom = if path.as_os_str() == "builtin" { BUILTIN_BOOTROM.to_vec() } else { read(path)? };
+            fuse_bct_key_hash(&mut m);
             if rom.len() > map::IROM_SIZE as usize {
                 return Err(format!("BootROM image is {:#x} bytes, IROM is only {:#x}", rom.len(), map::IROM_SIZE));
             }
@@ -314,6 +315,34 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
         }
     }
     Ok(m)
+}
+
+/// switch-lle's own BootROM (fw/bootrom/, built with `make -C fw bootrom`):
+/// `bootrom builtin` runs it, a cold boot from eMMC without the console's
+/// mask ROM.
+pub static BUILTIN_BOOTROM: &[u8] = include_bytes!("../fw/bootrom/bootrom.bin");
+
+/// FUSE_PUBLIC_KEY holds the SHA-256 of the RSA key a console's BCTs are
+/// signed with. Without a fuse dump it is empty: fuse the hash of the key
+/// in this eMMC's BCT (BOOT0 + 0x210), as the console that NAND came from
+/// has, so a BootROM checks the BCT against it as on that console.
+fn fuse_bct_key_hash(m: &mut Machine) {
+    use crate::soc::fuse::FUSE_PUBLIC_KEY0;
+    if (0..8).any(|i| m.bus.dev.fuse.get_cache(FUSE_PUBLIC_KEY0 + 4 * i) != 0) {
+        return;
+    }
+    let Some(card) = m.bus.dev.sdmmc[3].card.as_mut() else { return };
+    let Some(boot0) = card.parts.get_mut(1) else { return };
+    let mut key = [0u8; 0x100];
+    boot0.read_at(0x210, &mut key);
+    if key.iter().all(|&b| b == 0) {
+        return;
+    }
+    let h = crate::crypto::sha::sha256(&key);
+    for i in 0..8 {
+        m.bus.dev.fuse.set_cache(FUSE_PUBLIC_KEY0 + 4 * i as u32, u32::from_le_bytes(h[4 * i..4 * i + 4].try_into().unwrap()));
+    }
+    crate::info!("fuses: PUBLIC_KEY set to the SHA-256 of the BCT's key in BOOT0 (no fuse dump given)");
 }
 
 /// Parse a `name = hex` key file (the format Lockpick_RCM writes).

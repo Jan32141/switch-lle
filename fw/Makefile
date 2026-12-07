@@ -10,7 +10,10 @@ COMMON_CFLAGS := -Os -ffreestanding -fno-builtin -nostdlib -Wall -Wextra -std=c1
 BPMP_CFLAGS   := --target=armv4t-none-eabi -marm -mfloat-abi=soft $(COMMON_CFLAGS)
 A57_CFLAGS    := --target=aarch64-none-elf -march=armv8-a -mgeneral-regs-only -mstrict-align $(COMMON_CFLAGS)
 
-all: $(BUILD)/demo.bin
+all: $(BUILD)/demo.bin $(BUILD)/bootrom.bin
+
+# switch-lle's own BootROM (bootrom/): `switch-lle bootrom build/bootrom.bin`
+bootrom: $(BUILD)/bootrom.bin
 
 # Benchmark: build/bench.bin (see bench/)
 bench: $(BUILD)/bench.bin
@@ -59,3 +62,12 @@ clean:
 	rm -rf $(BUILD)
 
 .PHONY: bench all clean
+
+$(BUILD)/rom-%.o: bootrom/%.c common/regs.h | $(BUILD)
+	$(CC) $(BPMP_CFLAGS) -c -o $@ $<
+$(BUILD)/rom-start.o: bootrom/start.S | $(BUILD)
+	$(CC) $(BPMP_CFLAGS) -c -o $@ $<
+$(BUILD)/bootrom.bin: $(BUILD)/rom-start.o $(BUILD)/rom-main.o $(BUILD)/bpmp-lib.o bootrom/link.ld
+	$(LD) -T bootrom/link.ld -o $(BUILD)/bootrom.elf $(filter %.o,$^)
+	$(OBJCOPY) -O binary -j .text -j .rodata $(BUILD)/bootrom.elf $@
+	cp $@ bootrom/bootrom.bin   # embedded in the emulator (bootrom builtin)

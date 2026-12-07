@@ -321,6 +321,23 @@ Cold boot from your BootROM dump and eMMC dump:
 switch-lle bootrom bootrom.bin --boot0 BOOT0 --boot1 BOOT1 --rawnand rawnand.bin --fuses fuse_cached.bin
 ```
 
+Or without a BootROM dump, with switch-lle's own BootROM (`fw/bootrom/`,
+written from switchbrew's BCT, memory layout and fuse pages and NVIDIA's
+cbootimage headers; nothing of the real ROM). It boots as a console that is
+switched on: it reads a BCT from BOOT0, checks its RSA key against
+FUSE_PUBLIC_KEY (without `--fuses`, the hash of that key is fused, as on the
+console the NAND came from) and its RSA-PSS signature, loads the bootloader
+the BCT names and checks its signature, puts the SBK in SE slot 14, writes
+the Boot Information Table and starts the bootloader. A BCT or bootloader
+that does not verify is not run. Erista only for now.
+
+```
+switch-lle bootrom builtin --boot0 BOOT0 --boot1 BOOT1 --rawnand rawnand.bin --keys dev.keys --dev --window
+```
+
+Its messages go to UART-A (`[uartA] [rom] ...`). `fw/bootrom/test/run.sh`
+checks it with a BOOT0 signed by a test key (and tampered copies).
+
 Run AArch64 code directly on core 0 at EL3 (Secure Monitor / kernel bring-up):
 
 ```

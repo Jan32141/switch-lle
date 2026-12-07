@@ -14,6 +14,8 @@ switch-lle - low-level Nintendo Switch (Tegra X1) emulator
 USAGE:
     switch-lle rcm <payload.bin> [options]       run an RCM payload on the BPMP
     switch-lle bootrom <bootrom.bin> [options]   cold boot from a BootROM dump
+    switch-lle bootrom builtin [options]         cold boot with switch-lle's own BootROM
+                                                 (fw/bootrom: BCT and bootloader from BOOT0)
     switch-lle a64 <image> [options]             run an AArch64 image on core 0 (EL3)
 
 STORAGE / CONSOLE DATA (all are your own dumps):
