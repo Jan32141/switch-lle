@@ -130,14 +130,13 @@ and are drawn by the host GPU; touch, Joy-Con buttons and sound work.
 Known problems:
 
 * **Wi-Fi on development firmware** stops after the link comes up: the
-  console never sends its first packet (retail firmware connects).
+  console never sends its first packet (retail firmware connects; a USB
+  Ethernet adapter works, see Network).
 * Closing an application with X and confirming loops without closing it.
-* The HOME menu's title bar text was missing (possibly fixed by the 2D
-  engine; not checked yet).
 * DevKitUpdater (Sdev) refuses to run from HOME ("card boot"): it wants
   the arguments a PC launch gives it. With `SL_PROGRAM_ARGS` and one
   `switch-lle-tm hb launch` first it runs the update (see
-  docs/tma-protocol.md).
+  `docs/tma-protocol.md`).
 
 ### Console data and saved writes
 
@@ -297,17 +296,7 @@ output goes to `log.txt`, both in the app's folder. In the emulator the
 console (the "Keyboard types on the serial console" switch, `--kbd`); the
 back key hides it. Closing the emulator closes the app.
 
-### Machine manager
-
-`switch-lle-launcher` (built next to `switch-lle`) manages several consoles
-like a virtual machine manager: add machines with a name, console type
-(retail or development unit), boot payload, eMMC dumps, keys and SD card,
-change their settings, and start or stop each one in its own window (the
-output goes to the machine's `log.txt`). An existing command line can be
-pasted under Settings → Advanced → Import command. Machines are kept in
-`%APPDATA%\switch-lle\machines` on Windows and
-`~/.config/switch-lle/machines` elsewhere (`SL_LAUNCHER_DIR` picks
-another folder); removing a machine never touches the files it points to.
+### Boot modes
 
 Run a payload the way RCM would (fusée, hekate, your own code):
 
@@ -315,30 +304,25 @@ Run a payload the way RCM would (fusée, hekate, your own code):
 switch-lle rcm payload.bin --sd sd.img --fuses fuse_cached.bin
 ```
 
-Cold boot from your BootROM dump and eMMC dump:
-
-```
-switch-lle bootrom bootrom.bin --boot0 BOOT0 --boot1 BOOT1 --rawnand rawnand.bin --fuses fuse_cached.bin
-```
-
-Or without a BootROM dump, with switch-lle's own BootROM (`fw/bootrom/`,
-written from switchbrew's BCT, memory layout and fuse pages and NVIDIA's
-cbootimage headers; nothing of the real ROM). It boots as a console that is
-switched on: it reads a BCT from BOOT0, checks its RSA key against
-FUSE_PUBLIC_KEY (without `--fuses`, the hash of that key is fused, as on the
-console the NAND came from) and its RSA-PSS signature, loads the bootloader
-the BCT names and checks its signature, puts the SBK in SE slot 14, writes
-the Boot Information Table and starts the bootloader. A BCT or bootloader
-that does not verify is not run. Erista only for now.
+Cold boot with switch-lle's own BootROM (`fw/bootrom/`, written from
+switchbrew's BCT, memory layout and fuse pages and NVIDIA's cbootimage
+headers; nothing of the real ROM): it reads a BCT from BOOT0, checks its RSA
+key against `FUSE_PUBLIC_KEY` (without `--fuses`, the hash of that key is
+fused, as on the console the NAND came from) and its RSA-PSS signature,
+loads the bootloader the BCT names and checks its signature, puts the SBK
+in SE slot 14, writes the Boot Information Table and starts the bootloader.
+A BCT or bootloader that does not verify is not run. Erista only for now.
 
 ```
 switch-lle bootrom builtin --boot0 BOOT0 --boot1 BOOT1 --rawnand rawnand.bin --keys dev.keys --dev --window
 ```
 
-Its messages go to UART-A (`[uartA] [rom] ...`). `fw/bootrom/test/run.sh`
-checks it with a BOOT0 signed by a test key (and tampered copies).
+Its messages go to UART-A (`[uartA] [rom] ...`); `fw/bootrom/test/run.sh`
+checks it with a BOOT0 signed by a test key (and tampered copies). A real
+BootROM dump works too: `switch-lle bootrom bootrom.bin ...`.
 
-Run AArch64 code directly on core 0 at EL3 (Secure Monitor / kernel bring-up):
+Run AArch64 code directly on core 0 at EL3 (Secure Monitor / kernel
+bring-up):
 
 ```
 switch-lle a64 image.bin --addr 0x40030000 --entry 0x40030000
@@ -349,6 +333,18 @@ Useful debugging options: `--log debug`, `--trace-bpmp`, `--trace-a64`,
 `--stop-on-undef`, `--fb-dump out.ppm`, `--dump-iram iram.bin`,
 `--keyslot 14=<hex>`, `--load file@addr`, `--mariko`. Run
 `switch-lle --help` for the full list.
+
+### Machine manager
+
+`switch-lle-launcher` (built next to `switch-lle`) manages several consoles
+like a virtual machine manager: add machines with a name, console type
+(retail or development unit), boot payload, eMMC dumps, keys and SD card,
+change their settings, and start or stop each one in its own window (the
+output goes to the machine's `log.txt`). An existing command line can be
+pasted under Settings → Advanced → Import command. Machines are kept in
+`%APPDATA%\switch-lle\machines` on Windows and
+`~/.config/switch-lle/machines` elsewhere (`SL_LAUNCHER_DIR` picks another
+folder); removing a machine never touches the files it points to.
 
 ### Speed
 
