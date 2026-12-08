@@ -122,10 +122,21 @@ vectors.
 
 ## Current status (Horizon boot)
 
-Retail and development NANDs boot to the **HOME menu** on screen, through
-fusée/Atmosphère or hekate, from a rawnand dump or partition files
-(`--nand`). The initial setup, System Settings, DevMenu and applications run
-and are drawn by the host GPU; touch, Joy-Con buttons and sound work.
+Retail and development NANDs boot to the **HOME menu** on screen, from a
+rawnand dump or partition files (`--nand`), through three paths:
+
+* **`switch-lle rcm fusee.bin ...`**: fusée / Atmosphère or hekate as the
+  RCM payload (as on a real console held into RCM);
+* **`switch-lle bootrom builtin ...`**: a cold boot through switch-lle's
+  own BootROM (`fw/bootrom/`, see Boot modes), with no payload, no dump of
+  Nintendo's ROM and the BCT and bootloader signatures checked against
+  the console's fuses, as on a console being switched on;
+* **`switch-lle bootrom bootrom.bin ...`**: your own BootROM dump.
+
+The initial setup, System Settings, DevMenu and applications run and are
+drawn by the host GPU; touch, Joy-Con buttons and sound work. Most pixel
+shaders are translated to GLSL and run on the host GPU; the remainder
+(uncommon instructions) fall back to the software renderer.
 
 Known problems:
 
@@ -189,6 +200,29 @@ SL_VSYNC_EXTRA=5                         # increment syncpoint 5 at vblank
 SL_ALLOC_HACK=0x10d59c5ea0,0x10d59c5ec0  # overlayDisp: grow heap via svcSetHeapSize when its allocator returns NULL
 SL_RET_IF_NEG=0x10d5893120,0x3f0066a0f0  # NVN present (overlayDisp, starter): return at once for texture -1
 ```
+
+### switch-lle-tm
+
+`switch-lle-tm` (built next to `switch-lle`) is a companion tool for
+development units and the dumps behind them. No console or emulator needs
+to be running for the offline commands:
+
+* `nand-programs <rawnand> <keys>`: list every system program installed on
+  the NAND with its id and name;
+* `nand-npdm <rawnand> <keys> [id..]`: a system program's debug
+  permissions (main.npdm);
+* `npdm <file.nsp> <keys> [dir]`: the same for an NSP, optionally
+  unpacking its ExeFS files;
+* `sd-ls <sd.img> [dir]`: list what's installed on an SD card image.
+
+With the emulator running as a development unit, `switch-lle-tm` talks to
+its target manager agent (`tma`) over the virtual USB link
+(`SL_TM_PORT=<port>`) or the SDEV PCIe host bridge (`SL_HB_PORT=<port>`):
+`watch`, `send`, `packet`, `hello`, `services`, `uart [A-E]`, and under
+`hb` the full link handshake (`start`, `probe`), reading and writing
+system settings (`hb get` / `hb set`), and launching a program on the
+console as a PC would (`hb launch`). `switch-lle-tm --help` lists every
+subcommand.
 
 ### Tracing Horizon
 
@@ -389,20 +423,28 @@ touchscreen: with `--window` the left mouse button is your finger, and
 ```
 src/
   cpu/arm7/      BPMP: ARMv4T ARM + Thumb interpreter
-  jit/           block translators to x86-64: BPMP, A57, audio DSP (+ code page tracking)
   cpu/a64/       Cortex-A57: AArch64 interpreter
     mmu.rs         stage-1 translation + TLB
     sysregs.rs     system registers, generic timer
     exec_*.rs      instruction groups (dp, branch, ldst, simd/fp/crypto, system)
+  cpu/a9/        audio DSP (Cortex-A9) interpreter
+  jit/           block JITs: BPMP, A57, audio DSP, plus arm64/ for ARM hosts
   soc/           Tegra X1 peripherals (one file per block, map.rs = memory map)
+  soc/shader/    Maxwell pixel-shader interpreter and GLSL translator
   crypto/        AES, SHA, big-number modexp (clean-room)
   bus.rs         physical address space + MMIO routing
   machine.rs     BPMP + 4 cores + scheduler, reset/interrupt plumbing
   loader.rs      boot modes (BootROM / RCM / AArch64)
   nand.rs        eMMC user area built from partition files (--nand)
   launcher.rs    the machine manager (bin/launcher.rs)
-  window/        X11 and Win32 windows
-fw/              demo firmware in C (BPMP payload + A57 image), built with clang
+  touchui.rs     touch-driven setup and on-screen keyboard (Android app)
+  window/        X11, Win32 and app-surface (Android) windows
+  bin/tm/        switch-lle-tm (see above)
+fw/
+  bpmp/, a57/    demo firmware in C (RCM payload + A57 image), built with clang
+  bootrom/      switch-lle's own BootROM (`bootrom builtin`), see Boot modes
+os/              lleix, a small Unix-like OS for the Tegra X1 (see os/README.md)
+android/         Android app (NativeActivity), see Android app (APK)
 tests/           end-to-end test booting the demo firmware
 ```
 
@@ -436,8 +478,16 @@ themselves if it is missing.
 
 ## Roadmap
 
-1. Wi-Fi on development firmware past link-up (wired LAN works).
-2. The SDEV host bridge's PC side, so SDK tools (Target Manager, log
-   output, system updates) can talk to an emulated development unit.
-3. The open bugs above (closing applications, HOME title bar text).
-4. Performance.
+1. Wi-Fi on development firmware past link-up (wired LAN is the workaround
+   and connects to the internet today; see Network).
+2. Making the SDEV host bridge's PC side work with the vendor SDK tools
+   (Target Manager, log output, system updates), beyond the subset
+   `switch-lle-tm` already drives.
+3. Performance. The current largest items in the profile are the GPU
+   copy-back from the host graphics card into emulated RAM and the
+   remaining shader instructions that still fall back to the software
+   renderer; translating more A64 instructions in the JIT comes after
+   those.
+4. Mariko-only firmware paths (the BootROM, SE differences); Erista works
+   end to end.
+5. The open bugs above (closing applications).
