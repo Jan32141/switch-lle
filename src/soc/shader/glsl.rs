@@ -925,6 +925,90 @@ fn insn(g: &mut Gen, here: usize, i: u64, op: Op) -> Option<()> {
             };
             g.set(d, v);
         }
+        Op::XMAD_reg | Op::XMAD_rc | Op::XMAD_cr | Op::XMAD_imm => {
+            // 16x16-bit multiply-add; see Op::XMAD in the interpreter.
+            let (b, c, half_b, psl, mrg, mode) = match op {
+                Op::XMAD_reg => (g.r(bits(i, 20, 8)), g.r(bits(i, 39, 8)), bit(i, 35), bit(i, 36), bit(i, 37), bits(i, 50, 3)),
+                Op::XMAD_imm => (k(bits(i, 20, 16) as u32), g.r(bits(i, 39, 8)), false, bit(i, 36), bit(i, 37), bits(i, 50, 3)),
+                Op::XMAD_rc => (g.r(bits(i, 39, 8)), g.cb(i), bit(i, 52), false, false, bits(i, 50, 2)),
+                _ => (g.cb(i), g.r(bits(i, 39, 8)), bit(i, 52), bit(i, 55), bit(i, 56), bits(i, 50, 2)),
+            };
+            let a = a(g);
+            let (hi_a, signed_a, signed_b) = (bit(i, 53), bit(i, 48), bit(i, 49));
+            let half = |val: &str, hi: bool, signed: bool| {
+                let raw = if hi { format!("(({val}) >> 16)") } else { format!("(({val}) & 0xffffu)") };
+                if signed {
+                    format!("(({raw} & 0x8000u) != 0u ? ({raw} | 0xffff0000u) : {raw})")
+                } else {
+                    raw
+                }
+            };
+            let ha = half(&a, hi_a, signed_a);
+            let hb = half(&b, half_b, signed_b);
+            let mut product = format!("({ha} * {hb})");
+            if psl {
+                product = format!("({product} << 16)");
+            }
+            let cv = match mode {
+                1 => format!("(({c}) & 0xffffu)"),              // CLO
+                2 => format!("(({c}) >> 16)"),                  // CHI
+                4 => format!("((({b}) << 16) + ({c}))"),        // CBCC
+                _ => c.clone(),                                 // plain / CSFU
+            };
+            let v = if mrg {
+                format!("((({product} + {cv}) & 0xffffu) | (({b}) << 16))")
+            } else {
+                format!("({product} + {cv})")
+            };
+            g.set(d, v);
+        }
+        Op::LEA_lo_reg | Op::LEA_lo_cbuf | Op::LEA_lo_imm => {
+            // base + ((+/-) Ra << shift)
+            let base = match op {
+                Op::LEA_lo_reg => g.r(bits(i, 20, 8)),
+                Op::LEA_lo_cbuf => g.cb(i),
+                _ => k(imm20(i)),
+            };
+            let off = a(g);
+            let off = if bit(i, 45) { format!("(-({off}))") } else { off };
+            let shift = bits(i, 39, 5);
+            g.set(d, format!("(({base}) + (({off}) << {shift}u))"));
+        }
+        Op::LEA_hi_reg | Op::LEA_hi_cbuf => {
+            // base + ((Ra | Rc<<32) [negated] >> (32 - shift)), bottom 32 bits
+            let (base, hi, shift, neg) = if op == Op::LEA_hi_reg {
+                (g.r(bits(i, 20, 8)), g.r(bits(i, 39, 8)), bits(i, 28, 5), bit(i, 37))
+            } else {
+                (g.cb(i), g.r(bits(i, 39, 8)), bits(i, 51, 5), bit(i, 56))
+            };
+            let a = a(g);
+            // packed = uvec2(a, hi) as a 64-bit value, built out of 32-bit
+            // pieces: low >> (32 - shift) | hi << shift. With neg, two's
+            // complement on the pair. GLSL has no 64-bit on all targets,
+            // so compute the two halves of -packed when needed.
+            let (lo_s, hi_s) = if neg {
+                // -packed = (~packed + 1): ripple carry from the low half.
+                let lo = format!("((~({a})) + 1u)");
+                let carry = format!("((~({a})) == 0xffffffffu ? 1u : 0u)");
+                let hi = format!("(((~({hi})) + {carry}) & 0xffffffffu)");
+                (lo, hi)
+            } else {
+                (a.clone(), hi.clone())
+            };
+            let shifted = if shift == 0 {
+                hi_s.clone()
+            } else {
+                format!("((({lo_s}) >> (32u - {shift}u)) | (({hi_s}) << {shift}u))")
+            };
+            g.set(d, format!("(({base}) + ({shifted}))"));
+        }
+        Op::S2R => {
+            // System register (thread/block IDs, lane masks, clock). A
+            // pixel shader has no useful value for them; the interpreter's
+            // default Io also returns 0. (Dedicated inputs we emulate
+            // specifically would come here.)
+            g.set(d, "0u".into());
+        }
         // Not translated (the draw falls back to the software renderer).
         _ => return None,
     }
@@ -1241,6 +1325,36 @@ mod tests {
         let targets = brx_targets(&prog, &|_, _| 0).expect("jump table found");
         assert!(!targets.is_empty());
         assert!(brx_report(&prog).contains("matches"));
+    }
+
+    /// XMAD, LEA and S2R were "not translated" before and sent the whole
+    /// draw to the software renderer; the translator should accept them.
+    #[test]
+    fn xmad_lea_s2r_are_translated() {
+        let with_regs = |w: u64, d: u64, a: u64| w & !0xffff | a << 8 | d;
+        let ctrl = 0x001f_c400_ffe0_07e0u64;
+        // R3 = XMAD R1, R2, R0  (lower halves, unsigned, no mode); R2 = LEA R0, R1, 0;
+        // R4 = S2R SR0 (as 0u on a pixel shader); EXIT.
+        let code = vec![
+            ctrl,
+            with_regs(0x5b00_0000_0020_0000, 3, 1),   // XMAD_reg R3, R1, R2, R0
+            with_regs(0x5bd0_0000_0010_0000, 2, 0),   // LEA_lo_reg R2, R0, R1, 0
+            with_regs(0xf0c8_0000_0000_0000, 4, 0),   // S2R R4, SR0
+            ctrl,
+            0xe30000000007000fu64,                    // EXIT
+            0x50b0000000070f00u64,                    // NOP
+            0x50b0000000070f00u64,
+        ];
+        let prog = Program::new(code);
+        assert_eq!(
+            [1, 2, 3, 5].map(|k| prog.kinds[k]),
+            [Op::XMAD_reg, Op::LEA_lo_reg, Op::S2R, Op::EXIT]
+        );
+        let tr = translate(&prog).expect("XMAD/LEA/S2R should translate");
+        // r3, r2, r4 assigned; nothing fell back.
+        for r in ["r3 = ", "r2 = ", "r4 = "] {
+            assert!(tr.source.contains(r), "missing {}: {}", r, tr.source);
+        }
     }
 
     /// Print the instructions around each BRX of the dumped shaders.
