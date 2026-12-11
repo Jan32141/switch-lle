@@ -119,14 +119,14 @@ const SSL_CLIENT_PRIVATE_EXPONENT: &[&str] = &[
     "8b84dfbdff4fcff4d49d029d3bf76fd9",
 ];
 
-/// Key derivation seeds for sealed keys (public constants).
-const AES_KEK_SEED_01: [u8; 16] = hex16("a2abbf9c922fbbe378799bc0cceaa574");
-const AES_KEK_SEED_03: [u8; 16] = hex16("e54d9a02f04f5fa8ad760af6329559bb");
-/// Seal key mask of ImportLotusKey (exosphère's SealKeyMasks[2]).
-const LOTUS_SEAL_KEY_MASK: [u8; 16] = hex16("57e2d945e492f4fdc3f9863889789f3c");
-const SSL_RSA_KEK_SOURCE_X: [u8; 16] = hex16("7f5bb0847b25aa67fac84be23d7b6903");
-const ES_KEK_SOURCE_Y: [u8; 16] = hex16("af44f33e824e8392ed38e12f29cf6f4d");
+/// Key derivation seeds for sealed keys. These are secmon/exosphère
+/// constants that are not shipped with this source; the caller must
+/// provide them in the keys map:
+///   seal_key_mask_01, seal_key_mask_02, seal_key_mask_03,
+///   ssl_rsa_kekek_source, es_rsa_kek_source
+/// Without them, build() returns an error.
 
+#[allow(dead_code)]
 const fn hex16(s: &str) -> [u8; 16] {
     let b = s.as_bytes();
     let mut out = [0u8; 16];
@@ -138,6 +138,7 @@ const fn hex16(s: &str) -> [u8; 16] {
     out
 }
 
+#[allow(dead_code)]
 const fn nib(c: u8) -> u8 {
     match c {
         b'0'..=b'9' => c - b'0',
@@ -307,7 +308,7 @@ fn seal(cal: &mut [u8], block: usize, plaintext: &mut [u8], device_id: u64, key:
 
 /// Unseal a key: KEK from master_key_00 and (aes_kek_generation_source ^
 /// seed), then `source_x`, then decrypt `source_y`.
-fn unseal(master_key: &[u8; 16], gen_source: &[u8], seed: &[u8; 16], source_x: &[u8], source_y: &[u8]) -> [u8; 16] {
+fn unseal(master_key: &[u8; 16], gen_source: &[u8], seed: &[u8], source_x: &[u8], source_y: &[u8]) -> [u8; 16] {
     let mut kek_seed = [0u8; 16];
     for i in 0..16 {
         kek_seed[i] = gen_source[i] ^ seed[i];
@@ -347,10 +348,12 @@ pub fn build(
         None => ecb_decrypt(get("master_kek_00")?, get("master_key_source")?),
     };
     let gen_source = get("aes_kek_generation_source")?;
+    let seal_01 = get("seal_key_mask_01")?;
+    let seal_03 = get("seal_key_mask_03")?;
     let eticket_kek = unseal(
         &master_key,
         gen_source,
-        &AES_KEK_SEED_03,
+        seal_03,
         get("eticket_rsa_kekek_source")?,
         get("eticket_rsa_kek_source")?,
     );
@@ -359,8 +362,9 @@ pub fn build(
             return Err("derived eTicket KEK does not match eticket_rsa_kek (wrong master_key_00?)".into());
         }
     }
-    let ssl_source_x = keys.get("ssl_rsa_kekek_source").filter(|v| v.len() == 16).map(|v| &v[..]).unwrap_or(&SSL_RSA_KEK_SOURCE_X[..]);
-    let device_kek = unseal(&master_key, gen_source, &AES_KEK_SEED_01, ssl_source_x, &ES_KEK_SOURCE_Y);
+    let ssl_source_x = get("ssl_rsa_kekek_source")?;
+    let es_source_y = get("es_rsa_kek_source")?;
+    let device_kek = unseal(&master_key, gen_source, seal_01, ssl_source_x, es_source_y);
 
     let mut cal = vec![0u8; CAL0_SIZE];
     // Header: magic, version, body size, model, update count.
@@ -401,7 +405,7 @@ pub fn build(
         None => keys
             .get("ssl_rsa_kek_source")
             .filter(|v| v.len() == 16)
-            .map(|y| unseal(&master_key, gen_source, &AES_KEK_SEED_01, ssl_source_x, y)),
+            .map(|y| unseal(&master_key, gen_source, seal_01, ssl_source_x, y)),
         }
     };
     let ssl_cert_len = match ssl_kek {
@@ -453,7 +457,8 @@ pub fn build(
     if let Some((kek_source, key_source)) = lotus {
         // Key generation 0 (the u32 after the sealed data): GenerateAesKek
         // with master_key_00 and the ImportLotusKey seal key.
-        let kek = unseal(&master_key, gen_source, &LOTUS_SEAL_KEY_MASK, &kek_source, &key_source);
+        let seal_02 = get("seal_key_mask_02")?;
+        let kek = unseal(&master_key, gen_source, seal_02, &kek_source, &key_source);
         let mut plain = hex_bytes(&GC_RSA_PRIVATE_EXPONENT);
         plain.resize(0x110, 0);
         seal(&mut cal, EXT_GAMECARD_KEY, &mut plain, device_id, &kek);
@@ -519,6 +524,11 @@ mod tests {
             ("aes_kek_generation_source", [2; 16]),
             ("eticket_rsa_kekek_source", [3; 16]),
             ("eticket_rsa_kek_source", [4; 16]),
+            ("seal_key_mask_01", [5; 16]),
+            ("seal_key_mask_02", [6; 16]),
+            ("seal_key_mask_03", [7; 16]),
+            ("ssl_rsa_kekek_source", [8; 16]),
+            ("es_rsa_kek_source", [9; 16]),
         ] {
             keys.insert(n.to_string(), v.to_vec());
         }
