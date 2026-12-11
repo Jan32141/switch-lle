@@ -107,6 +107,9 @@ pub struct Signals {
     pub bpmp_wake_tick: Option<u64>,
     /// Flow controller halt requests for CCPLEX cores (CPUn_EVENTS).
     pub ccplex_halted: [bool; 4],
+    /// SC7 entry detection: all four cores parked in WAITEVENT, logged
+    /// once per entry (reset when any core resumes).
+    pub sc7_cores_logged: bool,
     /// A core's exclusive monitor was cleared by another agent's write,
     /// which generates a wake-up event for WFE (bit n = core n).
     pub monitor_events: u8,

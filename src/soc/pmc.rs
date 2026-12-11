@@ -21,7 +21,29 @@ const IO_DPD_REQ: [u32; 2] = [0x1b8, 0x1c0];
 const DPD_CODE_OFF: u32 = 1;
 const DPD_CODE_ON: u32 = 2;
 const CNTRL_MAIN_RST: u32 = 1 << 4;
+const CNTRL_PWRREQ_OE: u32 = 1 << 1;
+const CNTRL_PWRREQ_POLARITY: u32 = 1 << 2;
 const TOGGLE_START: u32 = 1 << 8;
+
+/// Scratch registers the warmboot path reads. The Secure Monitor leaves
+/// the warmboot entry address in SCRATCH1 (bootloader code address) and
+/// the warmboot config in SCRATCH0.
+pub const SCRATCH0: u32 = 0x050;
+pub const SCRATCH1: u32 = 0x054;
+/// SCRATCH4 holds the warmboot payload's entry in DRAM.
+pub const SCRATCH4: u32 = 0x060;
+/// SCRATCH0 bits that Horizon / the Secure Monitor set to steer the
+/// warmboot path: bit 0 = forced recovery, bit 1 = BOOTROM_FORCE_RCM,
+/// bit 31 = Horizon's "we were asleep" marker on some paths.
+const PMC_DPD_SAMPLE: u32 = 0x020;
+const PMC_DPD_ENABLE: u32 = 0x024;
+const PMC_PWR_DET_LATCH: u32 = 0x0a0;
+/// CPUPWRGOOD_TIMER and friends — logged only on first write.
+const PMC_CPUPWRGOOD_TIMER: u32 = 0x0c8;
+const PMC_CPUPWROFF_TIMER: u32 = 0x0cc;
+const PMC_SEC_DISABLE: u32 = 0x05c;
+const PMC_OSC_EDPD_OVER: u32 = 0x1a4;
+const PMC_CLAMP_STATUS: u32 = 0x02c;
 
 /// Partitions powered on after the BootROM: CRAIL (0) is the CPU rail.
 /// DISA (18) and DISB (19), the display controllers, come up unpowered:
@@ -99,6 +121,32 @@ impl Default for Pmc {
     }
 }
 
+/// A line about an SC7-related PMC write, logged the first time each
+/// register changes to a non-zero value. Horizon pokes several of these
+/// repeatedly; we only need to see the first setup write to know it hit.
+fn sleep_log_once(off: u32, val: u32) {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<std::collections::HashMap<u32, u32>>> = Mutex::new(None);
+    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(Default::default);
+    if m.get(&off).copied() == Some(val) || val == 0 {
+        return;
+    }
+    m.insert(off, val);
+    let name = match off {
+        o if o == PMC_DPD_SAMPLE => "DPD_SAMPLE",
+        o if o == PMC_DPD_ENABLE => "DPD_ENABLE",
+        o if o == PMC_PWR_DET_LATCH => "PWR_DET_LATCH",
+        o if o == PMC_SEC_DISABLE => "SEC_DISABLE",
+        o if o == PMC_OSC_EDPD_OVER => "OSC_EDPD_OVER",
+        o if o == PMC_CLAMP_STATUS => "CLAMP_STATUS",
+        o if o == PMC_CPUPWRGOOD_TIMER => "CPUPWRGOOD_TIMER",
+        o if o == PMC_CPUPWROFF_TIMER => "CPUPWROFF_TIMER",
+        _ => "?",
+    };
+    crate::info!("PMC: {} = {:#010x} (SC7 setup)", name, val);
+}
+
 /// The device is mapped at RTC_BASE so offsets < 0x400 are RTC.
 pub const PMC_OFFSET: u32 = 0x400;
 
@@ -144,7 +192,38 @@ impl Mmio for Pmc {
                     crate::info!("PMC: MAIN_RST - system reboot requested");
                     ctx.sig.reboot_requested = true;
                 }
+                let changed = self.regs.get(o) ^ val;
+                if changed & (CNTRL_PWRREQ_OE | CNTRL_PWRREQ_POLARITY) != 0 {
+                    crate::info!(
+                        "PMC: CNTRL = {:#010x} (PWRREQ_OE={}, POLARITY={}): SC7 signal to the PMIC",
+                        val,
+                        (val & CNTRL_PWRREQ_OE != 0) as u8,
+                        (val & CNTRL_PWRREQ_POLARITY != 0) as u8
+                    );
+                }
                 self.regs.set(o, val & !CNTRL_MAIN_RST);
+            }
+            PMC_DPD_SAMPLE | PMC_DPD_ENABLE | PMC_PWR_DET_LATCH
+            | PMC_SEC_DISABLE | PMC_OSC_EDPD_OVER | PMC_CLAMP_STATUS
+            | PMC_CPUPWRGOOD_TIMER | PMC_CPUPWROFF_TIMER => {
+                sleep_log_once(o, val);
+                self.regs.set(o, val);
+            }
+            SCRATCH0 => {
+                if val != self.regs.get(o) {
+                    crate::info!("PMC: SCRATCH0 = {:#010x} (warmboot flags)", val);
+                }
+                self.regs.set(o, val);
+            }
+            SCRATCH1 | SCRATCH4 => {
+                if val != 0 && val != self.regs.get(o) {
+                    crate::info!(
+                        "PMC: SCRATCH{} = {:#010x} (warmboot entry address)",
+                        (o - SCRATCH0) / 4,
+                        val
+                    );
+                }
+                self.regs.set(o, val);
             }
             _ => self.regs.set(o, val),
         }

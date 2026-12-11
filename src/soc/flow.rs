@@ -78,6 +78,17 @@ impl Mmio for Flow {
             // CCPLEX cores only actually halt when they execute WFI/WFE; we
             // record the request so power-gating code paths see it.
             ctx.sig.ccplex_halted[core] = mode != 0;
+            // Mode 2 (WAITEVENT) on every core at once is the SC7 entry
+            // path: the Secure Monitor shepherds cores off, then signals
+            // SC7 via PMC. Logged once when the whole CCPLEX is parked.
+            if mode == 2 && ctx.sig.ccplex_halted.iter().all(|&h| h) && !ctx.sig.sc7_cores_logged {
+                ctx.sig.sc7_cores_logged = true;
+                crate::info!(
+                    "FLOW: all CCPLEX cores halted in WAITEVENT (CPU0..3_CSR / HALT_CPUn_EVENTS); SC7 entry path"
+                );
+            } else if mode == 0 && ctx.sig.ccplex_halted.iter().all(|&h| !h) {
+                ctx.sig.sc7_cores_logged = false;
+            }
         }
     }
 

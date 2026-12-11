@@ -466,7 +466,18 @@ impl Mmio for SecurityEngine {
                 if matches!(val, 1 | 2 | 4) {
                     self.start(ctx);
                 } else if val == 3 {
-                    crate::warn!("{}: context save not implemented", self.name);
+                    // CTX_SAVE: the SE encrypts its 16 AES keyslots, 2 RSA
+                    // slots, SRK, LP0 header, etc., to DRAM with the SRK.
+                    // Horizon's Secure Monitor triggers this on SC7 entry;
+                    // the matching restore (also OPERATION == 3, with
+                    // CTX_SAVE_CONFIG selecting a different source) brings
+                    // the keyslots back on wake. Stubbed: a context-restore
+                    // after our save decrypts garbage, so sleep leaves the
+                    // keyslots corrupted. Logged so stage 1 can see it hit.
+                    crate::warn!(
+                        "{}: OPERATION = CTX_SAVE (SC7 context save) - not implemented, keys would be lost on wake",
+                        self.name
+                    );
                     self.int_status |= INT_OP_DONE;
                 }
             }
