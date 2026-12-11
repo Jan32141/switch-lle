@@ -38,7 +38,9 @@ $ make -C fw && cargo run --release -- rcm fw/build/demo.bin
 Most code was written from public documentation (below). Some device
 behaviour is ported from GPL projects, credited in the code (notably SciresM's
 [tegra_qemu](https://github.com/SciresM/tegra_qemu) fork for the GPU and APE).
-The repository is private; distributing builds would bring in the GPL.
+The repository is public and ships no built binaries or firmware; any
+distributed build inherits the GPL from the device models ported from
+`tegra_qemu`.
 
 ### Documentation used
 
