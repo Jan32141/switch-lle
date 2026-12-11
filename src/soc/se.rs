@@ -111,6 +111,17 @@ impl KeySlot {
     }
 }
 
+/// What `OPERATION = CTX_SAVE` snapshots and what the next CTX_SAVE
+/// (the restore direction) loads back: every AES and RSA keyslot's full
+/// state. Horizon saves the context on SC7 entry and restores it on wake;
+/// our emulator stops the CPU in between, so no state changes while a
+/// snapshot is held and the save/restore pair is lossless.
+#[derive(Clone)]
+struct SavedContext {
+    keyslots: [KeySlot; 16],
+    rsa_keys: [[[u32; 64]; 2]; 2],
+}
+
 pub struct SecurityEngine {
     pub name: &'static str,
     regs: RegFile,
@@ -122,6 +133,15 @@ pub struct SecurityEngine {
     int_status: u32,
     rng_state: u64,
     pub ops: u64,
+    /// Held between a CTX_SAVE and the matching CTX_RESTORE. Our emulator
+    /// cannot distinguish the two CTX_SAVE_CONFIG directions reliably, so
+    /// the pair alternates: first OPERATION=3 saves, next restores (and
+    /// clears), next saves again, etc. (See `operate_ctx_save`.)
+    saved_context: Option<SavedContext>,
+    /// A synthetic SRK the emulator uses to fill the CTX_SAVE output with
+    /// plausible bytes (so TZRAM doesn't hold plaintext keys after a save).
+    /// 16 random bytes, generated on the first save.
+    ctx_srk: Option<[u8; 16]>,
 }
 
 impl SecurityEngine {
@@ -147,6 +167,8 @@ impl SecurityEngine {
             int_status: 0,
             rng_state: rng_seed(),
             ops: 0,
+            saved_context: None,
+            ctx_srk: None,
         }
     }
 
@@ -444,6 +466,51 @@ impl SecurityEngine {
             _ => {}
         }
     }
+
+    /// OPERATION = CTX_SAVE handles both directions of SE context save on
+    /// the real SE (a bit in CTX_SAVE_CONFIG picks save vs restore). We
+    /// alternate: first call snapshots, next restores. Horizon's SC7
+    /// sequence is save-then-sleep-then-restore, and the emulator stops
+    /// the CPU between the two, so this alternation lines up.
+    fn operate_ctx_save(&mut self, ctx: &mut Ctx) {
+        self.int_status |= INT_OP_DONE;
+        if let Some(saved) = self.saved_context.take() {
+            // RESTORE: put the keyslots back.
+            self.keyslots = saved.keyslots;
+            self.rsa_keys = saved.rsa_keys;
+            crate::info!("{}: CTX_SAVE (restore direction): keyslots restored", self.name);
+            return;
+        }
+        // SAVE: snapshot and write pseudo-random bytes to the destination
+        // so TZRAM doesn't hold plaintext keys after the save.
+        self.saved_context = Some(SavedContext {
+            keyslots: self.keyslots,
+            rsa_keys: self.rsa_keys,
+        });
+        if self.ctx_srk.is_none() {
+            self.ctx_srk = Some(std::array::from_fn(|_| self.next_random()));
+        }
+        // The real context blob is a fixed size (keyslots + IVs + RSA
+        // slots + SRK blocks + checksum, around 0x840 bytes). We don't
+        // know how many blocks the output buffer expects, so fill up to
+        // CRYPTO_LAST_BLOCK blocks with a stable pseudo-random pattern
+        // derived from the SRK (same input + same SRK -> same bytes, so
+        // a re-save produces identical output as on hardware).
+        let blocks = self.regs.get(CRYPTO_LAST_BLOCK) as usize + 1;
+        let mut data = Vec::with_capacity(blocks * 16);
+        let srk = self.ctx_srk.unwrap();
+        for i in 0..blocks * 16 {
+            // Mix the SRK byte with the offset; good enough for "not zero
+            // and not the plain key".
+            data.push(srk[i & 0xf] ^ (i as u8).wrapping_mul(0x9b));
+        }
+        self.scatter_output(ctx, &data);
+        crate::info!(
+            "{}: CTX_SAVE (save direction): snapshotted 16 AES + 2 RSA keyslots, {} bytes to the output buffer",
+            self.name,
+            blocks * 16
+        );
+    }
 }
 
 impl Mmio for SecurityEngine {
@@ -466,19 +533,7 @@ impl Mmio for SecurityEngine {
                 if matches!(val, 1 | 2 | 4) {
                     self.start(ctx);
                 } else if val == 3 {
-                    // CTX_SAVE: the SE encrypts its 16 AES keyslots, 2 RSA
-                    // slots, SRK, LP0 header, etc., to DRAM with the SRK.
-                    // Horizon's Secure Monitor triggers this on SC7 entry;
-                    // the matching restore (also OPERATION == 3, with
-                    // CTX_SAVE_CONFIG selecting a different source) brings
-                    // the keyslots back on wake. Stubbed: a context-restore
-                    // after our save decrypts garbage, so sleep leaves the
-                    // keyslots corrupted. Logged so stage 1 can see it hit.
-                    crate::warn!(
-                        "{}: OPERATION = CTX_SAVE (SC7 context save) - not implemented, keys would be lost on wake",
-                        self.name
-                    );
-                    self.int_status |= INT_OP_DONE;
+                    self.operate_ctx_save(ctx);
                 }
             }
             INT_STATUS => self.int_status &= !val,
@@ -664,6 +719,45 @@ mod tests {
         }
         let out = run(&mut se, &mut env, ALG_AES << 12, (3 << 24) | 0x91e);
         assert_eq!(out, hex("874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff"));
+    }
+
+    #[test]
+    fn ctx_save_restore_round_trips_keyslots() {
+        let mut env = Env::new();
+        let mut se = SecurityEngine::new("SE");
+        // Put known values in a couple of keyslots and both RSA slots.
+        se.keyslots[7].words = [0xdead_beef; 16];
+        se.keyslots[14].words = [0xcafe_babe; 16];
+        se.rsa_keys[0][1][0] = 3233; // modulus
+        se.rsa_keys[0][0][0] = 17;   // exponent
+        se.rsa_keys[1][1][5] = 0x1111_2222;
+        // SAVE (first OPERATION=3). Output destination is in IN_BUF: give
+        // the engine enough blocks to write pseudo-random context bytes.
+        setup_ll(&mut env, &mut se, 0, 2048);
+        env.mem.write_bytes(OUT_BUF, &vec![0u8; 2048]);
+        let mut c = env.ctx();
+        se.write(CRYPTO_LAST_BLOCK, 127, &mut c);  // 128 blocks = 2048 bytes
+        se.write(OPERATION, 3, &mut c);
+        // The output buffer should now hold non-zero bytes (pseudo-random
+        // from the synthetic SRK), not the keys themselves.
+        let mut out = [0u8; 16];
+        env.mem.read_bytes(OUT_BUF, &mut out);
+        assert!(out.iter().any(|&b| b != 0), "CTX_SAVE wrote zeros");
+        let key_bytes = se.keyslots[7].bytes(0, 4);
+        assert_ne!(out[..16], key_bytes[..], "CTX_SAVE output contains plaintext keys");
+        // Clobber state to prove restore brings it back.
+        se.keyslots[7].words = [0; 16];
+        se.keyslots[14].words = [0; 16];
+        se.rsa_keys[0][1][0] = 0;
+        se.rsa_keys[0][0][0] = 0;
+        se.rsa_keys[1][1][5] = 0;
+        // RESTORE (second OPERATION=3).
+        se.write(OPERATION, 3, &mut env.ctx());
+        assert_eq!(se.keyslots[7].words, [0xdead_beef; 16]);
+        assert_eq!(se.keyslots[14].words, [0xcafe_babe; 16]);
+        assert_eq!(se.rsa_keys[0][1][0], 3233);
+        assert_eq!(se.rsa_keys[0][0][0], 17);
+        assert_eq!(se.rsa_keys[1][1][5], 0x1111_2222);
     }
 
     #[test]
