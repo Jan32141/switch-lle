@@ -295,6 +295,22 @@ impl SecurityEngine {
             _ => 8,
         };
         let key = self.keyslots[slot].bytes(0, key_words);
+        // SL_LOG_SE_KEYS=1: log the key slot used by each AES op, and for a
+        // keytable-destination unwrap the destination slot, to trace key
+        // derivation (e.g. the package1 key ladder).
+        if std::env::var("SL_LOG_SE_KEYS").is_ok() {
+            let kek = self.keyslots[slot].bytes(0, 4);
+            let khex: String = kek.iter().map(|b| format!("{:02x}", b)).collect();
+            let dslot = (self.regs.get(CRYPTO_KEYTABLE_DST) >> 8) & 0xf;
+            let dest = if dst == DST_KEYTAB { format!("keyslot {}", dslot) } else { format!("dst-code {}", dst) };
+            crate::info!(
+                "SEKEY op={} src/kek slot {} = {} -> {}",
+                if encrypt_alg { "enc" } else { "dec" },
+                slot,
+                khex,
+                dest,
+            );
+        }
         let aes = Aes::new(&key);
         let core_encrypt = crypto & (1 << 8) != 0;
         let iv_updated = crypto & (1 << 7) != 0;
