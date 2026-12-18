@@ -245,6 +245,7 @@ impl Arm7 {
     pub fn step(&mut self, bus: &mut Bus) {
         let pc = self.r[15];
         self.cur_pc = pc;
+        crate::bus::note_pc(pc as u64, 0);
         if self.thumb() {
             let op = bus.read(pc as u64, 2, REQ_BPMP) as u16;
             if self.trace {

@@ -541,6 +541,11 @@ impl Bus {
                 if let Some(pa) = std::env::var("SL_PHYS_WATCH").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
                     crate::memory::WATCH.store(pa - DRAM_BASE + 1, std::sync::atomic::Ordering::Relaxed);
                 }
+                // SL_PA_WATCH=pa: log every write to that absolute physical byte
+                // (IRAM/MMIO), with the writing core's PC.
+                if let Some(pa) = std::env::var("SL_PA_WATCH").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
+                    crate::memory::PA_WATCH.store(pa + 1, std::sync::atomic::Ordering::Relaxed);
+                }
             },
             adsp_ipa_watch: std::env::var("SL_ADSP_IPA_WATCH")
                 .ok()
@@ -654,8 +659,10 @@ impl Bus {
                 return self.mem.dram.write(off, size, val);
             }
         } else if addr >= IRAM_BASE && addr + size as u64 <= IRAM_BASE + IRAM_SIZE {
+            crate::memory::pa_watch_hit(addr, size, ["core0", "core1", "core2", "core3", "bpmp", "dma", "adsp"].get(cpu).copied().unwrap_or("?"), val);
             return self.mem.iram.write((addr - IRAM_BASE) as usize, size, val);
         }
+        crate::memory::pa_watch_hit(addr, size, ["core0", "core1", "core2", "core3", "bpmp", "dma", "adsp"].get(cpu).copied().unwrap_or("?"), val);
         self.write_slow(addr, size, val, cpu)
     }
 

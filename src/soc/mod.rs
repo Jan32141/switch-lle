@@ -227,6 +227,7 @@ impl PhysMem {
         self.code_pages_a9.on_write(addr, data.len());
         self.gpu_pages.on_write(addr, data.len());
         if addr >= map::IRAM_BASE && addr + len <= map::IRAM_BASE + map::IRAM_SIZE {
+            crate::memory::pa_watch_hit(addr, data.len(), "dma/write_bytes", data.first().copied().unwrap_or(0) as u64);
             let o = (addr - map::IRAM_BASE) as usize;
             self.iram.data[o..o + data.len()].copy_from_slice(data);
             true

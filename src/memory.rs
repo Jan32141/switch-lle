@@ -213,3 +213,17 @@ pub fn watch_hit(off: u64, size: usize, who: &str, val: u64) {
         crate::info!("WATCH: {} writes {:#x} bytes at DRAM+{:#x} (value {:#x})", who, size, off, val);
     }
 }
+
+/// Debug write watch on one absolute physical address (+1; 0 = off),
+/// set from SL_PA_WATCH=<hex>. Covers IRAM/TZRAM/anything, not just DRAM.
+pub static PA_WATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Log a write covering the watched physical address, with the BPMP PC.
+#[inline]
+pub fn pa_watch_hit(addr: u64, size: usize, who: &str, val: u64) {
+    let w = PA_WATCH.load(std::sync::atomic::Ordering::Relaxed);
+    if w != 0 && (addr..addr + size as u64).contains(&(w - 1)) {
+        let (pc, _) = crate::bus::last_pc();
+        crate::info!("PAWATCH: {} writes {:#x} bytes at {:#x} = {:#x} (bpmp pc {:#x})", who, size, addr, val, pc);
+    }
+}
