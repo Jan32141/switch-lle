@@ -246,6 +246,30 @@ impl Arm7 {
         let pc = self.r[15];
         self.cur_pc = pc;
         crate::bus::note_pc(pc as u64, 0);
+        // SL_BPMP_REGDUMP_PC=<hex>[,<hex>...]: dump r0-r3/ip/sp/lr whenever the
+        // BPMP PC reaches any of those addresses (first 64 hits total), to see
+        // a routine's arguments/caller or trace which checkpoints are hit.
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static DUMP_PCS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+            static DUMP_N: AtomicU64 = AtomicU64::new(0);
+            let pcs = DUMP_PCS.get_or_init(|| {
+                std::env::var("SL_BPMP_REGDUMP_PC")
+                    .ok()
+                    .map(|v| {
+                        v.split(',')
+                            .filter_map(|p| u64::from_str_radix(p.trim().trim_start_matches("0x"), 16).ok())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+            if !pcs.is_empty() && pcs.contains(&(pc as u64)) && DUMP_N.fetch_add(1, Ordering::Relaxed) < 64 {
+                crate::info!(
+                    "BPMPREG pc={:#x} r0={:#x} r1={:#x} r2={:#x} r3={:#x} ip={:#x} sp={:#x} lr={:#x}",
+                    pc, self.r[0], self.r[1], self.r[2], self.r[3], self.r[12], self.r[13], self.r[14]
+                );
+            }
+        }
         if self.thumb() {
             let op = bus.read(pc as u64, 2, REQ_BPMP) as u16;
             if self.trace {
