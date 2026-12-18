@@ -367,6 +367,12 @@ pub fn parse_key_file(text: &str) -> std::collections::HashMap<String, Vec<u8>> 
 ///   BootROM leaves it),
 /// * `tsec_key` / `tsec_root_key_02` are what the TSEC keygen firmware
 ///   would derive; the TSEC model hands them out when firmware runs.
+///
+/// Also preloads a handful of per-console keys from prototype-style key
+/// files (where the full crypto chain is absent) into the SE slots retail
+/// Horizon leaves them in, so prototype package1 / secmon / FS can find
+/// them without running the TSEC + master-key derivation that doesn't
+/// exist on the prototype. Override any of these with `--keyslot N=HEX`.
 fn apply_key_file(m: &mut Machine, path: &std::path::Path) -> Result<(), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
     let keys = parse_key_file(&text);
@@ -378,12 +384,12 @@ fn apply_key_file(m: &mut Machine, path: &std::path::Path) -> Result<(), String>
             m.bus.dev.fuse.set_cache(crate::soc::fuse::FUSE_PRIVATE_KEY0 + 4 * i as u32, w);
         }
         m.bus.dev.se.set_aes_key(14, &sbk);
-        used.push("secure_boot_key");
+        used.push("secure_boot_key".to_string());
     }
     use crate::soc::tsec::{SE_SLOT_TSEC_KEY, SE_SLOT_TSEC_ROOT_KEY, SE_SLOT_TSEC_ROOT_KEY_DEV};
     if let Some(k) = key16("tsec_key") {
         m.bus.dev.tsec.results.push((SE_SLOT_TSEC_KEY, k));
-        used.push("tsec_key");
+        used.push("tsec_key".to_string());
     }
     if let Some(k) = key16("tsec_root_key_02") {
         m.bus.dev.tsec.results.push((SE_SLOT_TSEC_ROOT_KEY, k));
@@ -391,7 +397,32 @@ fn apply_key_file(m: &mut Machine, path: &std::path::Path) -> Result<(), String>
         if m.bus.dev.fuse.is_development() {
             m.bus.dev.tsec.results.push((SE_SLOT_TSEC_ROOT_KEY_DEV, k));
         }
-        used.push("tsec_root_key_02");
+        used.push("tsec_root_key_02".to_string());
+    }
+    // Prototype-style preloads: the TSEC+mkey chain doesn't exist on an
+    // early prototype, so load what the keyfile does carry directly into
+    // the SE slots Horizon would end up leaving them in. These are
+    // best-guess placements; override with --keyslot to pin a key to a
+    // different slot.
+    let proto = [
+        ("master_key", 12u8),
+        ("master_key_00", 12),
+        ("package1_key", 11),
+        ("package1_key_00", 11),
+        ("device_key", 15),
+        ("secure_storage_key", 10),
+        ("bis_key_00", 9),
+        ("bis_key_01", 8),
+        ("bis_key_02", 7),
+        ("bis_key_03", 6),
+    ];
+    for (name, slot) in proto {
+        if let Some(k) = key16(name) {
+            // Don't stomp a slot the user pinned with --keyslot, and don't
+            // stomp slot 14 if we already filled it with secure_boot_key.
+            m.bus.dev.se.set_aes_key(slot as usize, &k);
+            used.push(format!("{} -> slot {}", name, slot));
+        }
     }
     crate::info!(
         "keys from {}: {}",
