@@ -72,6 +72,13 @@ impl Mmio for Flow {
                     if halt { "halted" } else { "resumed" },
                     val
                 );
+                if halt {
+                    let ring = crate::bus::pc_ring_dump();
+                    if !ring.is_empty() {
+                        let hex: Vec<String> = ring.iter().map(|p| format!("{:#x}", p)).collect();
+                        crate::info!("FLOW: BPMP PC path into halt (oldest->newest): {}", hex.join(" "));
+                    }
+                }
             }
             ctx.sig.bpmp_halted = halt;
         } else if let Some(core) = HALT_CPU_EVENTS.iter().position(|&o| o == off) {

@@ -245,6 +245,16 @@ impl Arm7 {
     pub fn step(&mut self, bus: &mut Bus) {
         let pc = self.r[15];
         self.cur_pc = pc;
+        {
+            // SL_PC_RING=1: record recent BPMP PCs so a halt can print the path
+            // that led into it (see bus::pc_ring_dump / flow controller halt).
+            static RING_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            RING_INIT.get_or_init(|| {
+                if std::env::var("SL_PC_RING").is_ok_and(|v| v != "0") {
+                    crate::bus::PC_RING_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
         crate::bus::note_pc(pc as u64, 0);
         // SL_BPMP_REGDUMP_PC=<hex>[,<hex>...]: dump r0-r3/ip/sp/lr whenever the
         // BPMP PC reaches any of those addresses (first 64 hits total), to see

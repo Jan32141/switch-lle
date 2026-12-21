@@ -208,10 +208,52 @@ static LAST_ASID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 pub fn note_pc(pc: u64, asid: u16) {
     LAST_PC.store(pc, std::sync::atomic::Ordering::Relaxed);
     LAST_ASID.store(asid as u64, std::sync::atomic::Ordering::Relaxed);
+    if PC_RING_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Collapse loops: skip this PC if it appeared in the recent window, so
+        // the ring keeps the *unique* control-flow path (a tight wipe/clear
+        // loop that runs thousands of times contributes only its one cycle).
+        let pos = PC_RING_POS.load(Relaxed);
+        let look = 24usize.min(pos);
+        let mut dup = false;
+        for k in 1..=look {
+            if PC_RING[(pos - k) % PC_RING_LEN].load(Relaxed) == pc {
+                dup = true;
+                break;
+            }
+        }
+        if !dup {
+            PC_RING[pos % PC_RING_LEN].store(pc, Relaxed);
+            PC_RING_POS.store(pos + 1, Relaxed);
+        }
+    }
 }
 
 pub fn last_pc() -> (u64, u64) {
     (LAST_PC.load(std::sync::atomic::Ordering::Relaxed), LAST_ASID.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// A small ring of recently executed PCs (interpreter only), enabled by the
+/// `SL_PC_RING` env var. `pc_ring_dump()` returns them oldest-first so a halt
+/// or fault handler can print the path that led there.
+const PC_RING_LEN: usize = 8192;
+#[allow(clippy::declare_interior_mutable_const)]
+const PC_RING_INIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PC_RING: [std::sync::atomic::AtomicU64; PC_RING_LEN] = [PC_RING_INIT; PC_RING_LEN];
+static PC_RING_POS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static PC_RING_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn pc_ring_dump() -> Vec<u64> {
+    let pos = PC_RING_POS.load(std::sync::atomic::Ordering::Relaxed);
+    let mut out = Vec::with_capacity(PC_RING_LEN);
+    for k in 0..PC_RING_LEN {
+        let i = (pos + k) % PC_RING_LEN;
+        let v = PC_RING[i].load(std::sync::atomic::Ordering::Relaxed);
+        if v != 0 {
+            out.push(v);
+        }
+    }
+    out
 }
 
 /// Tegra interrupt numbers of UART A..D.
