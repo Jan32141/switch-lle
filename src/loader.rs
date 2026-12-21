@@ -63,6 +63,14 @@ pub struct Config {
     pub firmware: Option<PathBuf>,
     /// Extra BootROM image for RCM mode (so payloads can read IROM).
     pub bootrom_for_rcm: Option<PathBuf>,
+    /// A legitimately obtained, already-decrypted package1 (pk11) blob. Some
+    /// prototype/dev units ship with their package1 key withheld from the
+    /// keyfile, so the SE cannot decrypt pk11. When this is set, the SE
+    /// splices the supplied plaintext in for the pk11 AES-CTR decrypt output
+    /// (see `SecurityEngine::package1_plain`), letting the loader's PK11 check
+    /// pass. This is NOT key recovery: it carries a plaintext the user already
+    /// has, nothing is cracked or derived.
+    pub package1_dec: Option<PathBuf>,
 }
 
 fn read(path: &PathBuf) -> Result<Vec<u8>, String> {
@@ -267,6 +275,15 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
     }
     for (slot, key) in &cfg.keyslots {
         m.bus.dev.se.set_aes_key(*slot, key);
+    }
+    if let Some(path) = &cfg.package1_dec {
+        let data = read(path)?;
+        crate::info!(
+            "package1: loaded decrypted pk11 blob {} ({:#x} bytes); will splice it in for the SE pk11 decrypt",
+            path.display(),
+            data.len()
+        );
+        m.bus.dev.se.package1_plain = Some(data);
     }
     for (path, addr) in &cfg.loads {
         let data = read(path)?;

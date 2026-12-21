@@ -51,6 +51,10 @@ STORAGE / CONSOLE DATA (all are your own dumps):
                                    emulator cannot derive: secure_boot_key, tsec_key,
                                    tsec_root_key_02 (stand-in for the TSEC keygen run)
     --fuse <off>=<val>             set one fuse cache word (offset from 0x7000F800)
+    --package1-dec <file>          a legitimately obtained, already-decrypted
+                                   package1 (pk11) blob, spliced in for the SE
+                                   pk11 decrypt when a unit's package1 key is
+                                   not in the keyfile (prototype/dev units)
     --straps <val>                 APB_MISC_PP_STRAPPING_OPT_A (boot strap pins)
     --rcm-bootrom <file>           also map a BootROM in RCM mode
     --load <file>@<addr>           place a blob in physical memory
@@ -269,6 +273,7 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
             "--nand" => cfg.nand = Some(next(&mut it, &a)?.into()),
             "--firmware" => cfg.firmware = Some(next(&mut it, &a)?.into()),
             "--keys" => cfg.keys = Some(next(&mut it, &a)?.into()),
+            "--package1-dec" => cfg.package1_dec = Some(next(&mut it, &a)?.into()),
             "--straps" => cfg.straps = Some(parse_num(&next(&mut it, &a)?)? as u32),
             "--keyslot" => {
                 let v = next(&mut it, &a)?;

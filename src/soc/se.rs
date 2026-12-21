@@ -142,6 +142,11 @@ pub struct SecurityEngine {
     /// plausible bytes (so TZRAM doesn't hold plaintext keys after a save).
     /// 16 random bytes, generated on the first save.
     ctx_srk: Option<[u8; 16]>,
+    /// Decrypted package1-proper (pk11) supplied out of band (--package1-dec),
+    /// for prototypes whose package1 key was withheld. When an AES op would
+    /// write its (keyless, wrong) output into the IRAM package1 region, this
+    /// plaintext is substituted instead, so package1ldr's PK11 check passes.
+    pub package1_plain: Option<Vec<u8>>,
 }
 
 impl SecurityEngine {
@@ -169,6 +174,7 @@ impl SecurityEngine {
             ops: 0,
             saved_context: None,
             ctx_srk: None,
+            package1_plain: None,
         }
     }
 
@@ -379,7 +385,38 @@ impl SecurityEngine {
                 .set(CRYPTO_LINEAR_CTR + 4 * i as u32, u32::from_le_bytes(ctr[4 * i..4 * i + 4].try_into().unwrap()));
         }
         match dst {
-            DST_MEMORY => self.scatter_output(ctx, &out),
+            DST_MEMORY => {
+                // package1ldr decrypts the encrypted pk11 body into the IRAM
+                // package1 region (~0x40013000) in a single AES-CTR op. On this
+                // prototype the pk11 key is withheld from the keyfile, so the SE
+                // produces garbage. When the user supplies a legitimately
+                // obtained decrypted package1 blob via `--package1-dec`, splice
+                // it in here in place of the keyless SE output so the loader's
+                // PK11 check passes and boot continues.
+                if let Some(plain) = self.package1_plain.as_ref() {
+                    let first = Self::read_ll(ctx, self.regs.get(OUT_LL_ADDR))
+                        .first()
+                        .map(|&(a, _)| a)
+                        .unwrap_or(0);
+                    if (0x4001_0000..0x4004_0000).contains(&first) {
+                        let mut sub = out.clone();
+                        let n = plain.len().min(sub.len());
+                        sub[..n].copy_from_slice(&plain[..n]);
+                        crate::info!(
+                            "{}: substituting supplied decrypted package1 ({} of {} output bytes) at {:#x}",
+                            self.name,
+                            n,
+                            sub.len(),
+                            first
+                        );
+                        self.scatter_output(ctx, &sub);
+                    } else {
+                        self.scatter_output(ctx, &out);
+                    }
+                } else {
+                    self.scatter_output(ctx, &out);
+                }
+            }
             DST_HASHREG => {
                 let last = &out[out.len() - 16..];
                 for i in 0..4 {
