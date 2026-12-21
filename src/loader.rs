@@ -277,12 +277,38 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
         m.bus.dev.se.set_aes_key(*slot, key);
     }
     if let Some(path) = &cfg.package1_dec {
-        let data = read(path)?;
-        crate::info!(
-            "package1: loaded decrypted pk11 blob {} ({:#x} bytes); will splice it in for the SE pk11 decrypt",
-            path.display(),
-            data.len()
-        );
+        let mut data = read(path)?;
+        // Accept either a bare decrypted pk11 body or a full decrypted
+        // package1 (loader trampoline first, then the pk11 blob). The SE
+        // decrypt the loader runs produces the pk11 body starting at the
+        // "PK11" magic, which is what the loader then memcmp's, so inject
+        // from there.
+        match data.windows(4).position(|w| w == b"PK11") {
+            Some(0) => {
+                crate::info!(
+                    "package1: {} is a {:#x}-byte pk11 body (PK11 at start)",
+                    path.display(),
+                    data.len()
+                );
+            }
+            Some(off) => {
+                crate::info!(
+                    "package1: {} is a full decrypted package1 ({:#x} bytes); using the pk11 body at PK11 offset {:#x} ({:#x} bytes)",
+                    path.display(),
+                    data.len(),
+                    off,
+                    data.len() - off
+                );
+                data.drain(..off);
+            }
+            None => {
+                crate::warn!(
+                    "package1: {} has no 'PK11' magic; using all {:#x} bytes as-is (double-check this is the decrypted pk11)",
+                    path.display(),
+                    data.len()
+                );
+            }
+        }
         m.bus.dev.se.package1_plain = Some(data);
     }
     for (path, addr) in &cfg.loads {
