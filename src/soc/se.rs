@@ -73,6 +73,35 @@ const ERR_STATUS: u32 = 0x804;
 
 const INT_OP_DONE: u32 = 1 << 4;
 
+/// This 2015 prototype's package1ldr derives a value through the SE key
+/// ladder (SBK keyslot 14 -> 13 -> 11) and compares it against a 16-byte
+/// value baked into the BCT, which depends on the console's real SBK fuses.
+/// With no fuse dump the emulator's SBK is zero, so the derived value never
+/// matches and the loader takes a fatal halt (the `beq` at IRAM
+/// `PROTO_VERIFY_BRANCH`, into a FLOW self-halt) before it would decrypt the
+/// pk11 body. When the decrypted package1 is supplied out of band
+/// (`--package1-dec`) the loader's derived key is not used at all -- the
+/// plaintext is spliced straight into the IRAM package1 region (see the
+/// DST_MEMORY arm below) -- so this verification is spurious for us. NOP the
+/// branch so the loader falls through to its normal continuation. The patch
+/// is gated on both the supplied blob AND the exact branch bytes still being
+/// present, so it is idempotent and a no-op on any other firmware.
+const PROTO_VERIFY_BRANCH: u32 = 0x4001_1270;
+/// IRAM address that offset 0 of the supplied decrypted package1 blob maps
+/// to. The BootROM loads package1 from eMMC to IRAM 0x40010000, but the first
+/// 0x20 bytes are package1's own header (a signature plus an ASCII build
+/// timestamp); the loader body -- and the entry the BootROM jumps to -- is at
+/// 0x40010020. The decrypted blobs produced for these prototypes omit that
+/// header and begin at the loader body, so their offset 0 is 0x40010020. The
+/// pk11 header (package1 offset 0x3fe0 in the blob) therefore decrypts into
+/// IRAM 0x40014000, which is exactly where package1ldr validates the "PK11"
+/// magic.
+const PACKAGE1_IRAM_BASE: u32 = 0x4001_0020;
+/// `beq #0x400112c8` (cond 0, offset +0x2a), little-endian in IRAM.
+const PROTO_VERIFY_BEQ: [u8; 2] = [0x2a, 0xd0];
+/// `mov r8, r8` -- the canonical Thumb no-op.
+const THUMB_NOP: [u8; 2] = [0xc0, 0x46];
+
 const ALG_NOP: u32 = 0;
 const ALG_AES: u32 = 1;
 const ALG_RNG: u32 = 2;
@@ -275,6 +304,35 @@ impl SecurityEngine {
         }
     }
 
+    /// If a decrypted package1 was supplied and the prototype's package1ldr
+    /// is in IRAM with its SBK-verify branch intact, NOP that branch so the
+    /// (unneeded, SBK-dependent) 16-byte check cannot halt the boot. Called
+    /// on every SE operation while the blob is set; the byte-signature guard
+    /// makes it fire exactly once, at the first key-ladder op, which runs
+    /// before the branch is reached. The write marks the IRAM code page dirty
+    /// (see PhysMem::write_bytes), so any cached JIT translation is dropped.
+    fn maybe_patch_proto_verify(&self, ctx: &mut Ctx, slot: usize) {
+        // Trigger only on the SBK key-ladder entry (an AES op keyed on the
+        // SBK slot, 14), which runs inside package1ldr after the BootROM has
+        // already verified the image's RSA-PSS signature and jumped to it.
+        // Gating on slot 14 keeps the patch clear of the BootROM's own SHA/RSA
+        // verification ops -- patching IRAM mid-verification would corrupt the
+        // image being hashed and make its signature fail.
+        if slot != 14 || self.package1_plain.is_none() {
+            return;
+        }
+        let mut cur = [0u8; 2];
+        ctx.mem.read_bytes(PROTO_VERIFY_BRANCH as u64, &mut cur);
+        if cur == PROTO_VERIFY_BEQ {
+            ctx.mem.write_bytes(PROTO_VERIFY_BRANCH as u64, &THUMB_NOP);
+            crate::info!(
+                "{}: package1ldr SBK-verify branch at {:#x} NOP'd (decrypted package1 supplied; derived key not needed)",
+                self.name,
+                PROTO_VERIFY_BRANCH
+            );
+        }
+    }
+
     fn start(&mut self, ctx: &mut Ctx) {
         self.ops += 1;
         let config = self.regs.get(CONFIG);
@@ -294,6 +352,7 @@ impl SecurityEngine {
     fn op_aes(&mut self, ctx: &mut Ctx, encrypt_alg: bool, config: u32, dst: u32) {
         let crypto = self.regs.get(CRYPTO_CONFIG);
         let slot = ((crypto >> 24) & 0xf) as usize;
+        self.maybe_patch_proto_verify(ctx, slot);
         let mode = if encrypt_alg { config >> 24 } else { (config >> 16) & 0xff };
         let key_words = match mode {
             0 => 4,
@@ -394,20 +453,43 @@ impl SecurityEngine {
                 // it in here in place of the keyless SE output so the loader's
                 // PK11 check passes and boot continues.
                 if let Some(plain) = self.package1_plain.as_ref() {
-                    let first = Self::read_ll(ctx, self.regs.get(OUT_LL_ADDR))
-                        .first()
-                        .map(|&(a, _)| a)
-                        .unwrap_or(0);
-                    if (0x4001_0000..0x4004_0000).contains(&first) {
+                    let out_first =
+                        Self::read_ll(ctx, self.regs.get(OUT_LL_ADDR)).first().map(|&(a, _)| a).unwrap_or(0);
+                    let in_first =
+                        Self::read_ll(ctx, self.regs.get(IN_LL_ADDR)).first().map(|&(a, _)| a).unwrap_or(0);
+                    // package1ldr decrypts the pk11 in more than one AES-CTR op:
+                    // the header (package1 offset ~0x3fe0) into a stack buffer to
+                    // validate it, then the sections (offset 0x4000..) in place in
+                    // the IRAM package1 region. The plaintext for any such op is
+                    // keyed by the ENCRYPTED SOURCE offset, not the destination:
+                    // the engine reads encrypted package1[off] and writes the
+                    // plaintext wherever it likes, so substitute plain[off..]. For
+                    // a full decrypted package1, offset 0 is the IRAM load base
+                    // (PACKAGE1_IRAM_BASE); a bare pk11 body (starting "PK11") has
+                    // no loader trampoline, so fall back to splicing at the output
+                    // start (correct for the in-place section decrypt).
+                    let bare_body = plain.starts_with(b"PK11");
+                    let src_in_pkg = (PACKAGE1_IRAM_BASE..PACKAGE1_IRAM_BASE + 0x3_0000).contains(&in_first);
+                    let dst_in_pkg = (PACKAGE1_IRAM_BASE..PACKAGE1_IRAM_BASE + 0x3_0000).contains(&out_first);
+                    if !bare_body && src_in_pkg {
+                        let pkg_off = in_first.wrapping_sub(PACKAGE1_IRAM_BASE) as usize;
+                        let mut sub = out.clone();
+                        let n = if pkg_off < plain.len() { (plain.len() - pkg_off).min(sub.len()) } else { 0 };
+                        if n > 0 {
+                            sub[..n].copy_from_slice(&plain[pkg_off..pkg_off + n]);
+                        }
+                        crate::info!(
+                            "{}: substituting supplied decrypted package1 ({} of {} bytes) from source {:#x} (package1 offset {:#x}) to {:#x}",
+                            self.name, n, sub.len(), in_first, pkg_off, out_first
+                        );
+                        self.scatter_output(ctx, &sub);
+                    } else if bare_body && dst_in_pkg {
                         let mut sub = out.clone();
                         let n = plain.len().min(sub.len());
                         sub[..n].copy_from_slice(&plain[..n]);
                         crate::info!(
-                            "{}: substituting supplied decrypted package1 ({} of {} output bytes) at {:#x}",
-                            self.name,
-                            n,
-                            sub.len(),
-                            first
+                            "{}: substituting supplied decrypted pk11 body ({} of {} bytes) at {:#x}",
+                            self.name, n, sub.len(), out_first
                         );
                         self.scatter_output(ctx, &sub);
                     } else {

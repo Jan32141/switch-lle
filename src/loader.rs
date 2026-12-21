@@ -277,12 +277,16 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
         m.bus.dev.se.set_aes_key(*slot, key);
     }
     if let Some(path) = &cfg.package1_dec {
-        let mut data = read(path)?;
+        let data = read(path)?;
         // Accept either a bare decrypted pk11 body or a full decrypted
-        // package1 (loader trampoline first, then the pk11 blob). The SE
-        // decrypt the loader runs produces the pk11 body starting at the
-        // "PK11" magic, which is what the loader then memcmp's, so inject
-        // from there.
+        // package1 (loader trampoline first, then the pk11 header and
+        // sections). The SE splices this plaintext in for package1ldr's
+        // AES-CTR decrypt(s) into the IRAM package1 region, matching each
+        // decrypt's output address to an offset within the blob (see
+        // `SecurityEngine::op_aes`). A full package1 must be kept whole and
+        // undrained, since its offset 0 is the IRAM load base that the SE
+        // uses to index the slices; a bare pk11 body (PK11 at the start) is
+        // spliced at the output start instead.
         match data.windows(4).position(|w| w == b"PK11") {
             Some(0) => {
                 crate::info!(
@@ -293,17 +297,15 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
             }
             Some(off) => {
                 crate::info!(
-                    "package1: {} is a full decrypted package1 ({:#x} bytes); using the pk11 body at PK11 offset {:#x} ({:#x} bytes)",
+                    "package1: {} is a full decrypted package1 ({:#x} bytes; first PK11 header at offset {:#x}); injecting by package1 offset",
                     path.display(),
                     data.len(),
                     off,
-                    data.len() - off
                 );
-                data.drain(..off);
             }
             None => {
                 crate::warn!(
-                    "package1: {} has no 'PK11' magic; using all {:#x} bytes as-is (double-check this is the decrypted pk11)",
+                    "package1: {} has no 'PK11' magic; using all {:#x} bytes as-is (double-check this is the decrypted package1)",
                     path.display(),
                     data.len()
                 );
