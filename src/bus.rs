@@ -693,7 +693,8 @@ impl Bus {
         let page = addr & !0xfff;
         let n = self.unmapped.entry(page).or_insert(0);
         if *n == 0 {
-            crate::warn!("access to unmapped physical address {:#x}", addr);
+            let (pc, _) = last_pc();
+            crate::warn!("access to unmapped physical address {:#x} (bpmp pc {:#x})", addr, pc);
         }
         *n += 1;
     }
