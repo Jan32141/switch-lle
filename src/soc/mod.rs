@@ -115,6 +115,10 @@ pub struct Signals {
     pub monitor_events: u8,
     /// Full system reboot / power off requested.
     pub reboot_requested: bool,
+    /// The pending reboot is a watchdog reset (vs. a cold/MAIN_RST reboot):
+    /// PMC state (scratch registers) is preserved and RST_STATUS reports a
+    /// watchdog reset, so a multi-phase bootloader can resume its next phase.
+    pub watchdog_reset: bool,
     pub poweroff_requested: bool,
     /// Pending IRQ lines for the BPMP coming out of the legacy ICTLR.
     pub bpmp_irq: bool,

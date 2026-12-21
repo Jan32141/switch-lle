@@ -163,6 +163,20 @@ impl Mmio for Timer {
         }
         if (0x100..0x200).contains(&off) {
             crate::trace!("watchdog write {:#x} = {:#x}", off, val);
+            // WDT_COMMAND (WDT_base + 0x08) with START_COUNTER (bit 0): a
+            // watchdog that fires a system reset was armed. package1ldr's
+            // cold-boot phase arms a watchdog and spins, expecting the reset
+            // to re-enter it for its next phase; model that as a watchdog
+            // reboot (PMC scratch preserved, RST_STATUS = watchdog).
+            if off & 0x1f == 0x08 && val & 1 != 0 {
+                crate::info!(
+                    "TMR: watchdog {} armed (WDT_COMMAND = {:#x}); requesting watchdog reset",
+                    (off - 0x100) / 0x20,
+                    val
+                );
+                ctx.sig.reboot_requested = true;
+                ctx.sig.watchdog_reset = true;
+            }
         }
         self.regs.set(off, val);
     }

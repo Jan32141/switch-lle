@@ -703,9 +703,29 @@ fn terminal_raw(_on: bool) {}
 /// machine, keeping the SD card and eMMC contents (as with a modchip or an
 /// auto-injector re-sending the payload).
 fn reboot(m: &mut switch_lle::machine::Machine, o: &Options) -> Result<(), String> {
+    // A watchdog reset keeps the always-on PMC domain (scratch registers) and
+    // reports the watchdog reset reason in RST_STATUS, so a multi-phase
+    // bootloader (e.g. this prototype's package1ldr, which arms a watchdog in
+    // its cold-boot phase and resumes in the next) can tell it apart from a
+    // cold boot. Capture the PMC scratch state before the machine is rebuilt.
+    let watchdog = m.bus.sig.watchdog_reset;
+    let pmc_saved: Vec<(u32, u32)> = if watchdog {
+        let scratch = (0x50u32..0x400).chain(0x600..0xb00);
+        scratch.step_by(4).map(|off| (off, m.bus.dev.pmc.reg(off))).collect()
+    } else {
+        Vec::new()
+    };
     save_storage(m);
     let cards: Vec<_> = m.bus.dev.sdmmc.iter_mut().map(|s| s.card.take()).collect();
     let mut n = loader::build(&o.mode, &o.cfg)?;
+    if watchdog {
+        for (off, v) in pmc_saved {
+            n.bus.dev.pmc.set_reg(off, v);
+        }
+        // PMC_RST_STATUS = 1 (watchdog). RST_SOURCE_WATCHDOG.
+        n.bus.dev.pmc.set_reg(0x1b4, 1);
+        eprintln!("[info ] reboot: watchdog reset (PMC scratch preserved, RST_STATUS = watchdog)");
+    }
     n.slice = o.slice;
     configure(&mut n, o);
     let cards = if std::env::var_os("SL_REBOOT_FRESH").is_some() { vec![] } else { cards };
@@ -1628,7 +1648,19 @@ pub fn run_with_args(args: Vec<String>) -> ExitCode {
         Some(r) => r,
         None if o.profile => run_with_profile(&mut m, &o),
         None if o.fb_every_ms > 0 || o.window || !o.taps.is_empty() => run_with_snapshots(&mut m, &o),
-        None => m.run(o.max_instr),
+        None => {
+            let mut r = m.run(o.max_instr);
+            let mut reboots = 0;
+            while r == StopReason::Reboot && reboots < 8 {
+                reboots += 1;
+                if let Err(e) = reboot(&mut m, &o) {
+                    eprintln!("[warn ] reboot failed: {}", e);
+                    break;
+                }
+                r = m.run(o.max_instr);
+            }
+            r
+        }
     };
     if o.serial {
         terminal_raw(false);
