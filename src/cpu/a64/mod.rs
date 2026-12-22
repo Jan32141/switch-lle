@@ -830,6 +830,11 @@ impl Core {
             if self.halted {
                 break;
             }
+            // A core that just sent an inter-core SGI yields so the targets
+            // can take it; the scheduler clears the flag before running them.
+            if bus.sig.yield_master {
+                break;
+            }
             if self.fault_dump.is_some() {
                 self.log_fault_dump(bus);
             }

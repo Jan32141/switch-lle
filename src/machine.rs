@@ -433,6 +433,9 @@ impl Machine {
             } else {
                 self.run_core(i, self.slice)
             };
+            // The SGI-yield flag applies only to the core that set it; don't
+            // let it carry over and cut short the next core's turn.
+            self.bus.sig.yield_master = false;
             ran_any |= n > 0;
         }
         // APE timers also interrupt the host (the AMISC timer).
@@ -560,6 +563,13 @@ impl Machine {
             }
             n += k;
             self.bus.clock.ticks += k;
+            // The core sent an inter-core SGI and yielded: end its turn so
+            // this slice goes on to run the target cores, which take the SGI
+            // before the sender runs again.
+            if self.bus.sig.yield_master {
+                self.bus.sig.yield_master = false;
+                break;
+            }
         }
         n
     }

@@ -556,7 +556,16 @@ impl Mmio for GicPort<'_> {
     fn write(&mut self, off: u32, val: u32, ctx: &mut Ctx) {
         let cpu = ctx.cpu.min(NUM_CPUS - 1);
         match self.region {
-            GicRegion::Distributor => self.gic.dist_write(cpu, off, val),
+            GicRegion::Distributor => {
+                // A write to GICD_SGIR that targets another core is an IPI.
+                // Yield the sender's slice so the targets acknowledge it
+                // before the sender runs on (and possibly reconfigures the
+                // GIC), matching hardware where all cores run at once.
+                if off == 0xf00 && cpu < NUM_CPUS && (val >> 24) & 3 != 2 {
+                    ctx.sig.yield_master = true;
+                }
+                self.gic.dist_write(cpu, off, val)
+            }
             GicRegion::CpuInterface => self.gic.cpu_write(cpu, off, val),
         }
     }

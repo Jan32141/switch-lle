@@ -489,6 +489,11 @@ mod imp {
                 if core.halted {
                     break;
                 }
+                // Yield after sending an inter-core SGI so the targets can
+                // take it (the scheduler clears the flag before running them).
+                if bus.sig.yield_master {
+                    break;
+                }
                 // A trace switched on meanwhile (SL_TRACE_SVC): interpret.
                 if core.trace {
                     done += core.run(bus, n - done);

@@ -130,6 +130,13 @@ pub struct Signals {
     /// CCPLEX cores (bit n = core n) seen spinning on a register that only
     /// time will change (see `Machine::skip_poll_wait`).
     pub poll_wait: u8,
+    /// Set when a core sends an inter-core SGI: the running (master) core
+    /// yields its slice so the target cores can acknowledge the SGI right
+    /// away, as they would on hardware where all cores run concurrently.
+    /// Without this a sender can run far enough in the same slice to change
+    /// GIC state (e.g. disable a group) before the targets ever sample the
+    /// interrupt, stalling the SMP boot handshake.
+    pub yield_master: bool,
 }
 
 /// RAM-backed physical memory regions (everything that is not MMIO).
