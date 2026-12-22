@@ -33,6 +33,11 @@ struct IrqState {
     edge: bool,
     targets: u8,
     sgi_source: u8,
+    /// For SGIs (ids 0..16): one pending bit per source CPU. GICv2 tracks SGI
+    /// pending state separately for each sending core, so e.g. all four cores
+    /// can have SGI 8 pending at the same target at once (the SMP boot
+    /// handshake relies on this). Non-SGI interrupts use `pending`.
+    sgi_pending: u8,
 }
 
 pub struct Gic {
@@ -75,9 +80,19 @@ pub enum GicRegion {
 
 impl Gic {
     pub fn new() -> Gic {
+        // On the GIC-400 the 16 SGIs (ids 0..16) are permanently enabled: their
+        // GICD_ISENABLER0/ICENABLER0 bits are RAO/WI. Software (e.g. the Horizon
+        // kernel's SMP boot handshake) fires and expects to receive SGIs without
+        // ever setting an enable bit for them, so they must start enabled.
+        let mut banked = [[IrqState::default(); 32]; NUM_CPUS];
+        for cpu in banked.iter_mut() {
+            for sgi in cpu[0..16].iter_mut() {
+                sgi.enabled = true;
+            }
+        }
         Gic {
             dist_ctlr: 0,
-            banked: [[IrqState::default(); 32]; NUM_CPUS],
+            banked,
             spis: vec![IrqState { targets: 1, ..Default::default() }; NUM_IRQS - 32],
             cpu_ctlr: [0; NUM_CPUS],
             pmr: [0; NUM_CPUS],
@@ -86,7 +101,7 @@ impl Gic {
             ns: [false; NUM_CPUS],
             sgi_log: Vec::new(),
             ack_counts: vec![0; NUM_IRQS],
-            banked_enabled: [0; NUM_CPUS],
+            banked_enabled: [0xffff; NUM_CPUS],
             spi_enabled: [0; NUM_IRQS.div_ceil(64)],
             hp_cache: Default::default(),
             changes: Default::default(),
@@ -144,7 +159,7 @@ impl Gic {
     }
 
     fn is_pending(s: &IrqState) -> bool {
-        s.pending || (s.level && !s.edge)
+        s.pending || s.sgi_pending != 0 || (s.level && !s.edge)
     }
 
     fn running_priority(&self, cpu: usize) -> u8 {
@@ -232,9 +247,17 @@ impl Gic {
             Some((_, _, true)) if !self.ns[cpu] && !alias && self.cpu_ctlr[cpu] & (1 << 2) == 0 => 1022,
             Some((id, prio, _)) if prio < self.pmr[cpu] && prio < self.running_priority(cpu) => {
                 let s = self.st(cpu, id as usize);
-                s.pending = false;
+                let src = if id < 16 {
+                    // Acknowledge the lowest-numbered source with this SGI
+                    // pending, clearing only that source's pending bit.
+                    let b = s.sgi_pending.trailing_zeros().min(7);
+                    s.sgi_pending &= !(1 << b);
+                    b
+                } else {
+                    s.pending = false;
+                    0
+                };
                 s.active = true;
-                let src = s.sgi_source as u32;
                 self.active_stack[cpu].push((id, prio));
                 self.ack_counts[id as usize] += 1;
                 if id < 16 {
@@ -294,7 +317,7 @@ impl Gic {
             };
             if hit && self.banked[cpu][id].group1 == group1 {
                 let s = &mut self.banked[cpu][id];
-                s.pending = true;
+                s.sgi_pending |= 1 << src;
                 s.sgi_source = src as u8;
             }
         }
@@ -406,8 +429,12 @@ impl Gic {
                 self.update_enabled(cpu, (o - 0x100) * 8);
             }
             0x180..=0x1fc => {
-                self.write_bits(cpu, (o - 0x180) * 8, val, |s, b| s.enabled &= !b);
-                self.update_enabled(cpu, (o - 0x180) * 8);
+                let base = (o - 0x180) * 8;
+                // SGIs (ids 0..16) are always enabled on the GIC-400; ignore
+                // attempts to disable them (enable is RAO/WI).
+                let val = if base == 0 { val & !0xffff } else { val };
+                self.write_bits(cpu, base, val, |s, b| s.enabled &= !b);
+                self.update_enabled(cpu, base);
             }
             0x200..=0x27c => self.write_bits(cpu, (o - 0x200) * 8, val, |s, b| s.pending |= b),
             0x280..=0x2fc => self.write_bits(cpu, (o - 0x280) * 8, val, |s, b| s.pending &= !b),
