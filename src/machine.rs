@@ -691,6 +691,16 @@ impl Machine {
                     if self.serial_in.is_some() && self.take_serial_input(true) {
                         continue;
                     }
+                    // Nothing can make progress. If a system watchdog was
+                    // armed and never disabled or pet, it fires now: a
+                    // bootloader phase that armed it and then halted gets the
+                    // reset it was waiting for (PMC scratch preserved,
+                    // RST_STATUS = watchdog) so its next phase can resume.
+                    if self.bus.sig.watchdog_armed {
+                        self.bus.sig.watchdog_armed = false;
+                        self.bus.sig.watchdog_reset = true;
+                        return StopReason::Reboot;
+                    }
                     return StopReason::Idle;
                 }
             }

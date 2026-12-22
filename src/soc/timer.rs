@@ -166,16 +166,18 @@ impl Mmio for Timer {
             // WDT_COMMAND (WDT_base + 0x08) with START_COUNTER (bit 0): a
             // watchdog that fires a system reset was armed. package1ldr's
             // cold-boot phase arms a watchdog and spins, expecting the reset
-            // to re-enter it for its next phase; model that as a watchdog
-            // reboot (PMC scratch preserved, RST_STATUS = watchdog).
+            // to re-enter it for its next phase. Arm it lazily: the reset
+            // fires only when the machine would otherwise go idle (the
+            // bootloader phase has halted), not here -- a later phase arms the
+            // same watchdog and then hands off to the running CCPLEX, which
+            // must not be torn down by a reboot (see Machine::run_inner).
             if off & 0x1f == 0x08 && val & 1 != 0 {
                 crate::info!(
-                    "TMR: watchdog {} armed (WDT_COMMAND = {:#x}); requesting watchdog reset",
+                    "TMR: watchdog {} armed (WDT_COMMAND = {:#x}); will reset if the machine goes idle",
                     (off - 0x100) / 0x20,
                     val
                 );
-                ctx.sig.reboot_requested = true;
-                ctx.sig.watchdog_reset = true;
+                ctx.sig.watchdog_armed = true;
             }
         }
         self.regs.set(off, val);
