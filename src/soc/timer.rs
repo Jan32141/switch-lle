@@ -33,9 +33,34 @@ fn counts_osc(n: usize) -> bool {
     n >= 10
 }
 
+/// Watchdogs WDT0..WDT4, at WDT_base = 0x100 + n*0x20.
+const WDTS: usize = 5;
+const WDT_COMMAND: u32 = 0x08;
+const WDT_UNLOCK_PATTERN: u32 = 0x0c;
+const WDT_UNLOCK: u32 = 0xc45a;
+const WDT_CMD_START: u32 = 1 << 0;
+const WDT_CMD_DISABLE: u32 = 1 << 1;
+/// Emulated time a watchdog runs before it fires its system reset. The
+/// hardware value (four ticks of a ~1 µs source) is far shorter, but the
+/// emulator's notion of elapsed time between a bootloader arming the
+/// watchdog and halting/spinning overruns that, so a faithful few-µs timeout
+/// would preempt a phase mid-setup. This is a generous fallback: a phase that
+/// arms the watchdog and then *halts* is rebooted the instant it goes idle
+/// (see Machine::run_inner), well before this; the timeout only matters for a
+/// phase that arms it and then *busy-spins* (`b .`), such as the secure
+/// monitor rebooting itself.
+const WDT_TIMEOUT_US: u64 = 100_000;
+
 pub struct Timer {
     regs: RegFile,
     timers: [LegacyTimer; TIMERS],
+    /// Emulated clock tick at which each armed watchdog fires its reset.
+    wdt_deadline: [Option<u64>; WDTS],
+    /// Whether the unlock pattern (0xC45A) has been written to each watchdog
+    /// since its last disable; the hardware honours a disable only then, which
+    /// also keeps stray writes (e.g. a bootloader running off into junk) from
+    /// cancelling a pending reset.
+    wdt_unlocked: [bool; WDTS],
 }
 
 /// Byte offset of TMRn's PTV register.
@@ -70,7 +95,12 @@ impl Timer {
     pub fn new() -> Timer {
         let mut regs = RegFile::default();
         regs.set(TIMERUS_USEC_CFG, 0x000b); // 12 MHz / (11 + 1)
-        Timer { regs, timers: [LegacyTimer::default(); TIMERS] }
+        Timer {
+            regs,
+            timers: [LegacyTimer::default(); TIMERS],
+            wdt_deadline: [None; WDTS],
+            wdt_unlocked: [false; WDTS],
+        }
     }
 
     /// Timer `n`'s count now: microseconds or oscillator ticks.
@@ -105,6 +135,22 @@ impl Timer {
     pub fn pending_mask(&mut self, clock: &super::Clock) -> u32 {
         self.update_all(clock);
         self.timers.iter().enumerate().fold(0, |m, (i, t)| m | ((t.pending as u32) << i))
+    }
+
+    /// Whether any armed watchdog has reached its reset deadline.
+    pub fn watchdog_reset_due(&self, clock: &super::Clock) -> bool {
+        self.wdt_deadline.iter().any(|d| d.is_some_and(|dl| clock.ticks >= dl))
+    }
+
+    /// Whether any watchdog is armed (its reset is pending).
+    pub fn any_watchdog_armed(&self) -> bool {
+        self.wdt_deadline.iter().any(|d| d.is_some())
+    }
+
+    /// Cancel all pending watchdog resets (after one has fired / on reboot).
+    pub fn disarm_watchdogs(&mut self) {
+        self.wdt_deadline = [None; WDTS];
+        self.wdt_unlocked = [false; WDTS];
     }
 
     /// Clock ticks until the next enabled timer expires.
@@ -163,21 +209,35 @@ impl Mmio for Timer {
         }
         if (0x100..0x200).contains(&off) {
             crate::trace!("watchdog write {:#x} = {:#x}", off, val);
-            // WDT_COMMAND (WDT_base + 0x08) with START_COUNTER (bit 0): a
-            // watchdog that fires a system reset was armed. package1ldr's
-            // cold-boot phase arms a watchdog and spins, expecting the reset
-            // to re-enter it for its next phase. Arm it lazily: the reset
-            // fires only when the machine would otherwise go idle (the
-            // bootloader phase has halted), not here -- a later phase arms the
-            // same watchdog and then hands off to the running CCPLEX, which
-            // must not be torn down by a reboot (see Machine::run_inner).
-            if off & 0x1f == 0x08 && val & 1 != 0 {
-                crate::info!(
-                    "TMR: watchdog {} armed (WDT_COMMAND = {:#x}); will reset if the machine goes idle",
-                    (off - 0x100) / 0x20,
-                    val
-                );
-                ctx.sig.watchdog_armed = true;
+            let n = ((off - 0x100) / 0x20) as usize;
+            let reg = (off - 0x100) % 0x20;
+            if n < WDTS {
+                if reg == WDT_UNLOCK_PATTERN {
+                    // The unlock pattern enables the next disable.
+                    self.wdt_unlocked[n] = (val & 0xffff) == WDT_UNLOCK;
+                } else if reg == WDT_COMMAND {
+                    if val & WDT_CMD_START != 0 {
+                        // A watchdog that fires a system reset was armed. A
+                        // bootloader phase arms it and then halts or busy-spins,
+                        // expecting the reset to re-enter it for its next phase.
+                        let deadline = ctx.clock.ticks
+                            .saturating_add(WDT_TIMEOUT_US.saturating_mul(ctx.clock.ticks_per_us));
+                        if self.wdt_deadline[n].is_none() {
+                            crate::info!(
+                                "TMR: watchdog {} armed (WDT_COMMAND = {:#x}); system reset in \
+                                 ~{} ms of emulated time, or sooner if the machine goes idle",
+                                n, val, WDT_TIMEOUT_US / 1000
+                            );
+                        }
+                        self.wdt_deadline[n] = Some(deadline);
+                    }
+                    if val & WDT_CMD_DISABLE != 0 && self.wdt_unlocked[n] {
+                        // Honour a disable only after the unlock pattern, so a
+                        // processor running off into junk can't cancel a reset.
+                        self.wdt_deadline[n] = None;
+                        self.wdt_unlocked[n] = false;
+                    }
+                }
             }
         }
         self.regs.set(off, val);

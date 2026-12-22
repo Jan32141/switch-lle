@@ -119,12 +119,6 @@ pub struct Signals {
     /// PMC state (scratch registers) is preserved and RST_STATUS reports a
     /// watchdog reset, so a multi-phase bootloader can resume its next phase.
     pub watchdog_reset: bool,
-    /// A watchdog that fires a system reset has been armed and not yet
-    /// disabled or pet. The reset is modelled lazily: it fires only once the
-    /// machine would otherwise go idle (every processor halted/waiting), so a
-    /// bootloader phase that arms the watchdog and then halts reboots, while a
-    /// phase that arms it and then hands off to the running CCPLEX does not.
-    pub watchdog_armed: bool,
     pub poweroff_requested: bool,
     /// Pending IRQ lines for the BPMP coming out of the legacy ICTLR.
     pub bpmp_irq: bool,

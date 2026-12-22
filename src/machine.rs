@@ -643,6 +643,15 @@ impl Machine {
             if self.bus.sig.poweroff_requested {
                 return StopReason::PowerOff;
             }
+            // A watchdog fires its system reset once its timeout elapses, even
+            // while a core busy-spins (`b .`) rather than halting. PMC scratch
+            // is preserved and RST_STATUS reports a watchdog reset, so the next
+            // boot phase resumes.
+            if self.bus.dev.timer.watchdog_reset_due(&self.bus.clock) {
+                self.bus.dev.timer.disarm_watchdogs();
+                self.bus.sig.watchdog_reset = true;
+                return StopReason::Reboot;
+            }
             if let Some(max) = max_instructions {
                 if self.total_instructions() >= max {
                     return StopReason::InstructionLimit;
@@ -724,8 +733,8 @@ impl Machine {
                     // bootloader phase that armed it and then halted gets the
                     // reset it was waiting for (PMC scratch preserved,
                     // RST_STATUS = watchdog) so its next phase can resume.
-                    if self.bus.sig.watchdog_armed {
-                        self.bus.sig.watchdog_armed = false;
+                    if self.bus.dev.timer.any_watchdog_armed() {
+                        self.bus.dev.timer.disarm_watchdogs();
                         self.bus.sig.watchdog_reset = true;
                         return StopReason::Reboot;
                     }
