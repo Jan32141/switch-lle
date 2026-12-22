@@ -423,7 +423,6 @@ fn apply_key_file(m: &mut Machine, path: &std::path::Path) -> Result<(), String>
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
     let keys = parse_key_file(&text);
     let key16 = |name: &str| -> Option<[u8; 16]> { keys.get(name).and_then(|k| k.as_slice().try_into().ok()) };
-    let key32 = |name: &str| -> Option<[u8; 32]> { keys.get(name).and_then(|k| k.as_slice().try_into().ok()) };
     let mut used = Vec::new();
     if let Some(sbk) = key16("secure_boot_key") {
         for i in 0..4 {
@@ -486,29 +485,19 @@ fn apply_key_file(m: &mut Machine, path: &std::path::Path) -> Result<(), String>
         m.bus.dev.se.package2_key_source = Some(src);
         used.push("package2_key (Secure Monitor derivation substitute)".to_string());
     }
-    // Real eMMC BIS keys: on a prototype FS derives these by unwrapping a
-    // `bis_key_source` with a `bis_kek` the emulator computes wrongly (the
-    // master-key chain is withheld), so the SYSTEM/USER/SAFE partitions decrypt
-    // to junk and OpenContentStorageFileSystem fails. If the keyfile carries
-    // the real BIS key (32 bytes, AES-XTS) and its source, register the
-    // (source block -> key block) pairs so the SE substitutes the real key at
-    // the derivation step (see `SecurityEngine::op_aes`, DST_KEYTAB). Partitions
-    // SYSTEM (02) and USER (03) share source 02, so three sources cover four
-    // keys. Needs only the keys themselves, not the console master key.
-    let mut bis_count = 0;
-    for (key_name, src_name) in [
-        ("bis_key_00", "bis_key_source_00"),
-        ("bis_key_01", "bis_key_source_01"),
-        ("bis_key_02", "bis_key_source_02"),
-    ] {
-        if let (Some(k), Some(s)) = (key32(key_name), key32(src_name)) {
-            m.bus.dev.se.bis_subs.push((s[..16].try_into().unwrap(), k[..16].try_into().unwrap()));
-            m.bus.dev.se.bis_subs.push((s[16..].try_into().unwrap(), k[16..].try_into().unwrap()));
-            bis_count += 1;
-        }
-    }
-    if bis_count > 0 {
-        used.push(format!("{} bis key(s) (FS derivation substitute)", bis_count));
+    // Real per-console device key: on a prototype the emulator can't decrypt the
+    // keyblob (the console SBK and keyblob keys are withheld), so the device key
+    // Horizon derives by unwrapping `per_console_key_source` is wrong -- and with
+    // it every eMMC BIS key below it, so the SYSTEM/USER/SAFE partitions decrypt
+    // to junk and OpenContentStorageFileSystem fails (2002-4683). If the keyfile
+    // carries the real device key and that source constant, hand both to the SE
+    // so it substitutes the real device key at the derivation step (see
+    // `SecurityEngine::op_aes`, DST_KEYTAB); the BIS keys then derive correctly,
+    // exactly as on hardware. Needs only the device key, not the console SBK.
+    if let (Some(dk), Some(src)) = (key16("device_key"), key16("per_console_key_source")) {
+        m.bus.dev.se.device_key = Some(dk);
+        m.bus.dev.se.per_console_key_source = Some(src);
+        used.push("device_key (per-console key derivation substitute)".to_string());
     }
     crate::info!(
         "keys from {}: {}",

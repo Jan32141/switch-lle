@@ -185,18 +185,20 @@ pub struct SecurityEngine {
     /// with `package2_key_source` to recognise exactly that derivation.
     pub package2_key: Option<[u8; 16]>,
     pub package2_key_source: Option<[u8; 16]>,
-    /// Real eMMC BIS keys supplied out of band (keyfile `bis_key_0x` paired with
-    /// `bis_key_source_0x`), for prototypes whose master-key chain the emulator
-    /// can't reproduce. FS derives each BIS key by AES-unwrapping a
-    /// `bis_key_source` with a `bis_kek` the emulator computes wrongly (the
-    /// console SBK that seeds the chain is withheld), so the derived key is
-    /// garbage and the SYSTEM/USER/SAFE partitions decrypt to junk. Each entry
-    /// maps one 16-byte block of a `bis_key_source` to the matching 16-byte
-    /// block of the real `bis_key`; a BIS key is 32 bytes (AES-XTS: two blocks),
-    /// so each source contributes two entries. When a key-table derivation
-    /// unwraps a block whose input matches, the real block is written into the
-    /// destination slot instead of the (wrong) derived one.
-    pub bis_subs: Vec<([u8; 16], [u8; 16])>,
+    /// Real per-console device key supplied out of band (keyfile `device_key`),
+    /// for prototypes whose keyblob the emulator can't decrypt (the console SBK
+    /// and the keyblob keys are withheld). Horizon derives the device key by
+    /// unwrapping `per_console_key_source` with a keyblob-derived key; since the
+    /// emulator's keyblob key is a placeholder, that device key is wrong, and
+    /// every key below it — in particular the eMMC BIS keys that decrypt the
+    /// SYSTEM/USER/SAFE partitions — is wrong too, so the partitions read as
+    /// corrupt. When a key-table derivation unwraps `per_console_key_source`,
+    /// the supplied real device key is written into the destination slot
+    /// instead of the wrongly-derived one, and the BIS keys below it then derive
+    /// correctly, exactly as on hardware. Paired with `per_console_key_source`
+    /// to recognise that derivation.
+    pub device_key: Option<[u8; 16]>,
+    pub per_console_key_source: Option<[u8; 16]>,
 }
 
 impl SecurityEngine {
@@ -227,7 +229,8 @@ impl SecurityEngine {
             package1_plain: None,
             package2_key: None,
             package2_key_source: None,
-            bis_subs: Vec::new(),
+            device_key: None,
+            per_console_key_source: None,
         }
     }
 
@@ -538,9 +541,12 @@ impl SecurityEngine {
                 // key was supplied via the keyfile), the slot-12 master key the
                 // emulator holds is wrong — the console SBK that seeds the real
                 // master-key chain is withheld — so substitute the supplied key.
-                // The same applies to FS's eMMC BIS keys: each is derived by
-                // unwrapping a `bis_key_source` block with a wrongly-derived
-                // `bis_kek`, so substitute the real key block (see `bis_subs`).
+                // The same applies one level deeper, to the per-console device
+                // key: Horizon unwraps `per_console_key_source` with a
+                // keyblob-derived key the emulator can't reproduce, so the
+                // device key (and every eMMC BIS key below it) is wrong.
+                // Substitute the supplied real device key so the BIS keys derive
+                // correctly (see `device_key`).
                 let mut bytes: [u8; 16] = out[..16].try_into().unwrap();
                 if input.len() >= 16 {
                     if std::env::var("SL_LOG_SE_KEYS").is_ok() {
@@ -556,13 +562,13 @@ impl SecurityEngine {
                             bytes = pk;
                         }
                     }
-                    for (src, key) in &self.bis_subs {
-                        if &input[..16] == src.as_slice() {
+                    if let (Some(dk), Some(src)) = (self.device_key, self.per_console_key_source) {
+                        if input[..16] == src {
                             crate::info!(
-                                "{}: substituting supplied bis key block into derived slot {} quad {}",
-                                self.name, dslot, quad
+                                "{}: substituting supplied device key into derived slot {}",
+                                self.name, dslot
                             );
-                            bytes = *key;
+                            bytes = dk;
                         }
                     }
                 }
