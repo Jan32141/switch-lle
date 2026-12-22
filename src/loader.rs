@@ -277,7 +277,7 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
         m.bus.dev.se.set_aes_key(*slot, key);
     }
     if let Some(path) = &cfg.package1_dec {
-        let data = read(path)?;
+        let mut data = read(path)?;
         // Accept either a bare decrypted pk11 body or a full decrypted
         // package1 (loader trampoline first, then the pk11 header and
         // sections). The SE splices this plaintext in for package1ldr's
@@ -311,6 +311,7 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
                 );
             }
         }
+        proto_accept_package2(&mut data);
         m.bus.dev.se.package1_plain = Some(data);
     }
     for (path, addr) in &cfg.loads {
@@ -569,4 +570,51 @@ pub fn attach_joycon(m: &mut Machine, right: bool, attached: bool) {
 /// Whether the right or left Joy-Con is attached.
 pub fn joycon_attached(m: &Machine, right: bool) -> bool {
     m.bus.dev.uart[if right { 1 } else { 2 }].joycon.is_some()
+}
+
+/// Dev/prototype diagnostic (`SL_PROTO_ACCEPT_PACKAGE2=1`): neutralise the
+/// Secure Monitor's package2 signature-verification gates in a supplied
+/// decrypted package1.
+///
+/// The pre-release (0.5.0-era) prototype signs its package2 (meta, payload and
+/// the trailing section verify) with an engineering key. No available package1
+/// embeds the matching public key, so the SM's RSA-PSS verifies fail, it posts
+/// status 0xf000000N into a PMC scratch word, and the BPMP turns that into a
+/// panic + watchdog warm-reset loop ("Package2 meta/payload verification
+/// failed") before the kernel is ever reached. The verify results are consumed
+/// by a cluster of `tbz w0, #0, <panic>` gates right after the SM loads the
+/// status constant `mov w20,#0xf0000000 / movk w20,#2`; NOP'ing them lets the
+/// SM fall through onto the success path. This only removes an authenticity
+/// check (it does NOT supply the package2 *decryption* key, which is a separate
+/// secret), is gated behind an explicit opt-in, and is never used on retail.
+fn proto_accept_package2(data: &mut [u8]) {
+    if std::env::var_os("SL_PROTO_ACCEPT_PACKAGE2").is_none() {
+        return;
+    }
+    // Locate the status setup: mov w20,#0xf0000000 (0x52be0014) ; movk w20,#2
+    // (0x72800054), little-endian in the image.
+    let sig: [u8; 8] = [0x14, 0x00, 0xbe, 0x52, 0x54, 0x00, 0x80, 0x72];
+    let Some(base) = data.windows(8).position(|w| w == sig) else {
+        crate::warn!("SL_PROTO_ACCEPT_PACKAGE2: package2 verify gates not found in package1 (unexpected build?)");
+        return;
+    };
+    const NOP: [u8; 4] = [0x1f, 0x20, 0x03, 0xd5]; // d503201f
+    let mut patched = 0;
+    // The gates sit within a short window after the status constant. Match
+    // `tbz w0, #0, <forward>`: (op & 0xFFF8001F) == 0x36000000.
+    let end = (base + 0x50).min(data.len().saturating_sub(4));
+    let mut off = base + 8;
+    while off <= end {
+        let op = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+        if op & 0xFFF8_001F == 0x3600_0000 {
+            data[off..off + 4].copy_from_slice(&NOP);
+            crate::info!(
+                "SL_PROTO_ACCEPT_PACKAGE2: NOP'd package2 verify gate (tbz {:#010x}) at package1 offset {:#x}",
+                op, off
+            );
+            patched += 1;
+        }
+        off += 4;
+    }
+    crate::info!("SL_PROTO_ACCEPT_PACKAGE2: neutralised {} package2 signature gate(s)", patched);
 }
