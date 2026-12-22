@@ -32,6 +32,13 @@ pub enum StopReason {
 /// Display refresh period (60 Hz).
 const VBLANK_PERIOD_US: u64 = 16_667;
 
+/// PMC power-partition id of each CCPLEX core's CPU-execute (CE) domain:
+/// CPU0 = CE0 (14), CPU1 = CE1 (9), CPU2 = CE2 (10), CPU3 = CE3 (11). Only
+/// CE0 is powered at cold boot, so only CPU0 runs the single-core secure
+/// monitor; the others come up when the kernel powers them to bring the core
+/// online.
+const CPU_PARTITION: [u32; 4] = [14, 9, 10, 11];
+
 /// The display's refresh period: SL_REFRESH_HZ (default 30). Horizon draws
 /// a frame per refresh, so a lower rate leaves more host time per frame
 /// when drawing is the bottleneck (on the HOME menu, 30 Hz moves emulated
@@ -61,6 +68,11 @@ pub struct Machine {
     adsp_sample_us: u64,
     pub slice: u64,
     pub bpmp_started: bool,
+    /// Whether each CCPLEX core's reset has been de-asserted but it has not
+    /// yet started because its CPU power partition is still off. At cold boot
+    /// package1ldr clears all four cores' resets at once, but only CPU0 is
+    /// powered; the rest wait here until the kernel powers them on.
+    ccplex_start_pending: [bool; 4],
     /// Emulated time (µs) of the next display vertical blank (60 Hz).
     next_vblank_us: u64,
     /// BPMP block translator (None = interpreter only).
@@ -127,6 +139,7 @@ impl Machine {
             adsp_sample_us: 0,
             slice: 256,
             bpmp_started: false,
+            ccplex_start_pending: [false; 4],
             next_vblank_us: VBLANK_PERIOD_US,
             #[cfg(target_arch = "x86_64")]
             jit: None,
@@ -209,15 +222,30 @@ impl Machine {
     }
 
     fn handle_signals(&mut self) {
-        // CCPLEX cores released from reset start at the AArch64 reset vector.
+        // A CCPLEX core released from reset starts at the AArch64 reset
+        // vector -- but only once its CPU power partition is also on.
+        // De-asserting reset alone is not enough: at cold boot package1ldr
+        // clears the reset of all four cores at once, yet only CPU0's
+        // partition (CE0) is powered, so CPU1..3 must wait until the Secure
+        // Monitor / kernel powers them on (PWRGATE_TOGGLE). Starting them on
+        // reset-release alone made all four run the single-core secure-monitor
+        // init on one shared stack, corrupting it. A reset-release while
+        // unpowered is remembered and honoured when power arrives.
         for c in 0..4 {
             if std::mem::take(&mut self.bus.sig.ccplex_reset_released[c]) {
+                self.ccplex_start_pending[c] = true;
+            }
+            if self.ccplex_start_pending[c]
+                && !self.bus.sig.ccplex_in_reset[c]
+                && self.bus.dev.pmc.partition_powered(CPU_PARTITION[c])
+            {
                 let mut pc = self.bus.dev.sysreg.aa64_reset_vector();
                 if pc == 0 {
                     pc = self.bus.dev.evp.get(evp::CPU_RESET_VECTOR) as u64;
                 }
                 crate::info!("CCPLEX core {} starting at {:#x}", c, pc);
                 self.cores[c].reset(pc);
+                self.ccplex_start_pending[c] = false;
             }
             if self.bus.sig.ccplex_in_reset[c] && !self.cores[c].halted {
                 self.cores[c].halted = true;
