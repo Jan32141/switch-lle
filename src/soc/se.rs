@@ -579,6 +579,14 @@ impl SecurityEngine {
         let mut r = bignum::modpow(&limbs, exp, modulus);
         r.resize(64, 0);
         crate::debug!("{}: RSA-{} exp-mod with slot {}", self.name, mod_words * 32, slot);
+        if std::env::var_os("SL_RSA_DUMP").is_some() {
+            let hx = |w: &[u32]| w.iter().map(|v| format!("{:08x}", v)).collect::<Vec<_>>().join("");
+            eprintln!("[RSA] slot={} mod_words={} exp_words={} inlen={}", slot, mod_words, exp_words, input.len());
+            eprintln!("[RSA] IN  ={}", hx(&limbs));
+            eprintln!("[RSA] EXP ={}", hx(exp));
+            eprintln!("[RSA] MOD ={}", hx(modulus));
+            eprintln!("[RSA] OUT ={}", hx(&r[..mod_words]));
+        }
         match dst {
             DST_RSAREG => self.rsa_output.copy_from_slice(&r[..64]),
             _ => {
