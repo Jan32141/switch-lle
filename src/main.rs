@@ -752,6 +752,13 @@ fn reboot(m: &mut switch_lle::machine::Machine, o: &Options) -> Result<(), Strin
         }
         let kib: usize = preserved_mem.iter().map(|(_, b)| b.len()).sum::<usize>() >> 10;
         eprintln!("[info ] reboot: warmboot resume — preserved IRAM + low DRAM ({} KiB)", kib);
+        // On the warm boot the BPMP's package1ldr takes its resume path and
+        // wipes+halts itself; the CCPLEX is what must come back up. Resume the
+        // Secure Monitor at its entry: it re-reads its phase marker in PMC
+        // scratch 0x7000ec40 (0xf0000001) and takes the warm/resume path
+        // instead of redoing the cold handoff.
+        n.start_core(0, 0x4001_4020);
+        eprintln!("[info ] reboot: warmboot resume — CCPLEX core 0 resumed at 0x40014020");
     }
     n.slice = o.slice;
     configure(&mut n, o);
