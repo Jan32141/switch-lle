@@ -752,13 +752,18 @@ fn reboot(m: &mut switch_lle::machine::Machine, o: &Options) -> Result<(), Strin
         }
         let kib: usize = preserved_mem.iter().map(|(_, b)| b.len()).sum::<usize>() >> 10;
         eprintln!("[info ] reboot: warmboot resume — preserved IRAM + low DRAM ({} KiB)", kib);
-        // On the warm boot the BPMP's package1ldr takes its resume path and
-        // wipes+halts itself; the CCPLEX is what must come back up. Resume the
-        // Secure Monitor at its entry: it re-reads its phase marker in PMC
-        // scratch 0x7000ec40 (0xf0000001) and takes the warm/resume path
-        // instead of redoing the cold handoff.
-        n.start_core(0, 0x4001_4020);
-        eprintln!("[info ] reboot: warmboot resume — CCPLEX core 0 resumed at 0x40014020");
+        // NOTE: resuming the Secure Monitor on the warm boot is a dead end on
+        // this prototype and is intentionally NOT done here. Traced in detail:
+        // the SM's cold path does its secure setup and then runs a deliberate
+        // finalize-and-warm-reset routine (it wipes its working buffers, sets
+        // status flags, arms the reset-watchdog with WDT_CONFIG bit15/SYS_RST_EN
+        // and no INT_EN, and spins `b .`). Re-entering the SM at 0x40014020 after
+        // the reset just repeats that: it re-reads its phase marker in PMC
+        // scratch 0x7000ec40 (0xf0000001, which it never advances), finalizes,
+        // and resets again -- an endless warm-reset loop that never loads
+        // package2 or launches a kernel. So the continuation is not a simple SM
+        // re-entry; the memory is preserved here as groundwork, but what drives
+        // the boot forward past this point is still unresolved.
     }
     n.slice = o.slice;
     configure(&mut n, o);
