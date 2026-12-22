@@ -470,6 +470,21 @@ fn apply_key_file(m: &mut Machine, path: &std::path::Path) -> Result<(), String>
             used.push(format!("{} -> slot {}", name, slot));
         }
     }
+    // Real package2 key: on a prototype the emulator can't reproduce the
+    // master-key chain (the console SBK that seeds it is withheld), so the key
+    // the Secure Monitor would derive is wrong. If the keyfile carries the
+    // actual package2 key (and its source constant), hand both to the SE so it
+    // substitutes the real key at the derivation step (see
+    // `SecurityEngine::op_aes`). This needs only the package2 key itself, not
+    // the global master key.
+    if let (Some(pk), Some(src)) = (
+        key16("package2_key_00").or_else(|| key16("package2_key")),
+        key16("package2_key_source"),
+    ) {
+        m.bus.dev.se.package2_key = Some(pk);
+        m.bus.dev.se.package2_key_source = Some(src);
+        used.push("package2_key (Secure Monitor derivation substitute)".to_string());
+    }
     crate::info!(
         "keys from {}: {}",
         path.display(),

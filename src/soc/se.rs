@@ -176,6 +176,15 @@ pub struct SecurityEngine {
     /// write its (keyless, wrong) output into the IRAM package1 region, this
     /// plaintext is substituted instead, so package1ldr's PK11 check passes.
     pub package1_plain: Option<Vec<u8>>,
+    /// Real package2 key supplied out of band (keyfile `package2_key[_00]`), for
+    /// prototypes whose master-key chain the emulator can't reproduce (the
+    /// console SBK that seeds it is withheld). When the Secure Monitor derives
+    /// its package2 key — an AES-ECB of `package2_key_source` into a key slot —
+    /// this value is written into the destination slot instead of the (wrong)
+    /// slot-12 result, so the subsequent package2 decrypt is correct. Paired
+    /// with `package2_key_source` to recognise exactly that derivation.
+    pub package2_key: Option<[u8; 16]>,
+    pub package2_key_source: Option<[u8; 16]>,
 }
 
 impl SecurityEngine {
@@ -204,6 +213,8 @@ impl SecurityEngine {
             saved_context: None,
             ctx_srk: None,
             package1_plain: None,
+            package2_key: None,
+            package2_key_source: None,
         }
     }
 
@@ -509,7 +520,22 @@ impl SecurityEngine {
                 let d = self.regs.get(CRYPTO_KEYTABLE_DST);
                 let dslot = ((d >> 8) & 0xf) as usize;
                 let quad = (d & 3) as usize;
-                self.keyslots[dslot].set_bytes(quad * 4, &out[..16]);
+                // Prototype package2 key: if this derivation is the Secure
+                // Monitor unwrapping `package2_key_source` (and a real package2
+                // key was supplied via the keyfile), the slot-12 master key the
+                // emulator holds is wrong — the console SBK that seeds the real
+                // master-key chain is withheld — so substitute the supplied key.
+                let bytes = match (self.package2_key, self.package2_key_source) {
+                    (Some(pk), Some(src)) if input.len() >= 16 && input[..16] == src => {
+                        crate::info!(
+                            "{}: substituting supplied package2 key into derived slot {}",
+                            self.name, dslot
+                        );
+                        pk
+                    }
+                    _ => out[..16].try_into().unwrap(),
+                };
+                self.keyslots[dslot].set_bytes(quad * 4, &bytes);
                 crate::debug!("{}: derived key into slot {} quad {}", self.name, dslot, quad);
             }
             _ => crate::warn!("{}: AES with unsupported destination {}", self.name, dst),
