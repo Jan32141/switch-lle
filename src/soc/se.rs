@@ -586,6 +586,10 @@ impl SecurityEngine {
             eprintln!("[RSA] EXP ={}", hx(exp));
             eprintln!("[RSA] MOD ={}", hx(modulus));
             eprintln!("[RSA] OUT ={}", hx(&r[..mod_words]));
+            for s in 0..16 {
+                let kb = self.keyslots[s].bytes(0, 8);
+                eprintln!("[KEY] slot {:2} = {}", s, kb.iter().map(|b| format!("{:02x}", b)).collect::<String>());
+            }
         }
         match dst {
             DST_RSAREG => self.rsa_output.copy_from_slice(&r[..64]),
