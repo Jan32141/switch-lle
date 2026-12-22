@@ -499,6 +499,21 @@ fn apply_key_file(m: &mut Machine, path: &std::path::Path) -> Result<(), String>
         m.bus.dev.se.per_console_key_source = Some(src);
         used.push("device_key (per-console key derivation substitute)".to_string());
     }
+    // Real master key: on a prototype the keyblob-derived master kek is a
+    // placeholder, so the master key Horizon unwraps from `master_key_source` is
+    // wrong -- and with it the NCA header/key-area keys, so signed system NCAs
+    // fail to open (2002-4517) and no program loads. If the keyfile carries the
+    // real master key and that source constant, substitute the master key at its
+    // derivation step so the NCA keys (and package2 key) derive correctly (see
+    // `SecurityEngine::op_aes`, DST_KEYTAB).
+    if let (Some(mk), Some(src)) = (
+        key16("master_key_00").or_else(|| key16("master_key")),
+        key16("master_key_source"),
+    ) {
+        m.bus.dev.se.master_key = Some(mk);
+        m.bus.dev.se.master_key_source = Some(src);
+        used.push("master_key (master-key derivation substitute)".to_string());
+    }
     crate::info!(
         "keys from {}: {}",
         path.display(),

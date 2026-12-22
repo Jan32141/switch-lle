@@ -199,6 +199,19 @@ pub struct SecurityEngine {
     /// to recognise that derivation.
     pub device_key: Option<[u8; 16]>,
     pub per_console_key_source: Option<[u8; 16]>,
+    /// Real master key supplied out of band (keyfile `master_key_00`/`master_key`),
+    /// for prototypes whose master-key chain the emulator can't reproduce (the
+    /// keyblob the chain decrypts from needs the withheld console SBK and TSEC
+    /// keys). Horizon derives the master key by unwrapping `master_key_source`
+    /// with a keyblob-derived master kek; the emulator's kek is a placeholder, so
+    /// the master key is wrong — and with it every key derived from it, including
+    /// the NCA header and key-area keys, so signed system NCAs fail to open
+    /// (2002-4517) and no program loads. When a key-table derivation unwraps
+    /// `master_key_source`, the supplied real master key is written into the
+    /// destination slot instead of the wrongly-derived one; the package2 key, the
+    /// NCA keys and the rest then derive correctly, exactly as on hardware.
+    pub master_key: Option<[u8; 16]>,
+    pub master_key_source: Option<[u8; 16]>,
 }
 
 impl SecurityEngine {
@@ -231,6 +244,8 @@ impl SecurityEngine {
             package2_key_source: None,
             device_key: None,
             per_console_key_source: None,
+            master_key: None,
+            master_key_source: None,
         }
     }
 
@@ -569,6 +584,15 @@ impl SecurityEngine {
                                 self.name, dslot
                             );
                             bytes = dk;
+                        }
+                    }
+                    if let (Some(mk), Some(src)) = (self.master_key, self.master_key_source) {
+                        if input[..16] == src {
+                            crate::info!(
+                                "{}: substituting supplied master key into derived slot {}",
+                                self.name, dslot
+                            );
+                            bytes = mk;
                         }
                     }
                 }
