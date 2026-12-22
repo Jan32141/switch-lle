@@ -54,6 +54,19 @@ const FIFO_DEPTH_WORDS: usize = 8;
 const CNFG_READ: u32 = 1 << 6;
 const CNFG_SEND: u32 = 1 << 9;
 
+/// SL_LOG_I2C=1: raise every I2C transfer log (controller, device,
+/// direction, bytes) to a visible level, so a driver's register reads and
+/// writes can be followed without the firehose of `--log trace`. Looked up
+/// once; off, the same lines stay at `trace`.
+fn log_i2c_level() -> crate::log::Level {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| crate::log::flag("SL_LOG_I2C", false)) {
+        crate::log::Level::Info
+    } else {
+        crate::log::Level::Trace
+    }
+}
+
 /// Something on the bus.
 pub trait I2cDevice {
     fn name(&self) -> &'static str;
@@ -479,7 +492,7 @@ impl I2c {
                 Some(dev) if read => {
                     let mut buf = vec![0u8; len];
                     dev.read(&mut buf, ctx);
-                    crate::trace!("I2C{}: packet read {:#04x} ({}) -> {:02x?}", self.index, addr, dev.name(), buf);
+                    crate::log_at!(log_i2c_level(), "I2C{}: packet read {:#04x} ({}) -> {:02x?}", self.index, addr, dev.name(), buf);
                     for c in buf.chunks(4) {
                         let mut w = [0u8; 4];
                         w[..c.len()].copy_from_slice(c);
@@ -489,7 +502,7 @@ impl I2c {
                 }
                 Some(dev) => {
                     let buf: Vec<u8> = words[3..].iter().flat_map(|w| w.to_le_bytes()).take(len).collect();
-                    crate::trace!("I2C{}: packet write {:#04x} ({}) <- {:02x?}", self.index, addr, dev.name(), buf);
+                    crate::log_at!(log_i2c_level(), "I2C{}: packet write {:#04x} ({}) <- {:02x?}", self.index, addr, dev.name(), buf);
                     dev.write(&buf, ctx);
                     status |= ((len as u32 - 1) & 0xfff) << 4; // TRANSFER_BYTENUM: last byte index
                 }
@@ -537,12 +550,12 @@ impl I2c {
             dev.read(&mut buf[..len], ctx);
             self.regs.set(CMD_DATA1, u32::from_le_bytes(buf[0..4].try_into().unwrap()));
             self.regs.set(CMD_DATA2, u32::from_le_bytes(buf[4..8].try_into().unwrap()));
-            crate::trace!("I2C{}: read {:#04x} ({}) -> {:02x?}", self.index, addr, dev.name(), &buf[..len]);
+            crate::log_at!(log_i2c_level(), "I2C{}: read {:#04x} ({}) -> {:02x?}", self.index, addr, dev.name(), &buf[..len]);
         } else {
             let mut buf = [0u8; 8];
             buf[0..4].copy_from_slice(&self.regs.get(CMD_DATA1).to_le_bytes());
             buf[4..8].copy_from_slice(&self.regs.get(CMD_DATA2).to_le_bytes());
-            crate::trace!("I2C{}: write {:#04x} ({}) <- {:02x?}", self.index, addr, dev.name(), &buf[..len]);
+            crate::log_at!(log_i2c_level(), "I2C{}: write {:#04x} ({}) <- {:02x?}", self.index, addr, dev.name(), &buf[..len]);
             dev.write(&buf[..len], ctx);
         }
     }
