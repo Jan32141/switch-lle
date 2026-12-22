@@ -709,6 +709,26 @@ fn reboot(m: &mut switch_lle::machine::Machine, o: &Options) -> Result<(), Strin
     // its cold-boot phase and resumes in the next) can tell it apart from a
     // cold boot. Capture the PMC scratch state before the machine is rebuilt.
     let watchdog = m.bus.sig.watchdog_reset;
+    // A warm reset where the Secure Monitor left a warmboot vector in SCRATCH1
+    // and ran the SC7 setup (SEC_DISABLE). On the hardware this reset keeps
+    // DRAM (self-refresh) and IRAM (on-chip SRAM) alive; only a cold boot
+    // clears them. The emulator must preserve them too, or the payload the SM
+    // staged for the resume is lost and the next boot runs cold into garbage.
+    let warm = watchdog && m.bus.dev.pmc.reg(0x54) != 0;
+    // Capture the memory a warm reset keeps: all of IRAM and the low DRAM the
+    // SM staged the warmboot payload into.
+    let preserved_mem: Vec<(u64, Vec<u8>)> = if warm {
+        [(0x4000_0000u64, 0x4_0000usize), (0x8000_0000u64, 0x400_0000usize)]
+            .iter()
+            .map(|&(base, len)| {
+                let mut buf = vec![0u8; len];
+                m.bus.read_bytes(base, &mut buf);
+                (base, buf)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let pmc_saved: Vec<(u32, u32)> = if watchdog {
         let scratch = (0x50u32..0x400).chain(0x600..0xb00);
         scratch.step_by(4).map(|off| (off, m.bus.dev.pmc.reg(off))).collect()
@@ -725,6 +745,13 @@ fn reboot(m: &mut switch_lle::machine::Machine, o: &Options) -> Result<(), Strin
         // PMC_RST_STATUS = 1 (watchdog). RST_SOURCE_WATCHDOG.
         n.bus.dev.pmc.set_reg(0x1b4, 1);
         eprintln!("[info ] reboot: watchdog reset (PMC scratch preserved, RST_STATUS = watchdog)");
+    }
+    if warm {
+        for (base, buf) in &preserved_mem {
+            n.bus.load(*base, buf);
+        }
+        let kib: usize = preserved_mem.iter().map(|(_, b)| b.len()).sum::<usize>() >> 10;
+        eprintln!("[info ] reboot: warmboot resume — preserved IRAM + low DRAM ({} KiB)", kib);
     }
     n.slice = o.slice;
     configure(&mut n, o);
