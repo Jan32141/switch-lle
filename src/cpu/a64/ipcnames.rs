@@ -282,9 +282,10 @@ pub fn err_watch_request(asid: u64, tls_addr: u64, handle: u32, tls: &[u8]) -> V
     // The loader's SetProgramArgument: show the argument's size (and its
     // text below), which tells a set argument from a cleared one.
     let label = if ldr { format!("{} in {:x?}", label, ins.iter().map(|b| b.1).collect::<Vec<_>>()) } else { label };
-    // pcv requests: show the first data words after the command (the PcvModule
-    // id is the first argument), so a rejected clock/rail can be identified.
-    let label = if label.starts_with("pcv") {
+    // pcv/gpio requests: show the first data words after the command (the
+    // PcvModule id / GpioPadName is the first argument), so a rejected clock or
+    // the interrupt pad a driver opens can be identified.
+    let label = if label.starts_with("pcv") || label.starts_with("gpio") {
         match w.iter().position(|&v| v == 0x4943_4653) {
             Some(i) => {
                 let end = (i + 9).min(w.len());
