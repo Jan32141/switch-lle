@@ -282,6 +282,20 @@ pub fn err_watch_request(asid: u64, tls_addr: u64, handle: u32, tls: &[u8]) -> V
     // The loader's SetProgramArgument: show the argument's size (and its
     // text below), which tells a set argument from a cleared one.
     let label = if ldr { format!("{} in {:x?}", label, ins.iter().map(|b| b.1).collect::<Vec<_>>()) } else { label };
+    // pcv requests: show the first data words after the command (the PcvModule
+    // id is the first argument), so a rejected clock/rail can be identified.
+    let label = if label.starts_with("pcv") {
+        match w.iter().position(|&v| v == 0x4943_4653) {
+            Some(i) => {
+                let end = (i + 9).min(w.len());
+                let start = (i + 3).min(end);
+                format!("{} args {:08x?}", label, &w[start..end])
+            }
+            None => label,
+        }
+    } else {
+        label
+    };
     ERR_WATCH.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert((asid, tls_addr), label);
     let ins = ins.into_iter();
     if ldr {
