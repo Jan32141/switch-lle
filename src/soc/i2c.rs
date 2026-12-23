@@ -54,16 +54,32 @@ const FIFO_DEPTH_WORDS: usize = 8;
 const CNFG_READ: u32 = 1 << 6;
 const CNFG_SEND: u32 = 1 << 9;
 
+/// Whether SL_LOG_I2C=1 was set (looked up once).
+fn log_i2c_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::log::flag("SL_LOG_I2C", false))
+}
+
 /// SL_LOG_I2C=1: raise every I2C transfer log (controller, device,
 /// direction, bytes) to a visible level, so a driver's register reads and
-/// writes can be followed without the firehose of `--log trace`. Looked up
-/// once; off, the same lines stay at `trace`.
+/// writes can be followed without the firehose of `--log trace`. Off, the
+/// same lines stay at `trace`.
 fn log_i2c_level() -> crate::log::Level {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| crate::log::flag("SL_LOG_I2C", false)) {
+    if log_i2c_on() {
         crate::log::Level::Info
     } else {
         crate::log::Level::Trace
+    }
+}
+
+/// Level for a NACK from an absent slave: visible (info) under SL_LOG_I2C,
+/// otherwise `debug` as before — so an unanswered address can be spotted
+/// alongside the transfer log.
+fn nack_i2c_level() -> crate::log::Level {
+    if log_i2c_on() {
+        crate::log::Level::Info
+    } else {
+        crate::log::Level::Debug
     }
 }
 
@@ -485,7 +501,7 @@ impl I2c {
             let mut status = PKT_STATUS_COMPLETE | (pkt_id << 16);
             match self.devices.get_mut(&addr) {
                 None => {
-                    crate::debug!("I2C{}: packet NACK from absent slave {:#04x}", self.index, addr);
+                    crate::log_at!(nack_i2c_level(), "I2C{}: packet NACK from absent slave {:#04x}", self.index, addr);
                     status |= PKT_STATUS_NOACK_ADDR;
                     self.int_status |= INT_NOACK;
                 }
@@ -540,7 +556,7 @@ impl I2c {
         let len = (((cnfg >> 1) & 7) + 1) as usize;
         let read = cnfg & CNFG_READ != 0;
         let Some(dev) = self.devices.get_mut(&addr) else {
-            crate::debug!("I2C{}: NACK from absent slave {:#04x}", self.index, addr);
+            crate::log_at!(nack_i2c_level(), "I2C{}: NACK from absent slave {:#04x}", self.index, addr);
             self.status = 1;
             return;
         };
