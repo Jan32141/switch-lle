@@ -782,6 +782,13 @@ pub fn attach_board_devices(i2c1: &mut I2c, i2c5: &mut I2c, mariko: bool) {
     i2c1.attach(BM92T_ADDR, Box::new(Bm92t::new()));
 
     i2c1.attach(ALC5639_ADDR, Box::new(Rt5639::new()));
+
+    // The prototype's hid/bt sysmodule probes a device at I2C1 0x52 that
+    // retail boards don't have; without it the module's device open fails
+    // (i2c NoAck) and it aborts on `openResult`. Model it as a plain
+    // register chip so the open succeeds; register contents will be filled
+    // in once an SL_LOG_I2C capture shows what it reads back.
+    i2c1.attach(0x52, Box::new(RegChip::new("I2C1 0x52 (proto hid probe)")));
 }
 
 #[cfg(test)]
