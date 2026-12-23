@@ -224,13 +224,11 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
                 Err(e) => crate::info!("PRODINFO: no late keys ({})", e),
             }
         }
-        // A prototype's CAL0 can carry a stale body hash that makes the guest
-        // `set` module reject the (otherwise valid) calibration. Repair the
-        // hash over the existing field data so `set`/`es` accept it.
-        match crate::nand::repair_cal0(&mut user, keys.as_ref()) {
-            Ok(true) => crate::info!("PRODINFO: CAL0 body hash was stale; repaired over existing calibration"),
-            Ok(false) => {}
-            Err(e) => crate::info!("PRODINFO: CAL0 hash not checked ({})", e),
+        // A prototype's CAL0 can carry stale block CRCs / body hash that make
+        // the guest `set` module reject the (otherwise valid) calibration.
+        // Re-seal it over the existing field data so `set`/`es` accept it.
+        if let Err(e) = crate::nand::repair_cal0(&mut user, keys.as_ref()) {
+            crate::info!("PRODINFO: CAL0 not re-sealed ({})", e);
         }
         let mut boot0 = mk(&cfg.boot0, 4 << 20)?;
         let mut boot1 = mk(&cfg.boot1, 4 << 20)?;

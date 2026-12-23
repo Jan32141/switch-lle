@@ -323,6 +323,40 @@ pub fn write_crc(cal: &mut [u8], off: usize, size: usize) {
     cal[off + size - 2..off + size].copy_from_slice(&crc.to_le_bytes());
 }
 
+/// Re-seal a decrypted CAL0's integrity over its *existing* field data: fix
+/// any stale per-block CRC16 (but leave genuinely-blank blocks invalid, so
+/// Horizon keeps skipping optional fields that were never provisioned), then
+/// recompute the body SHA-256 and the header CRC. No field contents or keys
+/// are changed. Returns the number of populated blocks whose CRC was stale.
+/// For prototype calibration that the guest `set` module would otherwise
+/// reject (`2105-0582`).
+pub fn reseal(cal: &mut [u8]) -> usize {
+    let mut fixed = 0usize;
+    for &(off, size) in CRC_BLOCKS {
+        if off + size > cal.len() {
+            continue;
+        }
+        let payload = &cal[off..off + size - 2];
+        if payload.iter().all(|&b| b == 0) {
+            continue; // never provisioned: leave its CRC invalid, as on retail
+        }
+        let calc = crc16(payload);
+        let stored = u16::from_le_bytes([cal[off + size - 2], cal[off + size - 1]]);
+        if calc != stored {
+            cal[off + size - 2..off + size].copy_from_slice(&calc.to_le_bytes());
+            fixed += 1;
+            crate::debug!("CAL0: block {:#06x} CRC {:#06x} -> {:#06x}", off, stored, calc);
+        }
+    }
+    let body = u32::from_le_bytes(cal[8..12].try_into().unwrap()) as usize;
+    if 0x40 + body <= cal.len() {
+        let h = sha256(&cal[0x40..0x40 + body]);
+        cal[0x20..0x40].copy_from_slice(&h);
+    }
+    write_crc(cal, 0, 0x20);
+    fixed
+}
+
 /// "NX" + 16 hex digits + "-0", as in the device certificates.
 fn device_id_string(device_id: u64) -> String {
     format!("NX{:016X}-0", device_id | 0x6300_0000_0000_0000)

@@ -465,9 +465,9 @@ pub fn set_configuration_id(nand: &mut Storage, keys: Option<&HashMap<String, Ve
 /// which in turn makes `es` abort extracting the device certificate. This
 /// recomputes the body hash (and the header CRC) over the CAL0's *existing*
 /// field data -- no field contents and no keys are touched -- so `set`
-/// accepts the real calibration. Returns `Ok(true)` when a repair was
-/// written, `Ok(false)` when the hash was already correct.
-pub fn repair_cal0(nand: &mut Storage, keys: Option<&HashMap<String, Vec<u8>>>) -> Result<bool, String> {
+/// accepts the real calibration. Returns the number of stale block CRCs
+/// fixed (0 when nothing needed repair).
+pub fn repair_cal0(nand: &mut Storage, keys: Option<&HashMap<String, Vec<u8>>>) -> Result<usize, String> {
     let (_, off, _) = LAYOUT.iter().find(|(n, ..)| *n == "PRODINFO").ok_or("no PRODINFO")?;
     let mut cal = vec![0u8; 0x8000];
     nand.read_at(*off, &mut cal);
@@ -488,19 +488,27 @@ pub fn repair_cal0(nand: &mut Storage, keys: Option<&HashMap<String, Vec<u8>>>) 
     if body == 0 || 0x40 + body > cal.len() {
         return Err("unexpected PRODINFO layout".into());
     }
-    let h = crate::crypto::sha::sha256(&cal[0x40..0x40 + body]);
-    if cal[0x20..0x40] == h[..] {
-        return Ok(false);
+    let hash_stale = {
+        let h = crate::crypto::sha::sha256(&cal[0x40..0x40 + body]);
+        cal[0x20..0x40] != h[..]
+    };
+    let before = cal.clone();
+    let crcs = crate::prodinfo::reseal(&mut cal);
+    if cal == before {
+        return Ok(0);
     }
-    cal[0x20..0x40].copy_from_slice(&h);
-    crate::prodinfo::write_crc(&mut cal, 0, 0x20);
     if let Some(x) = xts {
         for (i, sector) in cal.chunks_mut(BIS_SECTOR as usize).enumerate() {
             x.encrypt_sector(i as u64, sector);
         }
     }
     nand.write_at(*off, &cal);
-    Ok(true)
+    crate::info!(
+        "PRODINFO: re-sealed CAL0 ({} stale block CRC(s){}) so the guest accepts calibration",
+        crcs,
+        if hash_stale { ", body hash" } else { "" }
+    );
+    Ok(crcs)
 }
 
 /// The device id in the PRODINFO of `nand` (from the "NX<16 hex>-0" id in
