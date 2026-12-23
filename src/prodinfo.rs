@@ -338,10 +338,10 @@ pub fn reseal(cal: &mut [u8]) -> usize {
         }
         let payload = &cal[off..off + size - 2];
         if payload.iter().all(|&b| b == 0) {
-            // Never provisioned: leave its CRC invalid, as on retail. Log it
-            // so a missing field (e.g. a device certificate es needs) is
-            // visible.
-            crate::info!("CAL0: block {:#06x} (len {:#x}) is blank/unprovisioned", off, size);
+            // Never provisioned: leave its CRC invalid, as on retail. Logged
+            // at debug so a missing field (e.g. a device certificate) can be
+            // seen without spamming a normal run.
+            crate::debug!("CAL0: block {:#06x} (len {:#x}) is blank/unprovisioned", off, size);
             continue;
         }
         let calc = crc16(payload);
