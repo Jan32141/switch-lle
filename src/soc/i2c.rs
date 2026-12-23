@@ -684,6 +684,25 @@ fn max77620_write(regs: &mut [u8; 256], reg: u8, v: u8, ctx: &mut Ctx) {
     }
 }
 
+/// Command/status mailbox the prototype's hid/bt sysmodule probes at I2C1
+/// 0x52 (absent on retail boards). The module writes command packets led by
+/// `0xf0 0x55` and then polls status register `0xfe` for completion; a plain
+/// register chip echoes the written command straight back, so the poll never
+/// sees "done" and the module aborts on `openResult` after ~465 tries.
+/// Model it as always-idle: ACK every write and report registers as cleared,
+/// so the completion poll succeeds on the first read.
+struct ProtoHidMailbox;
+
+impl I2cDevice for ProtoHidMailbox {
+    fn name(&self) -> &'static str {
+        "I2C1 0x52 (proto hid mailbox)"
+    }
+    fn write(&mut self, _data: &[u8], _ctx: &mut Ctx) {}
+    fn read(&mut self, out: &mut [u8], _ctx: &mut Ctx) {
+        out.fill(0);
+    }
+}
+
 /// Populate the power I2C bus (I2C5) and the battery bus (I2C1).
 pub fn attach_board_devices(i2c1: &mut I2c, i2c5: &mut I2c, mariko: bool) {
     let mut pmic = RegChip::new("MAX77620 PMIC");
@@ -783,12 +802,10 @@ pub fn attach_board_devices(i2c1: &mut I2c, i2c5: &mut I2c, mariko: bool) {
 
     i2c1.attach(ALC5639_ADDR, Box::new(Rt5639::new()));
 
-    // The prototype's hid/bt sysmodule probes a device at I2C1 0x52 that
-    // retail boards don't have; without it the module's device open fails
-    // (i2c NoAck) and it aborts on `openResult`. Model it as a plain
-    // register chip so the open succeeds; register contents will be filled
-    // in once an SL_LOG_I2C capture shows what it reads back.
-    i2c1.attach(0x52, Box::new(RegChip::new("I2C1 0x52 (proto hid probe)")));
+    // A command/status mailbox the prototype's hid/bt sysmodule probes at
+    // I2C1 0x52 (absent on retail); see ProtoHidMailbox. Without it the
+    // module's device open NoAcks and it aborts on `openResult`.
+    i2c1.attach(0x52, Box::new(ProtoHidMailbox));
 }
 
 #[cfg(test)]
