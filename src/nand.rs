@@ -484,6 +484,14 @@ pub fn repair_cal0(nand: &mut Storage, keys: Option<&HashMap<String, Vec<u8>>>) 
         }
         Some(x)
     };
+    // SL_DUMP_CAL0=<path>: write the emulator's correctly-decrypted CAL0 so it
+    // can be inspected (e.g. with ImHex's PRODINFO pattern) against ground truth.
+    if let Ok(p) = std::env::var("SL_DUMP_CAL0") {
+        match std::fs::write(&p, &cal) {
+            Ok(()) => crate::info!("PRODINFO: decrypted CAL0 ({} bytes) written to {}", cal.len(), p),
+            Err(e) => crate::warn!("PRODINFO: could not write CAL0 dump to {} ({})", p, e),
+        }
+    }
     let body = u32::from_le_bytes(cal[8..12].try_into().unwrap()) as usize;
     if body == 0 || 0x40 + body > cal.len() {
         return Err("unexpected PRODINFO layout".into());
