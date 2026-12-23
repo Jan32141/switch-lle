@@ -459,6 +459,50 @@ pub fn set_configuration_id(nand: &mut Storage, keys: Option<&HashMap<String, Ve
     Ok(old)
 }
 
+/// Repair the PRODINFO CAL0 body hash when it is stale. Prototype units can
+/// carry calibration whose stored SHA-256 (at 0x20) no longer matches the
+/// body; the guest `set` module then rejects every cal field (`2105-0582`),
+/// which in turn makes `es` abort extracting the device certificate. This
+/// recomputes the body hash (and the header CRC) over the CAL0's *existing*
+/// field data -- no field contents and no keys are touched -- so `set`
+/// accepts the real calibration. Returns `Ok(true)` when a repair was
+/// written, `Ok(false)` when the hash was already correct.
+pub fn repair_cal0(nand: &mut Storage, keys: Option<&HashMap<String, Vec<u8>>>) -> Result<bool, String> {
+    let (_, off, _) = LAYOUT.iter().find(|(n, ..)| *n == "PRODINFO").ok_or("no PRODINFO")?;
+    let mut cal = vec![0u8; 0x8000];
+    nand.read_at(*off, &mut cal);
+    let xts = if &cal[..4] == b"CAL0" {
+        None
+    } else {
+        let bis = keys.and_then(|k| k.get("bis_key_00")).filter(|k| k.len() == 32).ok_or("PRODINFO is encrypted and bis_key_00 is missing")?;
+        let x = Xts::new(bis);
+        for (i, sector) in cal.chunks_mut(BIS_SECTOR as usize).enumerate() {
+            x.decrypt_sector(i as u64, sector);
+        }
+        if &cal[..4] != b"CAL0" {
+            return Err("PRODINFO does not decrypt with bis_key_00".into());
+        }
+        Some(x)
+    };
+    let body = u32::from_le_bytes(cal[8..12].try_into().unwrap()) as usize;
+    if body == 0 || 0x40 + body > cal.len() {
+        return Err("unexpected PRODINFO layout".into());
+    }
+    let h = crate::crypto::sha::sha256(&cal[0x40..0x40 + body]);
+    if cal[0x20..0x40] == h[..] {
+        return Ok(false);
+    }
+    cal[0x20..0x40].copy_from_slice(&h);
+    crate::prodinfo::write_crc(&mut cal, 0, 0x20);
+    if let Some(x) = xts {
+        for (i, sector) in cal.chunks_mut(BIS_SECTOR as usize).enumerate() {
+            x.encrypt_sector(i as u64, sector);
+        }
+    }
+    nand.write_at(*off, &cal);
+    Ok(true)
+}
+
 /// The device id in the PRODINFO of `nand` (from the "NX<16 hex>-0" id in
 /// the ECC B233 device certificate), decrypting it with bis_key_00 when it
 /// is stored encrypted. Exosphère checks sealed calibration keys against
