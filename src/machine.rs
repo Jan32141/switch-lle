@@ -626,6 +626,10 @@ impl Machine {
             crate::soc::uart::net::take_input(&mut self.bus.dev.uart);
             let slice_start = self.bus.clock.us();
             let ran = self.run_slice();
+            // The emulated PC at the end of a USB cable (enumeration, the
+            // RCM host, the TM bridge) and the xHCI host controller: two
+            // cheap checks when nothing is plugged in.
+            self.bus.usb_poll();
             // SL_SVC_STATE: charge the slice to the thread each core runs
             // in EL0, to spot busy loops.
             if crate::cpu::a64::svcstate::enabled() {

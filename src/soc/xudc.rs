@@ -237,6 +237,16 @@ impl Xudc {
     /// enumerate the device (descriptors, address, configuration) as a USB
     /// host would and log what it offers. `now` in emulated microseconds.
     pub fn poll(&mut self, ctx: &mut Ctx, now: u64) {
+        // Nothing left to do once the host has enumerated the device, the
+        // RCM message (if any) is handed over and no TM bridge is open:
+        // this runs every scheduler slice, so keep that case cheap.
+        if self.connected
+            && self.bridge.is_none()
+            && self.host.as_ref().is_none_or(|h| h.finished)
+            && self.rcm.as_ref().is_none_or(|r| r.sent)
+        {
+            return;
+        }
         if let Some(mut b) = self.bridge.take() {
             b.poll(self, ctx);
             self.bridge = Some(b);

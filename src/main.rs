@@ -1212,7 +1212,6 @@ fn run_with_snapshots(m: &mut switch_lle::machine::Machine, o: &Options) -> Stop
         if lan_plug.due(now_ms) {
             switch_lle::loader::plug_lan_adapter(m, true);
         }
-        m.bus.usb_poll();
         while let Some((at, file)) = gamecard_script.first().cloned() {
             if now_ms < at {
                 break;
