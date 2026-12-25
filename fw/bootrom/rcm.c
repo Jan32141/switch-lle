@@ -57,14 +57,24 @@
 
 /* Scratch layout in IRAM, below the payload region. */
 #define RCM_SCRATCH_BASE  0x40008000u
-#define EP_CTX_ARRAY      (RCM_SCRATCH_BASE + 0x0000u)  /* 0x80 bytes */
+#define EP_CTX_ARRAY      (RCM_SCRATCH_BASE + 0x0000u)  /* 0x80 bytes: EP0..EP3 */
 #define ERST_ARRAY        (RCM_SCRATCH_BASE + 0x0100u)  /* one entry */
 #define EVENT_RING        (RCM_SCRATCH_BASE + 0x0200u)  /* 16 TRBs */
 #define EP0_TRANSFER_RING (RCM_SCRATCH_BASE + 0x0400u)  /* 16 TRBs */
 #define EP0_DATA_BUF      (RCM_SCRATCH_BASE + 0x0600u)  /* 256 bytes */
+#define EP1_OUT_RING      (RCM_SCRATCH_BASE + 0x0700u)  /* 16 TRBs */
 
 #define EVENT_RING_LEN  16u
 #define EP0_RING_LEN    16u
+#define EP1_OUT_RING_LEN 16u
+
+/* XUDC endpoint index for bulk OUT endpoint 1: (ep << 1) | dir_in; bulk
+ * OUT uses dir_in = 0. See src/soc/xudc.rs::run_ring. */
+#define EP1_OUT_IDX     2u
+/* The context offset in EP_CTX_ARRAY (ep_ctx_addr: index * 0x40). */
+#define EP1_OUT_CTX_OFFSET (EP1_OUT_IDX * 0x40u)
+/* Bulk endpoint max packet size (high speed). */
+#define BULK_MAX_PACKET 512u
 
 /* USB standard request / descriptor numbers. */
 #define USB_REQ_GET_DESCRIPTOR    6u
@@ -104,6 +114,9 @@ static uint32_t er_cycle;
 /* EP0 transfer-ring producer state: index + cycle (DCS) we write with. */
 static uint32_t ep0_idx;
 static uint32_t ep0_cycle;
+/* Same for the bulk OUT endpoint 1. */
+static uint32_t ep1_out_idx;
+static uint32_t ep1_out_cycle;
 /* Whether the host has set a configuration (enumeration complete).
  * `volatile` because the mutation happens from a callback the compiler
  * does not see as reachable from the wait loop. */
@@ -135,6 +148,10 @@ static void xudc_bringup(void)
     uint8_t *ep0 = (uint8_t *)(uintptr_t)EP_CTX_ARRAY;
     w32(ep0 + 8, EP0_TRANSFER_RING | 1u);
 
+    /* Bulk OUT endpoint 1 context at index 2 ((ep << 1) | dir_in, OUT = 0). */
+    uint8_t *ep1_out = (uint8_t *)(uintptr_t)(EP_CTX_ARRAY + EP1_OUT_CTX_OFFSET);
+    w32(ep1_out + 8, EP1_OUT_RING | 1u);
+
     /* ERST: one segment entry (base64, size32, rsvd). */
     uint8_t *erst = (uint8_t *)(uintptr_t)ERST_ARRAY;
     w32(erst + 0, EVENT_RING);
@@ -152,6 +169,8 @@ static void xudc_bringup(void)
     er_cycle = 1;
     ep0_idx = 0;
     ep0_cycle = 1;
+    ep1_out_idx = 0;
+    ep1_out_cycle = 1;
     configured = 0;
 
     /* Enable the pull-up (what makes the PC see a device) + interrupts.
@@ -328,13 +347,135 @@ static int ep0_enumerate(uint32_t timeout_us)
     return 1;
 }
 
+/* ------------------------------------------------- bulk OUT receive */
+
+/* Queue a TRB_NORMAL OUT on EP1's transfer ring. */
+static void ep1_out_push_trb(uint32_t ptr, uint32_t len)
+{
+    uint8_t *slot = (uint8_t *)(uintptr_t)(EP1_OUT_RING + ep1_out_idx * 16);
+    w32(slot + 0, ptr);
+    w32(slot + 4, 0);
+    w32(slot + 8, len);
+    /* bits: C(0), IOC(5), type(10..16). Bulk OUT is dir_in = 0. */
+    uint32_t ctrl = ep1_out_cycle | (1u << 5) | (TRB_NORMAL << 10);
+    w32(slot + 12, ctrl);
+    ep1_out_idx++;
+    if (ep1_out_idx == EP1_OUT_RING_LEN) {
+        ep1_out_idx = 0;
+        ep1_out_cycle ^= 1u;
+    }
+}
+
+/*
+ * Receive `len` bytes from bulk OUT endpoint 1 into `buf`. The controller
+ * walks a TRB for us, blocks until the host sends data, then posts a
+ * transfer event on the event ring. `len` must be a multiple of the bulk
+ * max packet size; shorter transfers end on a short packet.
+ *
+ * Returns 1 on success, 0 on timeout.
+ */
+static int bulk_out_receive(void *buf, uint32_t len, uint32_t timeout_us)
+{
+    uintptr_t dst = (uintptr_t)buf;
+    uint32_t remaining = len;
+    while (remaining) {
+        uint32_t chunk = remaining > 0x10000 ? 0x10000 : remaining;
+        ep1_out_push_trb((uint32_t)dst, chunk);
+        REG32(XUSB_DEV + XUDC_DB) = (EP1_OUT_IDX << 8) | (1u << 16);  /* stream 1, ep index 2 */
+        uint32_t start = get_tmr_us();
+        uint8_t trb[16];
+        int done = 0;
+        while (!done) {
+            if (pop_event(trb)) {
+                uint32_t w3 = r32(trb + 12);
+                uint32_t ty = (w3 >> 10) & 0x3f;
+                uint32_t ep = (w3 >> 16) & 0x1f;
+                if (ty == TRB_TRANSFER_EVENT && ep == EP1_OUT_IDX) {
+                    uint32_t residual = r32(trb + 8) & 0x1fffff;
+                    chunk -= residual;
+                    done = 1;
+                    break;
+                }
+                /* A late setup packet during the transfer is ignored;
+                 * other events are drained silently. */
+                if (ty == TRB_SETUP_PACKET_EVENT) {
+                    uint8_t setup[8];
+                    memcpy(setup, trb, 8);
+                    handle_setup(setup);
+                }
+            }
+            if (get_tmr_us() - start > timeout_us)
+                return 0;
+        }
+        dst += chunk;
+        remaining -= chunk;
+        /* A short packet ended the transfer early; the message is done. */
+        if (chunk & (BULK_MAX_PACKET - 1))
+            break;
+    }
+    return 1;
+}
+
+/* ---------------------------------------------- jump to the payload */
+
+static void rcm_jump(uint32_t entry) __attribute__((noreturn));
+static void rcm_jump(uint32_t entry)
+{
+    /* Stack grows down from just below the payload (matches the demo
+     * payload's own start.S: ldr sp, =0x40010000, then uses memory below). */
+    __asm__ volatile(
+        "mov sp, %1\n\t"
+        "bx  %0\n\t"
+        :
+        : "r"(entry), "r"(RCM_PAYLOAD_ADDR)
+        : "memory");
+    for (;;)
+        ;
+}
+
+/* ------------------------------------------------- receive and run */
+
+static void rcm_receive_and_run(void) __attribute__((noreturn));
+static void rcm_receive_and_run(void)
+{
+    /* Receive the 680-byte header. */
+    static uint8_t header[RCM_HEADER_SIZE] __attribute__((aligned(4)));
+    if (!bulk_out_receive(header, RCM_HEADER_SIZE, 10000000)) {
+        printf("[rom] RCM: no header within 10s\n");
+        for (;;)
+            ;
+    }
+    uint32_t total_size = r32(header);
+    printf("[rom] RCM: header received, message size %u\n", (unsigned)total_size);
+    if (total_size < RCM_HEADER_SIZE) {
+        printf("[rom] RCM: message size %u smaller than header\n", (unsigned)total_size);
+        for (;;)
+            ;
+    }
+    uint32_t payload_len = total_size - RCM_HEADER_SIZE;
+    if (payload_len == 0 || payload_len > RCM_IRAM_END - RCM_PAYLOAD_ADDR) {
+        printf("[rom] RCM: payload length %u out of range\n", (unsigned)payload_len);
+        for (;;)
+            ;
+    }
+
+    /* Receive the payload into IRAM at the standard RCM entry address. */
+    if (!bulk_out_receive((void *)(uintptr_t)RCM_PAYLOAD_ADDR, payload_len, 30000000)) {
+        printf("[rom] RCM: payload did not arrive within 30s\n");
+        for (;;)
+            ;
+    }
+    printf("[rom] RCM: payload %u bytes received at %08x, jumping\n", (unsigned)payload_len, RCM_PAYLOAD_ADDR);
+    rcm_jump(RCM_PAYLOAD_ADDR);
+}
+
 /* --------------------------------------------------------------- entry */
 
 /*
- * Step 3 (this commit): answer the EP0 standard requests the host sends
- * during enumeration. Once SET_CONFIGURATION arrives, print the state
- * and halt visibly here; bulk-OUT receive of the RCM message follows
- * in the next commit.
+ * Step 4 (this commit): receive the RCM message over bulk OUT endpoint 1,
+ * validate its length against IRAM, and jump to the payload. The host
+ * side that actually hands the payload to the device over USB is the
+ * next step; without it, the receive sits waiting.
  */
 void rcm_enter(const char *why) __attribute__((noreturn));
 void rcm_enter(const char *why)
@@ -352,13 +493,11 @@ void rcm_enter(const char *why)
     }
     printf("[rom] RCM: host attached, port at high speed\n");
 
-    if (ep0_enumerate(5000000))
-        printf("[rom] RCM: enumeration complete, awaiting header on bulk OUT\n");
-    else
+    if (!ep0_enumerate(5000000)) {
         printf("[rom] RCM: enumeration did not complete within 5s\n");
-
-    /* Bulk-OUT receive of the 680-byte header + payload follows in the
-     * next commit. Halt visibly for now. */
-    for (;;)
-        ;
+        for (;;)
+            ;
+    }
+    printf("[rom] RCM: enumeration complete, awaiting header on bulk OUT\n");
+    rcm_receive_and_run();
 }
