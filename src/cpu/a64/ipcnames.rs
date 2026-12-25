@@ -13,6 +13,9 @@ static PENDING: Mutex<Option<HashMap<(u64, usize), String>>> = Mutex::new(None);
 /// SL_IPC_ERR: (address space, thread TLS) -> the request awaiting its
 /// reply, to report replies that carry an error result.
 static ERR_WATCH: Mutex<Option<HashMap<(u64, u64), String>>> = Mutex::new(None);
+/// ERR_WATCH's size, kept beside it so `err_watch_pending` (asked on every
+/// return to EL0) can answer "nothing pending" without taking the lock.
+static ERR_WATCH_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Whether failed IPC replies are reported (SL_IPC_ERR=1, with
 /// SL_SVC_STATE=1 for process and service names).
@@ -282,7 +285,12 @@ pub fn err_watch_request(asid: u64, tls_addr: u64, handle: u32, tls: &[u8]) -> V
     // The loader's SetProgramArgument: show the argument's size (and its
     // text below), which tells a set argument from a cleared one.
     let label = if ldr { format!("{} in {:x?}", label, ins.iter().map(|b| b.1).collect::<Vec<_>>()) } else { label };
-    ERR_WATCH.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert((asid, tls_addr), label);
+    {
+        let mut g = ERR_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let m = g.get_or_insert_with(HashMap::new);
+        m.insert((asid, tls_addr), label);
+        ERR_WATCH_LEN.store(m.len(), std::sync::atomic::Ordering::Relaxed);
+    }
     let ins = ins.into_iter();
     if ldr {
         return ins.take(1).collect();
@@ -324,6 +332,9 @@ pub fn err_watch_annotate(asid: u64, tls_addr: u64, note: &str) {
 
 /// Whether the thread at `tls_addr` awaits a watched reply.
 pub fn err_watch_pending(asid: u64, tls_addr: u64) -> bool {
+    if ERR_WATCH_LEN.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return false;
+    }
     ERR_WATCH.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&(asid, tls_addr)))
 }
 
@@ -345,7 +356,13 @@ fn ipc_all_matches(list: &str, process: &str, asid: u64) -> bool {
 }
 
 pub fn err_watch_reply(asid: u64, tls_addr: u64, svc_result: u64, tls: &[u8], show_ok: bool) -> Option<String> {
-    let label = ERR_WATCH.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&(asid, tls_addr))?;
+    let label = {
+        let mut g = ERR_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let m = g.as_mut()?;
+        let l = m.remove(&(asid, tls_addr));
+        ERR_WATCH_LEN.store(m.len(), std::sync::atomic::Ordering::Relaxed);
+        l?
+    };
     let code = |r: u32| format!("{:#x} = {}-{:04}", r, 2000 + (r & 0x1ff), (r >> 9) & 0x1fff);
     if svc_result != 0 {
         return Some(format!("{} -> svcSendSyncRequest failed {}", label, code(svc_result as u32)));
