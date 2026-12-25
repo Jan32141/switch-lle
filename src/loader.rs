@@ -282,6 +282,10 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
                 return Err(format!("BootROM image is {:#x} bytes, IROM is only {:#x}", rom.len(), map::IROM_SIZE));
             }
             m.bus.load(map::IROM_BASE, &rom);
+            // Plug in the virtual USB cable so the BootROM's RCM fallback
+            // finds a host on the port if cold boot fails. The emulator's
+            // own USB host (HostEnum) then enumerates the RCM device.
+            m.bus.usb_cable(true);
             m.start_bpmp(map::IROM_BASE as u32);
             crate::info!("cold boot from BootROM ({} bytes)", rom.len());
         }
