@@ -86,7 +86,7 @@ static const uint8_t DEV_DESC[18] = {
 #define CFG_TOTAL 32
 static const uint8_t CFG_DESC[CFG_TOTAL] = {
     /* Config */  9, USB_DESC_CONFIG, CFG_TOTAL, 0, 1, 1, 0, 0x80, 250,
-    /* Iface  */  9, 4, 0, 0, 2, 0xff, 0xff, 0xff, 3,
+    /* Iface  */  9, 4, 0, 0, 2, 0xff, 0xff, 0xff, 0,
     /* EP OUT */  7, 5, 0x01, 2, 0x00, 0x02, 0,
     /* EP IN  */  7, 5, 0x81, 2, 0x00, 0x02, 0,
 };
@@ -104,8 +104,10 @@ static uint32_t er_cycle;
 /* EP0 transfer-ring producer state: index + cycle (DCS) we write with. */
 static uint32_t ep0_idx;
 static uint32_t ep0_cycle;
-/* Whether the host has set a configuration (enumeration complete). */
-static int configured;
+/* Whether the host has set a configuration (enumeration complete).
+ * `volatile` because the mutation happens from a callback the compiler
+ * does not see as reachable from the wait loop. */
+static volatile int configured;
 
 /* ---------------------------------------------------------- utilities */
 
@@ -127,9 +129,10 @@ static void xudc_bringup(void)
 {
     memset((void *)(uintptr_t)RCM_SCRATCH_BASE, 0, 0x700);
 
-    /* EP0 context at index 1 (slot 0 is the device context). Word 2
-     * holds the transfer-ring dequeue pointer with DCS = 1. */
-    uint8_t *ep0 = (uint8_t *)(uintptr_t)(EP_CTX_ARRAY + 0x40);
+    /* EP0 context at index 0 of the array; word 2 holds the transfer-ring
+     * dequeue pointer with DCS = 1 (see src/soc/xudc.rs: ep_ctx_addr
+     * treats ECPLO as EP0's own context, not a device-context header). */
+    uint8_t *ep0 = (uint8_t *)(uintptr_t)EP_CTX_ARRAY;
     w32(ep0 + 8, EP0_TRANSFER_RING | 1u);
 
     /* ERST: one segment entry (base64, size32, rsvd). */
@@ -226,7 +229,7 @@ static void ep0_send_in(const void *data, uint32_t len, uint32_t wLength)
     memcpy((void *)(uintptr_t)EP0_DATA_BUF, data, len);
     ep0_push_trb(EP0_DATA_BUF, len, TRB_DATA_STAGE, /*ioc=*/1, /*dir_in=*/1);
     ep0_push_trb(0, 0, TRB_STATUS_STAGE, /*ioc=*/1, /*dir_in=*/0);
-    REG32(XUSB_DEV + XUDC_DB) = 1u << 16;  /* EP0 = index 1 */
+    REG32(XUSB_DEV + XUDC_DB) = 1u << 16;  /* EP0 */
 }
 
 /* Answer a no-data control transfer: just a STATUS_STAGE IN. */
