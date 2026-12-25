@@ -124,6 +124,22 @@ static volatile int configured;
 
 /* ---------------------------------------------------------- utilities */
 
+/*
+ * Idle for about 1 ms between polls: halt the BPMP through the flow
+ * controller (HALT_COP_EVENTS, WAITEVENT mode with the HALT_MSEC timer)
+ * instead of spinning. The poll loops below still re-check everything
+ * after each wake-up, so nothing is missed; it only stops burning cycles
+ * while the host is slow (USB debounce, enumeration pacing). On the
+ * emulator this lets emulated time skip ahead while nothing else runs.
+ */
+#define FLOW_HALT_COP_EVENTS 0x004u
+#define FLOW_MODE_WAITEVENT  (2u << 29)
+#define FLOW_HALT_MSEC       (1u << 24)
+static void rom_idle(void)
+{
+    REG32(FLOW + FLOW_HALT_COP_EVENTS) = FLOW_MODE_WAITEVENT | FLOW_HALT_MSEC | 1u;
+}
+
 static void w32(uint8_t *p, uint32_t v)
 {
     memcpy(p, &v, 4);
@@ -190,6 +206,7 @@ static int xudc_wait_connected(uint32_t timeout_us)
         }
         if (get_tmr_us() - start > timeout_us)
             return 0;
+        rom_idle();
     }
 }
 
@@ -325,7 +342,9 @@ static int ep0_enumerate(uint32_t timeout_us)
     uint32_t start = get_tmr_us();
     uint8_t trb[16];
     while (!configured) {
+        int got = 0;
         while (pop_event(trb)) {
+            got = 1;
             uint32_t w3 = r32(trb + 12);
             uint32_t ty = (w3 >> 10) & 0x3f;
             if (ty == TRB_SETUP_PACKET_EVENT) {
@@ -343,6 +362,8 @@ static int ep0_enumerate(uint32_t timeout_us)
         }
         if (get_tmr_us() - start > timeout_us)
             return 0;
+        if (!got && !configured)
+            rom_idle();
     }
     return 1;
 }
@@ -386,7 +407,13 @@ static int bulk_out_receive(void *buf, uint32_t len, uint32_t timeout_us)
         uint8_t trb[16];
         int done = 0;
         while (!done) {
-            if (pop_event(trb)) {
+            if (!pop_event(trb)) {
+                if (get_tmr_us() - start > timeout_us)
+                    return 0;
+                rom_idle();
+                continue;
+            }
+            {
                 uint32_t w3 = r32(trb + 12);
                 uint32_t ty = (w3 >> 10) & 0x3f;
                 uint32_t ep = (w3 >> 16) & 0x1f;
