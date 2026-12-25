@@ -67,7 +67,7 @@ $(BUILD)/rom-%.o: bootrom/%.c common/regs.h | $(BUILD)
 	$(CC) $(BPMP_CFLAGS) -c -o $@ $<
 $(BUILD)/rom-start.o: bootrom/start.S | $(BUILD)
 	$(CC) $(BPMP_CFLAGS) -c -o $@ $<
-$(BUILD)/bootrom.bin: $(BUILD)/rom-start.o $(BUILD)/rom-main.o $(BUILD)/bpmp-lib.o bootrom/link.ld
+$(BUILD)/bootrom.bin: $(BUILD)/rom-start.o $(BUILD)/rom-main.o $(BUILD)/rom-rcm.o $(BUILD)/bpmp-lib.o bootrom/link.ld
 	$(LD) -T bootrom/link.ld -o $(BUILD)/bootrom.elf $(filter %.o,$^)
 	$(OBJCOPY) -O binary -j .text -j .rodata $(BUILD)/bootrom.elf $@
 	cp $@ bootrom/bootrom.bin   # embedded in the emulator (bootrom builtin)

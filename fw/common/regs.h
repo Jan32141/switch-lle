@@ -18,6 +18,8 @@
 #define SE            0x70012000u
 #define SDMMC4        0x700B0600u
 #define PMC           0x7000E400u
+#define XUSB_DEV      0x700D0000u
+#define XUSB_PADCTL   0x7009F000u
 
 void uart_init(void);
 void uart_putc(char c);

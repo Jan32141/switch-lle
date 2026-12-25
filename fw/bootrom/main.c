@@ -269,11 +269,13 @@ static uint32_t rd32(const uint8_t *p)
     return v;
 }
 
+/* Implemented in rcm.c: enter USB Recovery Mode. */
+void rcm_enter(const char *why) __attribute__((noreturn));
+
+static void halt(const char *why) __attribute__((noreturn));
 static void halt(const char *why)
 {
-    printf("[rom] %s: stopped (a real console would enter RCM)\n", why);
-    for (;;)
-        ;
+    rcm_enter(why);
 }
 
 static int bct_valid(const uint8_t *bct)
