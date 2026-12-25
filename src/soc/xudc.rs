@@ -109,6 +109,38 @@ pub struct Xudc {
     ep0_stalled: bool,
     /// The PC side of enumeration (None: SL_USB_HOST=0).
     host: Option<HostEnum>,
+    /// A USB Recovery Mode host: when the BootROM drops into RCM, this
+    /// holds the message bytes (680-byte header + payload) and feeds them
+    /// into the device's bulk OUT endpoint 1 once enumeration is done,
+    /// the same way a PC running Fusee or hekate_toolbox would. Set from
+    /// the loader's RCM boot mode.
+    rcm: Option<RcmHost>,
+}
+
+/// Feed an RCM message (680-byte header + payload) into the device's bulk
+/// OUT endpoint 1 once USB enumeration is complete. Modeled on `TmBridge`
+/// but drives the transfer from an in-memory buffer rather than a TCP
+/// client.
+pub struct RcmHost {
+    /// The whole RCM message (header + payload), bytes not yet handed to
+    /// the device.
+    pending: std::collections::VecDeque<u8>,
+    /// Whether all of it has been handed to `host_send`.
+    sent: bool,
+}
+
+impl RcmHost {
+    /// Build an RCM host with a message carrying `payload` after a minimal
+    /// 680-byte header whose first word is the total message length.
+    pub fn new(payload: &[u8]) -> RcmHost {
+        let header_size = 0x2a8usize;
+        let total = header_size + payload.len();
+        let mut msg = Vec::with_capacity(total);
+        msg.extend_from_slice(&(total as u32).to_le_bytes());
+        msg.resize(header_size, 0);
+        msg.extend_from_slice(payload);
+        RcmHost { pending: msg.into(), sent: false }
+    }
 }
 
 /// SL_TM_PORT=<port>: the PC end of the console's USB data endpoints as a
@@ -249,7 +281,27 @@ impl Xudc {
                 }
             }
         }
+        let host_done = h.finished && h.configured;
         self.host = Some(h);
+        if host_done {
+            if let Some(mut r) = self.rcm.take() {
+                if !r.sent {
+                    let bytes: Vec<u8> = r.pending.drain(..).collect();
+                    if self.log {
+                        crate::info!("USB RCM host: sending {} bytes on bulk OUT", bytes.len());
+                    }
+                    self.host_send(ctx, &bytes);
+                    r.sent = true;
+                }
+                self.rcm = Some(r);
+            }
+        }
+    }
+
+    /// Attach an RCM host that feeds `payload` into the device over bulk
+    /// OUT endpoint 1 once USB enumeration completes. See `RcmHost::new`.
+    pub fn attach_rcm_host(&mut self, payload: &[u8]) {
+        self.rcm = Some(RcmHost::new(payload));
     }
 
     fn name(off: u32) -> &'static str {

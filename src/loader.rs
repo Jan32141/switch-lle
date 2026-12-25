@@ -295,21 +295,31 @@ pub fn build(mode: &BootMode, cfg: &Config) -> Result<Machine, String> {
             if payload.len() > max {
                 return Err(format!("RCM payload is {:#x} bytes; at most {:#x} fit in IRAM", payload.len(), max));
             }
-            if let Some(rom) = &cfg.bootrom_for_rcm {
-                let rom = read(rom)?;
-                m.bus.load(map::IROM_BASE, &rom);
+            // Boot the BootROM and let it receive the payload over USB,
+            // exactly as a real console entering RCM would: a `--rcm-bootrom`
+            // overrides the builtin one.
+            let rom = match &cfg.bootrom_for_rcm {
+                Some(p) => read(p)?,
+                None => BUILTIN_BOOTROM.to_vec(),
+            };
+            fuse_bct_key_hash(&mut m);
+            if rom.len() > map::IROM_SIZE as usize {
+                return Err(format!("BootROM image is {:#x} bytes, IROM is only {:#x}", rom.len(), map::IROM_SIZE));
             }
-            m.bus.load(map::RCM_PAYLOAD_ADDR, &payload);
-            // The BootROM has already initialised the SE with the SBK (slot
-            // 14) from the fuses, unless a key was given explicitly.
+            m.bus.load(map::IROM_BASE, &rom);
+            // The BootROM reads the SBK from the fuses into slot 14 itself
+            // -- unless a key was given explicitly, in which case leave it.
             if !cfg.keyslots.iter().any(|(s, _)| *s == 14) {
                 let sbk = m.bus.dev.fuse.sbk();
                 m.bus.dev.se.set_aes_key(14, &sbk);
             }
-            m.start_bpmp(map::RCM_PAYLOAD_ADDR as u32);
-            // The RCM stack used by the BootROM lives just below the payload.
-            m.bpmp.r[13] = 0x4000_f000;
-            crate::info!("RCM payload ({} bytes) at {:#x}", payload.len(), map::RCM_PAYLOAD_ADDR);
+            // Hand the payload bytes to the XUSB device controller's RCM
+            // host, then plug the virtual USB cable in so the BootROM's
+            // enumeration finds a partner.
+            m.bus.dev.xudc.attach_rcm_host(&payload);
+            m.bus.usb_cable(true);
+            m.start_bpmp(map::IROM_BASE as u32);
+            crate::info!("RCM payload ({} bytes) queued for USB; BootROM will receive it", payload.len());
         }
         BootMode::Aarch64 { image, addr, entry } => {
             let data = read(image)?;
